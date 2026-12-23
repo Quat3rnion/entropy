@@ -17,11 +17,18 @@ vectors, never a shell.
    token does not contact GitLab. The controller encrypts it for this project
    and GitLab HTTPS origin, and returns only its presence.
 
-The enrolled origin selects the GitLab host. Without a remote, the default is
-`https://git.lumina.software`, or the host's `ENTROPY_GITLAB_WEB` setting.
-Existing environment token references still work with their configured
-`ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB` endpoints. A stored PAT takes
+The enrolled origin selects the GitLab host. There is no built-in host. A
+project without a remote, and every token from the controller environment,
+needs both `ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB`. A stored PAT or a
+`glab` sign-in works with an enrolled origin without them. A stored PAT takes
 precedence, and a token for one origin is not used for another.
+
+A token variable name must contain `GITLAB` and end with `TOKEN` or `_PAT`,
+for example `GITLAB_TOKEN`. Rename a variable that does not.
+
+Viewers read issues, merge requests and comments of the saved GitLab project
+only. The connection test, the project list and the branch list need the
+Operator role.
 The `glab` option uses the service user's saved host configuration, including
 its API settings. Use a PAT for an enrolled HTTPS origin with a custom port
 or when you need the controller to enforce HTTPS and refuse redirects.
@@ -39,6 +46,34 @@ or when you need the controller to enforce HTTPS and refuse redirects.
 | Sync links | Refreshes each link's state. With a PAT or legacy environment token, sync posts a completion comment when the card is done and the remote item is open. With `glab`, sync only reads. |
 | Read local worktree state | Branch, upstream, ahead/behind, dirty file count and HEAD for the project directory. |
 | Recent commits and diffs | From the local checkout for change payloads. |
+
+## Forge activity and who can guide a run
+
+The controller reads events of linked GitHub and GitLab items. Every event
+shows in the card activity. The project's mode selects which events can also
+queue text for a running agent or return a card to Ready. Other events notify
+the operator.
+
+| Mode | Events that can guide a run |
+| --- | --- |
+| `collaborators` (default) | GitHub: authors that are an owner, member or collaborator. GitLab: members with Developer access or higher. |
+| `listed` | The people in the list. |
+| `anyone` | All events. |
+
+- A failed or finished check counts as before, except on a pull or merge
+  request from a fork whose author has no write access.
+- GitHub does not state the relation of an author on label, assignment, close
+  and reopen events. In `collaborators` mode these events only notify.
+- Events of the account that the controller uses to read the forge are not
+  shown, so that Entropy does not answer itself.
+- The feed does not read Gitea or Forgejo. For a forge that does not state
+  author access, use `listed`.
+- A project that had the allowlist off now uses `collaborators`. A project
+  that had it on uses `listed`.
+
+`PUT /api/projects/:id/forge/activity` takes `mode`. It still accepts
+`allowlist_enabled`: `true` selects `listed`, `false` leaves `listed` for
+`collaborators`. The boolean never selects `anyone`.
 
 ## Check and merge waits
 
@@ -84,7 +119,7 @@ longer needed. Closing a request while the publisher waits blocks the card.
 ## Data model
 
 - `ForgeSettings` per project: `gitlab_project` (id or URL-encoded path),
-  `token_var` (environment variable NAME), `default_branch` and the cached
+  `token_var` (environment variable NAME, not shown to Viewers), `default_branch` and the cached
   `account`. Stored in `forge.db`.
 - `ForgeLink`: card to item, with `kind` (`issue` or `merge_request`),
   `gitlab_project`, `iid`, `web_url`, `title` and `state`. Relinking the same
@@ -107,11 +142,11 @@ Nothing from GitLab is executed, and no remote instruction can change trust.
 | GET, PUT | `/api/projects/:id/forge` | Read or save project and branch settings. |
 | GET, PUT | `/api/projects/:id/forge/gitlab/credential` | Read PAT presence or save a replacement. Requires a signed-in Admin or Owner. |
 | POST | `/api/projects/:id/forge/gitlab/credential/remove` | Remove the PAT for the current origin. Requires a signed-in Admin or Owner. |
-| GET | `/api/forge/whoami?project=` | Test the current GitLab connection. |
-| GET | `/api/forge/projects?project=&search=&page=` | Projects the token can see. |
+| GET | `/api/forge/whoami?project=` | Test the current GitLab connection. Operator. |
+| GET | `/api/forge/projects?project=&search=&page=` | Projects the token can see. Operator. |
 | GET | `/api/forge/issues?project=&gitlab_project=&state=&labels=&page=` | Issues. |
 | GET | `/api/forge/merge_requests?project=&gitlab_project=&state=&page=` | Merge requests. |
-| GET | `/api/forge/branches?project=&gitlab_project=` | Branches. |
+| GET | `/api/forge/branches?project=&gitlab_project=` | Branches. Operator. |
 | GET | `/api/forge/comments?project=&gitlab_project=&kind=&iid=&page=` | Discussion notes, system notes filtered out. |
 | POST | `/api/cards/:card_id/forge/link` | Link a card to an item. |
 | POST | `/api/cards/:card_id/forge/import` | Create a card from an item and link it. |

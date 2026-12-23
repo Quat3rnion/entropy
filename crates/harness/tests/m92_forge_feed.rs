@@ -165,6 +165,7 @@ impl Fixture {
                 kind,
                 author: Some(author.into()),
                 bot,
+                write_access: Some(author != "stranger"),
                 url: format!("https://github.com/example/project/pull/{item}#{id}"),
                 text: text.into(),
                 at: Utc::now(),
@@ -666,4 +667,145 @@ fn viewer_can_read_but_only_operator_can_change_settings_and_validate_users() {
         f.request("POST", &validation, proposed, Some(&operator)).1["username"],
         "contributor"
     );
+}
+
+/// An event of an account without write access to the repository.
+impl Fixture {
+    fn outside(&self, item: u64, id: &str, kind: EventKind, text: &str) {
+        self.push(item, id, kind, "stranger", false, text);
+    }
+
+    fn check_without_author(&self, item: u64, id: &str) {
+        self.push(
+            item,
+            id,
+            EventKind::CheckFailed,
+            "runner",
+            false,
+            "CI failed.",
+        );
+        self.mock
+            .inner
+            .lock()
+            .unwrap()
+            .events
+            .last_mut()
+            .unwrap()
+            .1
+            .author = None;
+        self.mock
+            .inner
+            .lock()
+            .unwrap()
+            .events
+            .last_mut()
+            .unwrap()
+            .1
+            .write_access = None;
+    }
+
+    fn running_session(&self, card: &str) -> String {
+        let controller = &self.api.controller;
+        controller.board.ready(card).unwrap();
+        controller.board.mark_running(card).unwrap();
+        let session = controller
+            .sessions
+            .create("agent", &self.project, "goal")
+            .unwrap();
+        controller.sessions.link_card(card, &session.id).unwrap();
+        session.id
+    }
+
+    fn done(&self, card: &str) {
+        let board = &self.api.controller.board;
+        board.ready(card).unwrap();
+        board.mark_running(card).unwrap();
+        board.request_review(card).unwrap();
+        board.mark_done(card).unwrap();
+    }
+}
+
+#[test]
+fn an_account_without_write_access_cannot_requeue_or_guide_by_default() {
+    let f = Fixture::new();
+    let done = f.linked(17);
+    let running = f.linked(19);
+    f.done(&done);
+    let session = f.running_session(&running);
+    f.outside(17, "r1", EventKind::ChangesRequested, "Requeue this card");
+    f.outside(19, "c1", EventKind::Comment, "Guide the run");
+    f.sweep(Utc::now());
+    assert_eq!(f.status(&done), CardStatus::Done);
+    assert!(f
+        .api
+        .controller
+        .sessions
+        .injections(&session)
+        .unwrap()
+        .is_empty());
+    assert_eq!(f.feed(&done).len(), 1);
+    assert_eq!(f.feed(&done)[0]["not_on_allowlist"], true);
+    assert_eq!(
+        f.read("/api/notifications")
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["title"].as_str().unwrap().starts_with("Forge: "))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_failed_check_without_an_author_still_requeues_by_default() {
+    let f = Fixture::new();
+    let card = f.linked(17);
+    f.done(&card);
+    f.check_without_author(17, "ci1");
+    f.sweep(Utc::now());
+    assert_eq!(f.status(&card), CardStatus::Ready);
+}
+
+#[test]
+fn the_feed_mode_replaces_the_boolean_and_old_clients_never_select_anyone() {
+    let f = Fixture::new();
+    let path = f.settings_path();
+    let put = |body: Value| {
+        let (status, value) = f.request("PUT", &path, body, None);
+        assert_eq!(status, 200, "{value}");
+        value
+    };
+    let old = |listed: bool| f.settings(listed, &[]);
+    let new =
+        |mode: &str| json!({"enabled": true, "interval_seconds": 60, "mode": mode, "people": []});
+    assert_eq!(f.read(&path)["mode"], "collaborators");
+    assert_eq!(put(old(true))["mode"], "listed");
+    assert_eq!(put(old(false))["mode"], "collaborators");
+    assert_eq!(put(old(false))["mode"], "collaborators");
+    let anyone = put(new("anyone"));
+    assert_eq!(anyone["mode"], "anyone");
+    assert_eq!(anyone["allowlist_enabled"], false);
+    // An older panel sends back what it read, with its own checkbox value.
+    let mut echo = anyone.clone();
+    echo["interval_seconds"] = json!(90);
+    assert_eq!(put(echo.clone())["mode"], "anyone");
+    echo["allowlist_enabled"] = json!(true);
+    assert_eq!(put(echo)["mode"], "listed");
+    let mut echo = f.read(&path);
+    echo["mode"] = json!("anyone");
+    assert_eq!(put(echo)["mode"], "anyone");
+}
+
+#[test]
+fn the_anyone_mode_lets_an_outside_account_requeue() {
+    let f = Fixture::new();
+    let card = f.linked(17);
+    f.done(&card);
+    let mut body = f.settings(false, &[]);
+    body["mode"] = json!("anyone");
+    body.as_object_mut().unwrap().remove("allowlist_enabled");
+    assert_eq!(f.request("PUT", &f.settings_path(), body, None).0, 200);
+    f.outside(17, "r1", EventKind::ChangesRequested, "Requeue this card");
+    f.sweep(Utc::now());
+    assert_eq!(f.status(&card), CardStatus::Ready);
 }

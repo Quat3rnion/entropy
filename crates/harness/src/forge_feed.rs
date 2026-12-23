@@ -25,12 +25,74 @@ impl Person {
     }
 }
 
+/// Who can queue text for a run or return a card to Ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedMode {
+    /// Accounts with write access to the repository.
+    Collaborators,
+    /// The people in the list.
+    Listed,
+    Anyone,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedSettings {
     pub enabled: bool,
     pub interval_seconds: u32,
-    pub allowlist_enabled: bool,
+    #[serde(default)]
+    pub mode: Option<FeedMode>,
+    /// Kept for older clients: true when the mode is `listed`.
+    #[serde(default)]
+    pub allowlist_enabled: Option<bool>,
     pub people: Vec<Person>,
+}
+
+impl FeedSettings {
+    pub fn mode(&self) -> FeedMode {
+        self.mode.unwrap_or(match self.allowlist_enabled {
+            Some(true) => FeedMode::Listed,
+            _ => FeedMode::Collaborators,
+        })
+    }
+
+    pub(crate) fn with_mode(mut self, mode: FeedMode) -> Self {
+        self.mode = Some(mode);
+        self.allowlist_enabled = Some(mode == FeedMode::Listed);
+        self
+    }
+
+    /// The mode that a save selects. A client that knows only the boolean
+    /// sends the old mode back or none at all; it can never select `anyone`.
+    fn mode_after(&self, old: FeedMode) -> FeedMode {
+        match self.mode {
+            Some(mode) if mode != old => mode,
+            _ => match self.allowlist_enabled {
+                Some(true) => FeedMode::Listed,
+                Some(false) if old == FeedMode::Listed => FeedMode::Collaborators,
+                _ => old,
+            },
+        }
+    }
+
+    fn lists(&self, host: &str, name: Option<&str>) -> bool {
+        name.is_some_and(|name| self.people.iter().any(|person| person.matches(host, name)))
+    }
+
+    /// Whether this event can guide a run or return its card to Ready.
+    fn trusts(&self, host: &str, event: &RemoteEvent) -> bool {
+        match self.mode() {
+            FeedMode::Anyone => true,
+            FeedMode::Listed => self.lists(host, event.author.as_deref()),
+            // A check result counts unless it belongs to an outside change.
+            FeedMode::Collaborators => match event.kind {
+                EventKind::CheckFinished | EventKind::CheckFailed => {
+                    event.write_access != Some(false)
+                }
+                _ => event.write_access == Some(true),
+            },
+        }
+    }
 }
 
 impl Default for FeedSettings {
@@ -38,7 +100,8 @@ impl Default for FeedSettings {
         Self {
             enabled: true,
             interval_seconds: 60,
-            allowlist_enabled: false,
+            mode: Some(FeedMode::Collaborators),
+            allowlist_enabled: Some(false),
             people: vec![],
         }
     }
@@ -196,7 +259,8 @@ impl Controller {
         let mut ready = FeedSettings {
             people: vec![],
             ..proposed.clone()
-        };
+        }
+        .with_mode(proposed.mode_after(old.mode()));
         for person in &proposed.people {
             let person = if let Some(known) = old
                 .people
@@ -372,13 +436,7 @@ impl Controller {
                     {
                         continue;
                     }
-                    let not_on_allowlist = settings.allowlist_enabled
-                        && !event.author.as_ref().is_some_and(|name| {
-                            settings
-                                .people
-                                .iter()
-                                .any(|person| person.matches(&item.host, name))
-                        });
+                    let not_on_allowlist = !settings.trusts(&item.host, &event);
                     let id = stable_id(&link.card_id, &item.key(), &event.id);
                     let mut body = event.text;
                     if event.kind == EventKind::CheckFailed && !self.forge.has_feed_event(&id)? {
@@ -460,13 +518,8 @@ impl Controller {
             };
             let settings = self.forge.feed_settings(&card.project_id)?;
             let allowed = !event.not_on_allowlist
-                && (!settings.allowlist_enabled
-                    || event.author.as_ref().is_some_and(|name| {
-                        settings
-                            .people
-                            .iter()
-                            .any(|person| person.matches(&event.item.host, name))
-                    }));
+                && (settings.mode() != FeedMode::Listed
+                    || settings.lists(&event.item.host, event.author.as_deref()));
             let quoted = event.untrusted_quote();
             if self.notifications.has_forge_event(&event.id)?
                 || self

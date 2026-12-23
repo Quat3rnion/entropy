@@ -75,9 +75,13 @@ impl ForgeStore {
             )
             .optional()
             .map_err(err)?
-            .map(|s| serde_json::from_str(&s).map_err(err))
+            .map(|s| serde_json::from_str::<FeedSettings>(&s).map_err(err))
             .transpose()
-            .map(|settings| settings.unwrap_or_default())
+            .map(|settings| {
+                let settings = settings.unwrap_or_default();
+                let mode = settings.mode();
+                settings.with_mode(mode)
+            })
     }
 
     pub(crate) fn save_feed_settings(&self, project: &str, settings: &FeedSettings) -> Result<()> {

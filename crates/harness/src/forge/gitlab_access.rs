@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use url::Url;
 
 const PROVIDER: &str = "gitlab";
+const UNCONFIGURED: &str = "GitLab is not configured. Set ENTROPY_GITLAB_API and \
+     ENTROPY_GITLAB_WEB on the controller host, or use a project with a GitLab origin.";
 const CHANGED: &str = "The GitLab origin changed. Refresh token status and try again.";
 
 /// The canonical form of the legacy GitLab token surface: the origin the
@@ -34,11 +36,12 @@ fn canonical_surface(web: &str) -> Result<String, String> {
 /// host environment reference would be used at. Refused for a project whose
 /// consumer is a different surface (connected forge settings, or an enrolled
 /// origin the host endpoint does not match).
-fn legacy_surface(project: &Project, legacy: &GitLabEndpoints) -> Result<String, String> {
+fn legacy_surface(project: &Project, legacy: Option<&GitLabEndpoints>) -> Result<String, String> {
+    let legacy = legacy.ok_or(UNCONFIGURED)?;
     if local_legacy_binding(project, legacy) {
         return canonical_surface(&legacy.web);
     }
-    let binding = Binding::new(project, legacy)?;
+    let binding = Binding::new(project, Some(legacy))?;
     if binding.enrolled && !binding.matches(legacy) {
         return Err(
             "This project's GitLab origin does not use the legacy token surface; use the \
@@ -104,7 +107,7 @@ struct Binding {
 }
 
 impl Binding {
-    fn new(project: &Project, legacy: &GitLabEndpoints) -> Result<Self, String> {
+    fn new(project: &Project, legacy: Option<&GitLabEndpoints>) -> Result<Self, String> {
         let instances = ForgeInstances::from_env().map_err(|err| err.to_string())?;
         if super::connected::source_view(project, &instances)?.is_some() {
             return Err("Use the connected forge settings for this project.".into());
@@ -112,7 +115,7 @@ impl Binding {
         let enrolled = enrolled_origin(project).map_err(|err| err.to_string())?;
         let origin = match enrolled.as_deref() {
             Some(raw) => enrolled_web_origin(raw)?,
-            None => parse_origin(&legacy.web)?,
+            None => parse_origin(&legacy.ok_or(UNCONFIGURED)?.web)?,
         };
         Ok(Self {
             key: format!("{}:{origin}", project.id),
@@ -150,7 +153,7 @@ impl Controller {
             .lock_project_locations()
             .map_err(|err| err.to_string())?;
         let project = self.board.project(project).map_err(|err| err.to_string())?;
-        let binding = Binding::new(&project, &GitLab::endpoints_from_env())?;
+        let binding = Binding::new(&project, GitLab::endpoints_from_env().as_ref())?;
         let creds = &self.forge_credentials;
         let check = |origin: &str| {
             if origin == binding.origin {
@@ -188,7 +191,7 @@ impl Controller {
             .lock_project_locations()
             .map_err(|err| err.to_string())?;
         let project = self.board.project(project).map_err(|err| err.to_string())?;
-        let surface = legacy_surface(&project, &GitLab::endpoints_from_env())?;
+        let surface = legacy_surface(&project, GitLab::endpoints_from_env().as_ref())?;
         let consumer = crate::legacy_secrets::gitlab_consumer(&project.id);
         match op {
             LegacyTokenOp::Status => {
@@ -214,7 +217,10 @@ impl Controller {
         let legacy = GitLab::endpoints_from_env();
         let project = self.board.project(project).map_err(|err| err.to_string())?;
         let settings = self.forge.settings(&project.id)?;
-        if expected_host.is_none() && local_legacy_binding(&project, &legacy) {
+        let local = legacy
+            .as_ref()
+            .filter(|legacy| expected_host.is_none() && local_legacy_binding(&project, legacy));
+        if let Some(legacy) = local {
             // A stored binding replaces the host environment reference for
             // this exact project surface; a tombstone stops the consumer.
             let surface = canonical_surface(&legacy.web)?;
@@ -223,11 +229,13 @@ impl Controller {
                 &crate::legacy_secrets::gitlab_consumer(&project.id),
                 &surface,
             )? {
-                Some(token) => GitLab::from_env_with(&token, legacy).map_err(|err| err.to_string()),
-                None => legacy_client(&legacy, settings.token_var.as_deref()),
+                Some(token) => {
+                    GitLab::from_env_with(&token, legacy.clone()).map_err(|err| err.to_string())
+                }
+                None => legacy_client(legacy, settings.token_var.as_deref()),
             };
         }
-        let binding = match Binding::new(&project, &legacy) {
+        let binding = match Binding::new(&project, legacy.as_ref()) {
             Ok(binding) => binding,
             Err(error) => {
                 // An inherited origin can retain legacy CLI reads but cannot
@@ -256,25 +264,24 @@ impl Controller {
         if expected_host.is_some_and(|host| !host.eq_ignore_ascii_case(binding.host())) {
             return Err("The GitLab item is not on this project's GitLab origin.".into());
         }
-        let origin_matches = binding.matches(&legacy);
+        let origin_matches = legacy
+            .as_ref()
+            .is_some_and(|legacy| binding.matches(legacy));
         let token = self
             .forge_credentials
             .resolve_bound(PROVIDER, &binding.key)
             .map_err(|err| err.to_string())?;
         if let Some(token) = token {
-            let endpoints = if origin_matches {
-                legacy
-            } else {
-                binding.endpoints()
-            };
+            let endpoints = legacy
+                .filter(|_| origin_matches)
+                .unwrap_or_else(|| binding.endpoints());
             return GitLab::from_stored_pat(&token, endpoints).map_err(|err| err.to_string());
         }
 
-        // Legacy endpoint overrides belong to the controller host. Preserve
-        // them for projects without a remote, but do not send a host token to
-        // a different enrolled origin or use a mixed API/web pair there.
-        let legacy_matches = !binding.enrolled || origin_matches;
-        if legacy_matches {
+        // Host tokens and endpoint overrides belong to the configured GitLab.
+        // Never send them to another enrolled origin. A project without a
+        // remote reaches this point only with configured endpoints.
+        if let Some(legacy) = legacy.filter(|_| !binding.enrolled || origin_matches) {
             // A stored binding replaces the host environment reference for
             // this exact project surface; a tombstone stops the consumer.
             let surface = canonical_surface(&legacy.web)?;
@@ -291,7 +298,7 @@ impl Controller {
                     client
                 });
             }
-            let var = settings.token_var.as_deref().unwrap_or("GITLAB_TOKEN");
+            let var = token_variable(settings.token_var.as_deref())?;
             match GitLab::from_env(var, legacy) {
                 Ok(client) => {
                     return Ok(if binding.enrolled {
@@ -314,8 +321,9 @@ impl Controller {
     ) -> Result<crate::gitlab::GitLabIdentity, String> {
         let project = self.board.project(project).map_err(|err| err.to_string())?;
         let legacy = GitLab::endpoints_from_env();
+        let legacy = legacy.ok_or(UNCONFIGURED)?;
         if !local_legacy_binding(&project, &legacy) {
-            let binding = Binding::new(&project, &legacy)?;
+            let binding = Binding::new(&project, Some(&legacy))?;
             if binding.enrolled && !binding.matches(&legacy) {
                 return Err(
                     "The legacy token endpoints do not match this project's GitLab origin.".into(),
@@ -329,8 +337,18 @@ impl Controller {
 }
 
 fn legacy_client(endpoints: &GitLabEndpoints, variable: Option<&str>) -> Result<GitLab, String> {
-    GitLab::from_env(variable.unwrap_or("GITLAB_TOKEN"), endpoints.clone())
-        .map_err(|err| err.to_string())
+    GitLab::from_env(token_variable(variable)?, endpoints.clone()).map_err(|err| err.to_string())
+}
+
+/// A name saved before the rule existed is refused when it would be read.
+fn token_variable(saved: Option<&str>) -> Result<&str, String> {
+    match saved {
+        Some(name) if !crate::forge_store::gitlab_token_var(name) => {
+            Err(crate::forge_store::TOKEN_VAR_RULE.into())
+        }
+        Some(name) => Ok(name),
+        None => Ok("GITLAB_TOKEN"),
+    }
 }
 
 // The historical HTTP override is accepted only for a local legacy service
@@ -354,4 +372,24 @@ fn local_legacy_binding(project: &Project, endpoints: &GitLabEndpoints) -> bool 
     matches!(enrolled_origin(project), Ok(None))
         && loopback(&endpoints.web)
         && loopback(&endpoints.api)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::controller::Controller;
+
+    #[test]
+    fn an_ambient_token_gets_no_client_without_configured_endpoints() {
+        assert!(std::env::var_os("ENTROPY_GITLAB_API").is_none());
+        assert!(std::env::var_os("ENTROPY_GITLAB_WEB").is_none());
+        let dir = Controller::scratch("gitlab-unconfigured");
+        let controller = Controller::open_fixture(&dir, 1).unwrap();
+        let project = controller.board.create_project("No remote").unwrap().id;
+        std::env::set_var("GITLAB_TOKEN", "fixture-ambient-token");
+        // Building a client sends no request.
+        let built = controller.gitlab_client(&project, None).is_ok();
+        std::env::remove_var("GITLAB_TOKEN");
+        assert!(!built);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

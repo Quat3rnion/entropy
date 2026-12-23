@@ -384,10 +384,10 @@ group! {
         ("POST", "/api/cards/{card}/forge/activity/{event}/read", Operator),
     }
     GetForgeWhoami {
-        ("GET", "/api/forge/whoami", Viewer),
+        ("GET", "/api/forge/whoami", Operator),
     }
     GetForgeProjects {
-        ("GET", "/api/forge/projects", Viewer),
+        ("GET", "/api/forge/projects", Operator),
     }
     GetForgeIssues {
         ("GET", "/api/forge/issues", Viewer),
@@ -399,7 +399,7 @@ group! {
         ("GET", "/api/forge/comments", Viewer),
     }
     GetForgeBranches {
-        ("GET", "/api/forge/branches", Viewer),
+        ("GET", "/api/forge/branches", Operator),
     }
     DeleteForgeLinksId {
         ("DELETE", "/api/forge/links/{id}", Operator),

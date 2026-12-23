@@ -225,3 +225,29 @@ printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' "$reply"
     assert_eq!(stale_import.0, 400);
     assert!(stale_import.1.contains("The GitLab origin changed"));
 }
+
+#[test]
+fn an_ambient_token_is_not_used_without_configured_endpoints() {
+    let dir = Controller::scratch("gitlab-no-endpoint");
+    let c = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let project = c.board.create_project("No remote").unwrap().id;
+    assert!(std::env::var_os("ENTROPY_GITLAB_API").is_none());
+    assert!(std::env::var_os("ENTROPY_GITLAB_WEB").is_none());
+    std::env::set_var("GITLAB_TOKEN", "fixture-ambient-token");
+    let owner = c
+        .auth
+        .setup_owner("owner", "fixture-pass")
+        .unwrap()
+        .unwrap();
+    let api = Api::new(c);
+    // The request must stop before a client exists, so no host is contacted.
+    let (status, body) = api.handle_with_auth(
+        "GET",
+        &format!("/api/projects/{project}/forge/gitlab/legacy-token"),
+        "",
+        Some(&owner.token),
+    );
+    std::env::remove_var("GITLAB_TOKEN");
+    assert_ne!(status, 200, "{body}");
+    assert!(body.contains("ENTROPY_GITLAB_WEB"), "{body}");
+}

@@ -843,6 +843,11 @@ fn scripted_agent(scenario: &str) {
                     prompt_id = id;
                     continue;
                 }
+                if scenario == "leak" {
+                    leak_turn(&mut input);
+                    respond_typed(id, &PromptResponse::new(StopReason::EndTurn));
+                    continue;
+                }
                 capture_turn(&cwd);
                 let outcome = permission_roundtrip(&mut input);
                 write_json(&cwd.join("agent-permission.json"), &outcome);
@@ -911,6 +916,222 @@ fn capture_turn(cwd: &Path) {
                 ContentBlock::Text(TextContent::new("wrote agent-made.txt")),
             ))])),
     )));
+}
+
+/// Echo the declared secret in every kind of update, split across chunks.
+fn leak_turn(input: &mut BufReader<std::io::Stdin>) {
+    let value = std::env::var(TEST_SECRET).unwrap();
+    let (head, tail) = value.split_at(6);
+    let chunk = |text: String| ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+    notify_update(SessionUpdate::AgentThoughtChunk(chunk(format!(
+        "think {head}"
+    ))));
+    notify_update(SessionUpdate::AgentThoughtChunk(chunk(format!(
+        "{tail} thought"
+    ))));
+    notify_update(SessionUpdate::AgentMessageChunk(chunk(format!(
+        "key {head}"
+    ))));
+    notify_update(SessionUpdate::AgentMessageChunk(chunk(format!(
+        "{tail} done s3c"
+    ))));
+    notify_update(SessionUpdate::Plan(Plan::new(vec![PlanEntry::new(
+        format!("Use {value}"),
+        PlanEntryPriority::Medium,
+        PlanEntryStatus::Pending,
+    )])));
+    notify_update(SessionUpdate::ToolCall(
+        ToolCall::new("call-1", format!("echo {value}"))
+            .status(ToolCallStatus::InProgress)
+            .raw_input(json!({"command": format!("echo {value}")})),
+    ));
+    notify_update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "call-1",
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Completed)
+            .content(Some(vec![ToolCallContent::Content(Content::new(
+                ContentBlock::Text(TextContent::new(format!("printed {value}"))),
+            ))])),
+    )));
+    let request = RequestPermissionRequest::new(
+        "ses-scripted-1",
+        ToolCallUpdate::new(
+            "call-2",
+            ToolCallUpdateFields::new()
+                .title(format!("send {value}"))
+                .raw_input(json!({"body": value})),
+        ),
+        vec![PermissionOption::new(
+            "opt-reject",
+            "Reject",
+            PermissionOptionKind::RejectOnce,
+        )],
+    );
+    write_line(
+        &json!({"jsonrpc": "2.0", "id": 901, "method": "session/request_permission",
+            "params": serde_json::to_value(&request).unwrap()})
+        .to_string(),
+    );
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let message: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+        if message["id"] == 901 {
+            return;
+        }
+    }
+}
+
+#[test]
+fn declared_secrets_are_redacted_from_events_and_transcript() {
+    std::env::set_var(TEST_SECRET, SECRET_VALUE);
+    let fx = Fixture::new("leak");
+    let timeouts = AcpTimeouts {
+        approval: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let run = run_turn(&fx, "leak", &timeouts, None);
+    let outcome = run.outcome.expect("turn must succeed");
+    let joined = |name: &str| {
+        events_named(&run.events, name)
+            .iter()
+            .map(|event| event["text"].as_str().unwrap())
+            .collect::<String>()
+    };
+    assert_eq!(joined("delta"), "key [REDACTED] done s3c");
+    assert_eq!(joined("thinking"), "think [REDACTED] thought");
+    let events = serde_json::to_string(&run.events).unwrap();
+    assert!(!events.contains(SECRET_VALUE), "{events}");
+    let rows = transcript_texts(&fx.controller, &outcome.session_id);
+    assert!(rows.iter().any(|(role, _)| role == "tool"), "{rows:?}");
+    assert!(
+        rows.iter().all(|(_, text)| !text.contains(SECRET_VALUE)),
+        "{rows:?}"
+    );
+    std::fs::remove_dir_all(&fx.dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn declared_secrets_are_redacted_from_recorded_updates_and_the_diff() {
+    std::env::set_var(TEST_SECRET, SECRET_VALUE);
+    let fx = Fixture::new("leak-bound");
+    let ctl = fx.controller.clone();
+    let checkout = Controller::scratch("m108-leak-checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q"]);
+    std::fs::write(checkout.join("notes.txt"), "seed\n").unwrap();
+    git(&checkout, &["add", "notes.txt"]);
+    git(
+        &checkout,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@local",
+            "commit",
+            "-qm",
+            "seed",
+        ],
+    );
+    harness::git_projects::locate(&ctl.board, &fx.project, checkout.to_str().unwrap()).unwrap();
+    let script = r#"
+import json,os,sys
+def send(x): print(json.dumps(x),flush=True)
+def chunk(t): send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"remote-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":t}}}})
+for line in sys.stdin:
+ try: m=json.loads(line)
+ except ValueError: continue
+ meth=m.get("method",""); i=m.get("id")
+ if meth=="initialize": r={"protocolVersion":1,"agentCapabilities":{"loadSession":False}}
+ elif meth=="session/new": r={"sessionId":"remote-1"}
+ elif meth=="session/prompt":
+  v=os.environ["ACP_TEST_SECRET"]
+  chunk("key "+v[:6]); chunk(v[6:]+" done s3c")
+  open("notes.txt","a").write(v+"\n")
+  r={"stopReason":"end_turn"}
+ else: continue
+ send({"jsonrpc":"2.0","id":i,"result":r})
+"#;
+    let mut record = python_record("leak-fixture", script);
+    record.env_names = vec![TEST_SECRET.into()];
+    ctl.acp_agents.put(&record).unwrap();
+    let token = authed_operator(&ctl);
+    let api = harness::server::Api::new(ctl.clone());
+    let (status, body) = api.handle_with_auth(
+        "POST",
+        &format!("/api/projects/{}/acp/prompt", fx.project),
+        &json!({"agent": record.name, "prompt": "hi"}).to_string(),
+        Some(&token),
+    );
+    assert_eq!(status, 202, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let start = Instant::now();
+    while ctl.sessions.get(&id).unwrap().unwrap().status
+        == harness::sessions::SessionStatus::Running
+    {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let rows = transcript_texts(&ctl, &id);
+    let streamed: String = rows
+        .iter()
+        .filter(|(role, _)| role == "acp_update")
+        .filter_map(|(_, text)| {
+            serde_json::from_str::<Value>(text).unwrap()["content"]["text"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(streamed, "key [REDACTED] done s3c", "{rows:?}");
+    assert!(rows.iter().any(|(role, _)| role == "acp_git"), "{rows:?}");
+    assert!(
+        rows.iter().all(|(_, text)| !text.contains(SECRET_VALUE)),
+        "{rows:?}"
+    );
+    std::fs::remove_dir_all(&fx.dir).unwrap();
+    std::fs::remove_dir_all(&checkout).unwrap();
+}
+
+#[test]
+fn a_start_that_cannot_read_resource_limits_leaves_no_running_session() {
+    let fx = Fixture::new("limits");
+    let ctl = fx.controller.clone();
+    let checkout = Controller::scratch("m108-limits-checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q"]);
+    harness::git_projects::locate(&ctl.board, &fx.project, checkout.to_str().unwrap()).unwrap();
+    let record = python_record("limits-fixture", "pass");
+    ctl.acp_agents.put(&record).unwrap();
+    let token = authed_operator(&ctl);
+    let api = harness::server::Api::new(ctl.clone());
+    rusqlite::Connection::open(fx.dir.join("resources.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO settings VALUES (1,'broken') ON CONFLICT(id) DO UPDATE SET data='broken'",
+            [],
+        )
+        .unwrap();
+    let (status, body) = api.handle_with_auth(
+        "POST",
+        &format!("/api/projects/{}/acp/prompt", fx.project),
+        &json!({"agent": record.name, "prompt": "hi"}).to_string(),
+        Some(&token),
+    );
+    assert_ne!(status, 202, "{body}");
+    assert!(ctl
+        .sessions
+        .list(Some(&fx.project))
+        .unwrap()
+        .iter()
+        .all(|session| session.status != harness::sessions::SessionStatus::Running));
+    std::fs::remove_dir_all(&fx.dir).unwrap();
+    std::fs::remove_dir_all(&checkout).unwrap();
 }
 
 /// Ask for permission and report the outcome the client selected.

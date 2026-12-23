@@ -18,7 +18,19 @@ impl Api {
             GetProjectsProjectForge => {
                 let project_id = &parts[2];
                 match self.controller.forge_settings(project_id) {
-                    Ok(settings) => ok(json!(settings)),
+                    Ok(mut settings) => {
+                        // The variable name is for those who can change it.
+                        if self.auth_required()
+                            && !self
+                                .approval_principal_role(call.token)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|role| role >= crate::auth::Role::Operator)
+                        {
+                            settings.token_var = None;
+                        }
+                        ok(json!(settings))
+                    }
                     Err(err) => bad(&err),
                 }
             }
@@ -77,6 +89,9 @@ impl Api {
                     .unwrap_or(1);
                 let state = query_param(path, "state").unwrap_or_else(|| "all".into());
                 let labels = query_param(path, "labels");
+                if let Some(refused) = self.unsaved_gitlab_project(&project, &gitlab) {
+                    return refused;
+                }
                 match self.controller.gitlab_client(&project, None) {
                     Ok(client) => match client.issues(&gitlab, &state, labels.as_deref(), page) {
                         Ok((items, next)) => ok(json!({"items": items, "next": next})),
@@ -92,6 +107,9 @@ impl Api {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(1);
                 let state = query_param(path, "state").unwrap_or_else(|| "all".into());
+                if let Some(refused) = self.unsaved_gitlab_project(&project, &gitlab) {
+                    return refused;
+                }
                 match self.controller.gitlab_client(&project, None) {
                     Ok(client) => match client.merge_requests(&gitlab, &state, page) {
                         Ok((items, next)) => ok(json!({"items": items, "next": next})),
@@ -106,6 +124,9 @@ impl Api {
                 let page = query_param(path, "page")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(1);
+                if let Some(refused) = self.unsaved_gitlab_project(&project, &gitlab) {
+                    return refused;
+                }
                 let kind = query_param(path, "kind").unwrap_or_else(|| "issue".into());
                 let iid: u64 = match query_param(path, "iid").and_then(|v| v.parse().ok()) {
                     Some(value) => value,
@@ -335,6 +356,22 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+        }
+    }
+}
+
+impl Api {
+    /// The credential can see more than one GitLab project. Items are read only
+    /// from the one that is saved for this Entropy project.
+    fn unsaved_gitlab_project(&self, project: &str, gitlab: &str) -> Option<(u16, String)> {
+        match self.controller.forge_settings(project) {
+            Ok(settings) if settings.gitlab_project.as_deref() == Some(gitlab) => None,
+            Ok(_) => Some((
+                403,
+                json!({"error": "Save this GitLab project in the project settings first."})
+                    .to_string(),
+            )),
+            Err(err) => Some(bad(&err)),
         }
     }
 }

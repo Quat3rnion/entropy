@@ -3,6 +3,7 @@
 //! only in disposable local repositories.
 
 use chrono::Utc;
+use harness::auth::Role;
 use harness::controller::Controller;
 use harness::fixture::DisposableRepo;
 use harness::forge_store::{ForgeLinkKind, ForgeSettings, ForgeStore};
@@ -152,6 +153,12 @@ fn client(base: &str, token: &str) -> Result<gitlab::GitLab, gitlab::ForgeApiErr
     )
 }
 
+/// The GitLab endpoints are process-wide: one controller test at a time.
+fn endpoint_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 fn set_env(name: &str, value: &str) {
     std::env::set_var(name, value);
 }
@@ -159,7 +166,7 @@ fn set_env(name: &str, value: &str) {
 #[test]
 fn whoami_projects_issues_and_merge_requests_round_trip() {
     let mock = serve_mock();
-    set_env("ENTROPY_M33_TOKEN", "correct-token");
+    set_env("ENTROPY_M33_GITLAB_TOKEN", "correct-token");
     let forge = client(&mock.base, "correct-token").unwrap();
 
     let identity = forge.whoami().unwrap();
@@ -240,13 +247,13 @@ fn forge_store_persists_links_and_settings_without_secrets() {
         .save_settings(&ForgeSettings {
             project_id: "p".to_string(),
             gitlab_project: Some("g%2Fp".to_string()),
-            token_var: Some("ENTROPY_M33_TOKEN".to_string()),
+            token_var: Some("ENTROPY_M33_GITLAB_TOKEN".to_string()),
             account: Some("entropy-bot".to_string()),
             default_branch: Some("main".to_string()),
             updated_at: Utc::now(),
         })
         .unwrap();
-    assert_eq!(saved.token_var.as_deref(), Some("ENTROPY_M33_TOKEN"));
+    assert_eq!(saved.token_var.as_deref(), Some("ENTROPY_M33_GITLAB_TOKEN"));
     assert!(store
         .save_settings(&ForgeSettings {
             project_id: "p".to_string(),
@@ -286,9 +293,11 @@ fn forge_store_persists_links_and_settings_without_secrets() {
 
 #[test]
 fn forge_api_endpoints_link_import_and_sync() {
+    let _endpoints = endpoint_lock();
     let mock = serve_mock();
-    set_env("ENTROPY_M33_TOKEN", "correct-token");
+    set_env("ENTROPY_M33_GITLAB_TOKEN", "correct-token");
     set_env("ENTROPY_GITLAB_API", &format!("{}/api/v4", mock.base));
+    set_env("ENTROPY_GITLAB_WEB", &mock.base);
     let controller =
         Arc::new(Controller::open_fixture(&Controller::scratch("m33-api"), 1).unwrap());
     let api = Api::new(controller.clone());
@@ -297,7 +306,7 @@ fn forge_api_endpoints_link_import_and_sync() {
     let (status, body) = api.handle(
         "PUT",
         &format!("/api/projects/{}/forge", project.id),
-        &json!({"gitlab_project":"g%2Fp","token_var":"ENTROPY_M33_TOKEN","default_branch":"main"})
+        &json!({"gitlab_project":"g%2Fp","token_var":"ENTROPY_M33_GITLAB_TOKEN","default_branch":"main"})
             .to_string(),
     );
     assert_eq!(status, 200, "{body}");
@@ -396,7 +405,7 @@ fn forge_api_endpoints_link_import_and_sync() {
     assert_eq!(status, 200);
 
     // A missing token is an honest error, not a crash.
-    std::env::remove_var("ENTROPY_M33_TOKEN");
+    std::env::remove_var("ENTROPY_M33_GITLAB_TOKEN");
     let (status, body) = api.handle(
         "GET",
         &format!(
@@ -415,7 +424,7 @@ fn forge_api_endpoints_link_import_and_sync() {
 #[test]
 fn comments_post_and_issue_state_updates() {
     let mock = serve_mock();
-    set_env("ENTROPY_M33_TOKEN", "correct-token");
+    set_env("ENTROPY_M33_GITLAB_TOKEN", "correct-token");
     let forge = client(&mock.base, "correct-token").unwrap();
     let posted = forge
         .comment(
@@ -431,4 +440,97 @@ fn comments_post_and_issue_state_updates() {
         .update_issue("g%2Fp", 2, None, Some("entropy-done"), None)
         .unwrap();
     assert!(updated.labels.contains(&"entropy-done".to_string()));
+}
+
+#[test]
+fn viewers_read_the_saved_gitlab_project_only() {
+    let _endpoints = endpoint_lock();
+    let mock = serve_mock();
+    set_env("ENTROPY_M33_VIEW_GITLAB_TOKEN", "correct-token");
+    set_env("ENTROPY_GITLAB_API", &format!("{}/api/v4", mock.base));
+    set_env("ENTROPY_GITLAB_WEB", &mock.base);
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m33-view"), 1).unwrap());
+    let api = Api::new(controller.clone());
+    let project = controller.board.create_project("demo").unwrap().id;
+    let settings = format!("/api/projects/{project}/forge");
+    let saved = json!({"gitlab_project":"g%2Fp","token_var":"ENTROPY_M33_VIEW_GITLAB_TOKEN"});
+    let (status, body) = api.handle("PUT", &settings, &saved.to_string());
+    assert_eq!(status, 200, "{body}");
+    let token = |name: &str, role| {
+        let password = "m33-test-password-not-shared";
+        controller.auth.set_password(name, role, password).unwrap();
+        controller
+            .auth
+            .authenticate(name, password)
+            .unwrap()
+            .unwrap()
+            .token
+    };
+    token("owner", Role::Owner);
+    let viewer = token("viewer", Role::Viewer);
+    let operator = token("operator", Role::Operator);
+    controller.auth.set_required(true).unwrap();
+    let get = |path: &str, token: &str| api.handle_with_auth("GET", path, "", Some(token));
+    let items = |kind: &str, gitlab: &str| {
+        format!("/api/forge/{kind}?project={project}&gitlab_project={gitlab}&iid=1")
+    };
+    for kind in ["issues", "merge_requests", "comments"] {
+        let (status, body) = get(&items(kind, "g%2Fp"), &viewer);
+        assert_eq!(status, 200, "{kind}: {body}");
+        let (status, body) = get(&items(kind, "other%2Fprivate"), &viewer);
+        assert_eq!(status, 403, "{kind}: {body}");
+        assert_eq!(get(&items(kind, "other%2Fprivate"), &operator).0, 403);
+    }
+    assert!(
+        !mock
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("other%2Fprivate")),
+        "the controller asked for an unsaved project"
+    );
+    for path in [
+        format!("/api/forge/whoami?project={project}"),
+        format!("/api/forge/projects?project={project}"),
+        format!("/api/forge/branches?project={project}&gitlab_project=g%2Fp"),
+    ] {
+        assert_eq!(get(&path, &viewer).0, 403, "{path}");
+        assert_eq!(get(&path, &operator).0, 200, "{path}");
+    }
+    let shown = parsed(&get(&settings, &viewer).1);
+    assert_eq!(shown["gitlab_project"], "g%2Fp");
+    assert!(shown["token_var"].is_null(), "{shown}");
+    assert_eq!(
+        parsed(&get(&settings, &operator).1)["token_var"],
+        "ENTROPY_M33_VIEW_GITLAB_TOKEN"
+    );
+}
+
+#[test]
+fn a_token_variable_must_be_a_gitlab_token_name() {
+    let store = ForgeStore::open_in_memory().unwrap();
+    let save = |name: &str| {
+        store.save_settings(&ForgeSettings {
+            project_id: "p".into(),
+            gitlab_project: None,
+            token_var: Some(name.into()),
+            account: None,
+            default_branch: None,
+            updated_at: Utc::now(),
+        })
+    };
+    for name in ["GITLAB_TOKEN", "ACME_GITLAB_TOKEN", "GITLAB_PAT"] {
+        assert!(save(name).is_ok(), "{name}");
+    }
+    for name in [
+        "GITHUB_TOKEN",
+        "OPENAI_API_KEY",
+        "HOME",
+        "ENTROPY_TOKEN",
+        "GITLAB_HOST",
+    ] {
+        assert!(save(name).is_err(), "{name}");
+    }
 }

@@ -23,15 +23,6 @@ pub struct GitLabEndpoints {
     pub web: String,
 }
 
-impl Default for GitLabEndpoints {
-    fn default() -> Self {
-        Self {
-            api: "https://git.lumina.software/api/v4".to_string(),
-            web: "https://git.lumina.software".to_string(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GitLabIssue {
     pub iid: u64,
@@ -420,28 +411,24 @@ pub struct GitLab {
 }
 
 impl GitLab {
+    /// The GitLab that host environment tokens belong to. There is no built-in
+    /// host: both `ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB` must be set.
+    pub fn endpoints_from_env() -> Option<GitLabEndpoints> {
+        let read = |name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty())
+        };
+        Some(GitLabEndpoints {
+            api: read("ENTROPY_GITLAB_API")?,
+            web: read("ENTROPY_GITLAB_WEB")?,
+        })
+    }
+
     /// Read the token from the controller host environment. `var` names the
     /// variable; the value never leaves this module except in Authorization
     /// headers.
-    /// Endpoints default to the production GitLab, overridable with
-    /// `ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB` for tests and mirrors.
-    pub fn endpoints_from_env() -> GitLabEndpoints {
-        let mut endpoints = GitLabEndpoints::default();
-        if let Ok(api) = std::env::var("ENTROPY_GITLAB_API") {
-            let api = api.trim().trim_end_matches('/').to_string();
-            if !api.is_empty() {
-                endpoints.api = api;
-            }
-        }
-        if let Ok(web) = std::env::var("ENTROPY_GITLAB_WEB") {
-            let web = web.trim().trim_end_matches('/').to_string();
-            if !web.is_empty() {
-                endpoints.web = web;
-            }
-        }
-        endpoints
-    }
-
     pub fn from_env(var: &str, endpoints: GitLabEndpoints) -> Result<Self, ForgeApiError> {
         let token = std::env::var(var)
             .ok()
@@ -513,6 +500,14 @@ impl GitLab {
             },
             legacy_link_origin: None,
         })
+    }
+
+    /// Names the server that answers, for cached lookups.
+    pub(crate) fn access_scope(&self) -> &str {
+        match &self.transport {
+            Transport::Rest { api, .. } => api,
+            Transport::Glab { host } => host,
+        }
     }
 
     pub(crate) fn can_comment(&self) -> bool {

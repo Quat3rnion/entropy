@@ -10,7 +10,8 @@ use crate::gitlab::{url_encode, GitLab};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 pub(crate) fn feed_reader(
     controller: &Controller,
@@ -81,9 +82,25 @@ fn event(
         at,
         author,
         bot,
+        write_access: association(value),
         url: url.into(),
         text: description,
     })
+}
+
+/// GitHub states the relation of an author on comments, reviews and items.
+fn association(value: &Value) -> Option<bool> {
+    value["author_association"]
+        .as_str()
+        .map(|relation| matches!(relation, "OWNER" | "MEMBER" | "COLLABORATOR"))
+}
+
+/// A pull request from a fork whose author has no write access. Entropy's own
+/// pull requests are not outside changes.
+fn outside_pull(item: &Item, pull: &Value, identity: &str) -> bool {
+    !text(pull, "/head/repo/full_name").eq_ignore_ascii_case(&item.repo)
+        && !text(pull, "/user/login").eq_ignore_ascii_case(identity)
+        && association(pull) != Some(true)
 }
 
 fn required(value: &Value, field: &str) -> Result<String, ForgeError> {
@@ -221,15 +238,15 @@ impl FeedForge for GitHub {
         for row in gh_pages(self, &format!("{issue}/timeline"), None)? {
             if let Some((kind, body)) = gh_state(&row) {
                 if let Some(created) = at(&row, "/created_at") {
-                    events.extend(event(
-                        &row,
-                        "timeline",
-                        kind,
-                        created,
-                        "actor",
-                        &item.url(),
-                        body,
-                    ));
+                    let observed =
+                        event(&row, "timeline", kind, created, "actor", &item.url(), body);
+                    events.extend(observed.map(|mut observed| {
+                        // Only an account with write access can merge.
+                        if kind == EventKind::Merged {
+                            observed.write_access = Some(true);
+                        }
+                        observed
+                    }));
                 }
             }
         }
@@ -247,10 +264,12 @@ impl FeedForge for GitHub {
             }
         }
         let mut state = gh_item_state(&issue_row);
+        let mut outside = false;
         if item.kind == ForgeLinkKind::MergeRequest {
             let pull = format!("repos/{}/pulls/{}", item.repo, item.number);
             let pr = self.feed_api(&pull)?;
             state = gh_item_state(&pr);
+            outside = outside_pull(item, &pr, &identity);
             for row in gh_pages(self, &format!("{pull}/reviews"), None)? {
                 let kind = match row["state"].as_str() {
                     Some("APPROVED") => EventKind::Approved,
@@ -367,6 +386,16 @@ impl FeedForge for GitHub {
                             ),
                         ));
                     }
+                }
+            }
+        }
+        if outside {
+            for event in &mut events {
+                if matches!(
+                    event.kind,
+                    EventKind::CheckFinished | EventKind::CheckFailed
+                ) {
+                    event.write_access = Some(false);
                 }
             }
         }
@@ -505,7 +534,7 @@ fn github_pushes(
         let Some(sha) = sha(text(&row, "/after")) else {
             continue;
         };
-        events.extend(event(
+        let observed = event(
             &row,
             "push",
             EventKind::Push,
@@ -513,7 +542,11 @@ fn github_pushes(
             "actor",
             &item.url(),
             format!("Head updated to {sha}."),
-        ));
+        );
+        events.extend(observed.map(|mut observed| {
+            observed.write_access = Some(repo.eq_ignore_ascii_case(&item.repo));
+            observed
+        }));
     }
     Ok(events)
 }
@@ -563,6 +596,48 @@ fn gl_pages(client: &GitLab, path: &str) -> Result<Vec<Value>, ForgeError> {
             None => return Ok(all),
         }
     }
+}
+
+/// Developer, the lowest GitLab role that can push.
+const GITLAB_WRITE: u64 = 30;
+const ACCESS_LIFE: Duration = Duration::from_secs(300);
+const ACCESS_ENTRIES: usize = 256;
+
+static ACCESS: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(Default::default);
+
+/// Whether a user can push to the project. A failed lookup is not trusted and
+/// not remembered; a rate limit stops the poll so that the event is read again.
+fn gl_write_access(client: &GitLab, project: &str, user: u64) -> Result<bool, ForgeError> {
+    let key = format!("{}\0{project}\0{user}", client.access_scope());
+    let known = ACCESS
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).copied())
+        .filter(|(at, _)| at.elapsed() < ACCESS_LIFE);
+    if let Some((_, write)) = known {
+        return Ok(write);
+    }
+    let members = match gl_get(client, &format!("{project}/members/all?user_ids={user}")) {
+        Ok(members) => members,
+        Err(err @ ForgeError::RateLimited(_)) => return Err(err),
+        Err(_) => return Ok(false),
+    };
+    let Some(members) = members.as_array() else {
+        return Ok(false);
+    };
+    let write = members.iter().any(|member| {
+        member["id"].as_u64() == Some(user) && member["access_level"].as_u64() >= Some(GITLAB_WRITE)
+    });
+    if let Ok(mut cache) = ACCESS.lock() {
+        if cache.len() >= ACCESS_ENTRIES {
+            cache.retain(|_, (at, _)| at.elapsed() < ACCESS_LIFE);
+        }
+        if cache.len() >= ACCESS_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, (Instant::now(), write));
+    }
+    Ok(write)
 }
 
 fn gl_project(item: &Item) -> String {
@@ -724,10 +799,44 @@ impl FeedForge for GitLab {
                 }
             }
         }
+        let is_check =
+            |kind: EventKind| matches!(kind, EventKind::CheckFinished | EventKind::CheckFailed);
+        for event in &mut events {
+            // Jobs of a merge request from this project need no lookup.
+            if is_check(event.kind) {
+                continue;
+            }
+            let Some(&id) = event.author.as_ref().and_then(|name| authors.get(name)) else {
+                continue;
+            };
+            if !event
+                .author
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&identity))
+            {
+                event.write_access = Some(gl_write_access(self, &project, id)?);
+            }
+        }
+        let source = record["source_project_id"].as_u64();
+        if item.kind == ForgeLinkKind::MergeRequest
+            && source != record["target_project_id"].as_u64()
+            && !text(&record, "/author/username").eq_ignore_ascii_case(&identity)
+        {
+            let trusted = match record["author"]["id"].as_u64() {
+                Some(id) => gl_write_access(self, &project, id)?,
+                None => false,
+            };
+            if !trusted {
+                for event in events.iter_mut().filter(|event| is_check(event.kind)) {
+                    event.write_access = Some(false);
+                }
+            }
+        }
         // The note and job API embed UserBasic, which omits the bot flag.
         // Resolve each reported identity on this same authenticated host.
         let mut bots = HashSet::new();
-        for (name, id) in authors {
+        for (name, &id) in &authors {
+            let name = name.clone();
             if name.eq_ignore_ascii_case(&identity) {
                 continue;
             }
@@ -805,6 +914,36 @@ mod tests {
                 Some(EventKind::Comment)
             );
         }
+    }
+
+    #[test]
+    fn github_write_access_follows_the_stated_relation_and_fork_origin() {
+        for (relation, write) in [
+            ("OWNER", Some(true)),
+            ("MEMBER", Some(true)),
+            ("COLLABORATOR", Some(true)),
+            ("CONTRIBUTOR", Some(false)),
+            ("NONE", Some(false)),
+        ] {
+            assert_eq!(association(&json!({"author_association": relation})), write);
+        }
+        assert_eq!(association(&json!({})), None);
+        let item = Item {
+            forge: ForgeKind::GitHub,
+            host: "github.com".into(),
+            repo: "example/project".into(),
+            kind: ForgeLinkKind::MergeRequest,
+            number: 1,
+        };
+        let pull = |repo: &str, login: &str, relation: &str| {
+            json!({"head": {"repo": {"full_name": repo}}, "user": {"login": login},
+                "author_association": relation})
+        };
+        let outside = |pull| outside_pull(&item, &pull, "entropy");
+        assert!(outside(pull("someone/project", "someone", "CONTRIBUTOR")));
+        assert!(!outside(pull("Example/Project", "someone", "NONE")));
+        assert!(!outside(pull("someone/project", "someone", "COLLABORATOR")));
+        assert!(!outside(pull("fork/project", "Entropy", "NONE")));
     }
 
     #[test]

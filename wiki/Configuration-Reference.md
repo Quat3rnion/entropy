@@ -32,8 +32,8 @@ This page lists operator-facing environment variables and profile defaults. Set 
 | `ENTROPY_MODELS_DEV_URL` | `https://models.dev/api.json`. |
 | `ENTROPY_PUBLIC_URL` | Unset; no public base URL override. |
 | `ENTROPY_PLUGIN_JCO` | `/usr/bin/jco`; set an absolute path to another executable. |
-| `ENTROPY_GITLAB_API` | `https://git.lumina.software/api/v4`. |
-| `ENTROPY_GITLAB_WEB` | `https://git.lumina.software`. |
+| `ENTROPY_GITLAB_API` | Not set. Set it together with `ENTROPY_GITLAB_WEB` to use a token from the controller environment, or a project without a remote. |
+| `ENTROPY_GITLAB_WEB` | Not set. The web address of the same GitLab. |
 | `ENTROPY_FORGE_CALL_TIMEOUT_MS` | `45000` milliseconds. |
 | `ENTROPY_SURREAL_URL`, `ENTROPY_SURREAL_NAMESPACE`, `ENTROPY_SURREAL_DATABASE` | Unset; required for an external SurrealDB install. |
 | `ENTROPY_SURREAL_DECLARED_SYNC` | Unset; an optional declaration, not a check of server durability. |
@@ -44,9 +44,9 @@ The CLI uses `ENTROPY_URL=http://127.0.0.1:8080` by default. `ENTROPY_TOKEN` and
 
 For provider credentials, select the host environment variable in the provider settings.
 
-New GitLab setups do not need a token environment variable. Run `glab auth login --hostname <host>` as the account that runs the controller. Select **Test connection** after sign-in. A signed-in Admin or Owner can add, replace, or remove the personal access token stored for this Entropy project. Use the **Connection** panel on the **GitLab** page. Use a token with `api` scope. The panel masks the value. The controller encrypts the token and binds it to the Entropy project and its imported HTTPS origin. If the project has no remote, the configured `ENTROPY_GITLAB_WEB` endpoint supplies the trusted default origin.
+New GitLab setups do not need a token environment variable. Run `glab auth login --hostname <host>` as the account that runs the controller. Select **Test connection** after sign-in. A signed-in Admin or Owner can add, replace, or remove the personal access token stored for this Entropy project. Use the **Connection** panel on the **GitLab** page. Use a token with `api` scope. The panel masks the value. The controller encrypts the token and binds it to the Entropy project and its imported HTTPS origin. If the project has no remote, `ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB` must be set. They supply the trusted origin.
 
-Select **Test connection** separately after you save or replace the token. Existing GitLab token-variable references still work when the project has no remote or when the configured `ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB` origins match the imported origin. For a different imported origin, use the saved project token or controller-host GitLab CLI sign-in. The controller uses the token for GitLab connection checks, project discovery, reading, linking, and importing items.
+Select **Test connection** separately after you save or replace the token. Existing GitLab token-variable references work when `ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB` are set, and the project has no remote or their origins match the imported origin. The variable name must contain the word GITLAB and end with TOKEN or _PAT. For a different imported origin, use the saved project token or controller-host GitLab CLI sign-in. The controller uses the token for GitLab connection checks, project discovery, reading, linking, and importing items.
 
 The token does not provide Git transport or autonomous publication credentials. GitLab publication still uses the GitLab CLI and the configured Git/SSH credentials. Existing publication gates still apply.
 

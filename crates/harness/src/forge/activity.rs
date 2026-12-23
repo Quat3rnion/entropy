@@ -70,6 +70,9 @@ pub struct RemoteEvent {
     pub kind: EventKind,
     pub author: Option<String>,
     pub bot: bool,
+    /// Write access of the author to the repository; `None` when unknown.
+    /// `Some(false)` on a check marks a change from outside the repository.
+    pub write_access: Option<bool>,
     pub url: String,
     pub text: String,
     pub at: DateTime<Utc>,

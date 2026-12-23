@@ -508,6 +508,11 @@ impl crate::controller::Controller {
                 .to_string()
                 .as_bytes(),
         );
+        let minutes = sandbox.settings.max_minutes.filter(|minutes| *minutes > 0);
+        let (timeouts, hold) = turn_limits(
+            &self.resources,
+            minutes.map(|minutes| Duration::from_secs(u64::from(minutes) * 60)),
+        )?;
         let mut active = self
             .acp_active
             .lock()
@@ -553,11 +558,6 @@ impl crate::controller::Controller {
         let cancel = crate::subagents::Cancellation::new(&self.sessions, &id);
         // External harnesses can launch heavy tools without telling us which command runs.
         // Reserve a build slot for the entire process instead of guessing from the launcher.
-        let minutes = sandbox.settings.max_minutes.filter(|minutes| *minutes > 0);
-        let (timeouts, hold) = turn_limits(
-            &self.resources,
-            minutes.map(|minutes| Duration::from_secs(u64::from(minutes) * 60)),
-        )?;
         sandbox.resources = Some(
             crate::resource_guard::Scope::new(self.resources.clone(), &id, Some(&id), None)
                 .explicit("build", false, Some(hold))
@@ -738,6 +738,7 @@ impl crate::controller::Controller {
 }
 
 pub mod card;
+mod redact;
 
 /// Drive one prompt turn bound to an existing recorded session. The card-run
 /// bridge uses this: the session, the sandbox and the checkout are owned by
@@ -957,7 +958,9 @@ fn discover_with_sandbox(
         }
     });
     let bridge = Lines::new(StdinWriter { tx: writer_tx }, line_rx);
-    let result = discovery_connection(bridge, timeouts, checkout, legacy, resume);
+    let masked = redact::Secrets::new(secrets.iter().map(|(_, value)| *value));
+    let result = discovery_connection(bridge, timeouts, checkout, legacy, resume)
+        .map_err(|err| masked.text(&err));
     // Teardown ladder, identical to a prompt turn: the connection already
     // closed the agent's stdin; give it a bounded moment, then kill it.
     let exited = wait_for_exit(&mut child, TEARDOWN_WAIT);
@@ -1128,6 +1131,7 @@ fn drive(
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let (mut child, plan) = sandbox.spawn(checkout, &record.command, &record.args, &secrets)?;
+    let masked = redact::Secrets::new(secrets.iter().map(|(_, value)| *value));
     let unconfined = plan.unconfined_reason().map(str::to_string);
     let stdin = child
         .stdin
@@ -1227,6 +1231,9 @@ fn drive(
         profile: bound.as_ref().map(|b| b.profile),
         project,
         permit: sandbox.resource_permit.as_deref(),
+        secrets: &masked,
+        record_updates: bound.is_some(),
+        held: None,
     };
     let mut turn_end: TurnEnd;
     let mut opened = false;
@@ -1271,18 +1278,13 @@ fn drive(
                     );
                 }
             }
-            DriverMsg::Initialized(agent_info) => state.agent_info = agent_info,
-            DriverMsg::Update(notification) => {
-                if bound.is_some() {
-                    let _ = sessions.append(
-                        &session.id,
-                        "acp_update",
-                        &json!(notification.update).to_string(),
-                    );
-                }
-                state.handle_update(&mut sink, notification)
+            DriverMsg::Initialized(agent_info) => {
+                state.agent_info = agent_info.map(|info| masked.value(info))
             }
-            DriverMsg::Permission(pending) => {
+            DriverMsg::Update(notification) => state.handle_update(&mut sink, notification),
+            DriverMsg::Permission(mut pending) => {
+                state.flush(&mut sink);
+                pending.redact(&masked);
                 let decision = decide_permission(&mut state, &mut sink, &pending);
                 let _ = pending.reply.send(decision);
             }
@@ -1308,12 +1310,15 @@ fn drive(
     }
 
     // 8. Record the turn: assistant text, then the Git reconciliation.
+    state.flush(&mut sink);
     if !state.assistant_text.is_empty() {
-        let _ = state
-            .sessions
-            .append(state.session_id, "assistant", &state.assistant_text);
+        let _ = state.sessions.append(
+            state.session_id,
+            "assistant",
+            &masked.text(&state.assistant_text),
+        );
     }
-    let reconciliation = reconcile(checkout, &before, &sandbox);
+    let reconciliation = reconcile(checkout, &before, &sandbox, &masked);
     let entry = json!({
         "name": "acp_git_reconciliation",
         "repository": reconciliation.repository,
@@ -1353,7 +1358,7 @@ fn drive(
             let _ = state
                 .sessions
                 .set_status(state.session_id, SessionStatus::Failed);
-            Err(err)
+            Err(masked.text(&err))
         }
         TurnEnd::Stopped(reason) => {
             let _ = state
@@ -1784,29 +1789,123 @@ struct TurnState<'a> {
     assistant_text: String,
     tool_names: std::collections::HashMap<String, String>,
     agent_info: Option<Value>,
+    secrets: &'a redact::Secrets,
+    /// Card and chat sessions also keep each raw update.
+    record_updates: bool,
+    held: Option<HeldMessage>,
+}
+
+/// The streamed message that is in progress.
+struct HeldMessage {
+    kind: &'static str,
+    /// The last update of this message, without its text.
+    update: Value,
+    text: redact::Held,
+}
+
+impl PendingPermission {
+    fn redact(&mut self, secrets: &redact::Secrets) {
+        self.tool_call_id = secrets.text(&self.tool_call_id);
+        self.title = secrets.text(&self.title);
+        self.name = self.name.take().map(|name| secrets.text(&name));
+        self.raw_input = self.raw_input.take().map(|input| secrets.value(input));
+    }
 }
 
 impl TurnState<'_> {
+    fn record_update(&self, update: &Value) {
+        if self.record_updates {
+            let _ = self
+                .sessions
+                .append(self.session_id, "acp_update", &update.to_string());
+        }
+    }
+
+    /// Show one settled piece of a streamed message.
+    fn show(
+        &self,
+        sink: &mut Option<&mut dyn FnMut(ChatEvent)>,
+        kind: &str,
+        mut update: Value,
+        piece: String,
+    ) {
+        if piece.is_empty() {
+            return;
+        }
+        update["content"]["text"] = Value::String(piece.clone());
+        self.record_update(&update);
+        match kind {
+            "agent_message_chunk" => emit(sink, ChatEvent::Delta(piece)),
+            "agent_thought_chunk" => emit(sink, ChatEvent::Thinking(piece)),
+            _ => {}
+        }
+    }
+
+    /// End the message in progress.
+    fn flush(&mut self, sink: &mut Option<&mut dyn FnMut(ChatEvent)>) {
+        if let Some(mut held) = self.held.take() {
+            let piece = held.text.flush(self.secrets);
+            self.show(sink, held.kind, held.update, piece);
+        }
+    }
+
+    fn chunk(
+        &mut self,
+        sink: &mut Option<&mut dyn FnMut(ChatEvent)>,
+        kind: &'static str,
+        update: Value,
+        text: &str,
+    ) {
+        if self.held.as_ref().is_some_and(|held| held.kind != kind) {
+            self.flush(sink);
+        }
+        let held = self.held.get_or_insert_with(|| HeldMessage {
+            kind,
+            update: Value::Null,
+            text: Default::default(),
+        });
+        let piece = held.text.push(self.secrets, text);
+        let update = self.secrets.value(update);
+        held.update = update.clone();
+        self.show(sink, kind, update, piece);
+    }
+
     fn handle_update(
         &mut self,
         sink: &mut Option<&mut dyn FnMut(ChatEvent)>,
         notification: SessionNotification,
     ) {
-        match notification.update {
-            agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(chunk) => {
-                if let Some(text) = text_of(chunk.content) {
-                    emit(sink, ChatEvent::Delta(text.clone()));
+        use agent_client_protocol::v1::schema::SessionUpdate;
+        let raw = json!(notification.update);
+        let streamed = match &notification.update {
+            SessionUpdate::AgentMessageChunk(chunk) => Some(("agent_message_chunk", chunk)),
+            SessionUpdate::AgentThoughtChunk(chunk) => Some(("agent_thought_chunk", chunk)),
+            SessionUpdate::UserMessageChunk(chunk) => Some(("user_message_chunk", chunk)),
+            _ => None,
+        };
+        if let Some((kind, chunk)) = streamed {
+            if let Some(text) = text_of(chunk.content.clone()) {
+                if kind == "agent_message_chunk" {
                     self.assistant_text.push_str(&text);
                 }
+                self.chunk(sink, kind, raw, &text);
+                return;
             }
-            agent_client_protocol::v1::schema::SessionUpdate::AgentThoughtChunk(chunk) => {
-                if let Some(text) = text_of(chunk.content) {
-                    emit(sink, ChatEvent::Thinking(text));
-                }
-            }
+        }
+        // A tool call or a plan ends the message. Other updates can arrive
+        // between two chunks of one message.
+        if matches!(
+            notification.update,
+            SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_) | SessionUpdate::Plan(_)
+        ) {
+            self.flush(sink);
+        }
+        self.record_update(&self.secrets.value(raw));
+        match notification.update {
             agent_client_protocol::v1::schema::SessionUpdate::ToolCall(call) => {
-                let id = call.tool_call_id.to_string();
+                let id = self.secrets.text(&call.tool_call_id.to_string());
                 let name = call.name.clone().unwrap_or_else(|| call.title.clone());
+                let name = self.secrets.text(&name);
                 if !name.is_empty() {
                     self.tool_names.insert(id.clone(), name.clone());
                 }
@@ -1815,21 +1914,25 @@ impl TurnState<'_> {
                     ChatEvent::ToolCall {
                         id,
                         name,
-                        arguments: call.raw_input.clone().unwrap_or(Value::Null),
+                        arguments: self
+                            .secrets
+                            .value(call.raw_input.clone().unwrap_or(Value::Null)),
                     },
                 );
             }
             agent_client_protocol::v1::schema::SessionUpdate::ToolCallUpdate(update) => {
-                let id = update.tool_call_id.to_string();
+                let id = self.secrets.text(&update.tool_call_id.to_string());
                 if let Some(name) = update.fields.name.clone() {
-                    self.tool_names.insert(id.clone(), name);
+                    self.tool_names.insert(id.clone(), self.secrets.text(&name));
                 }
                 match update.fields.status {
                     Some(agent_client_protocol::v1::schema::ToolCallStatus::Completed)
                     | Some(agent_client_protocol::v1::schema::ToolCallStatus::Failed) => {
                         let failed = update.fields.status
                             == Some(agent_client_protocol::v1::schema::ToolCallStatus::Failed);
-                        let output = tool_output_text(update.fields.content.as_deref());
+                        let output = self
+                            .secrets
+                            .text(&tool_output_text(update.fields.content.as_deref()));
                         let name = self
                             .tool_names
                             .get(&id)
@@ -1864,7 +1967,7 @@ impl TurnState<'_> {
             }
             agent_client_protocol::v1::schema::SessionUpdate::Plan(plan) => {
                 if let Ok(value) = serde_json::to_value(&plan) {
-                    emit(sink, ChatEvent::Plan(value));
+                    emit(sink, ChatEvent::Plan(self.secrets.value(value)));
                 }
             }
             // UserMessageChunk, mode/config/usage and the unstable updates have
@@ -2168,6 +2271,7 @@ fn reconcile(
     checkout: &Path,
     before: &GitSnapshot,
     sandbox: &crate::sandbox::Sandbox,
+    secrets: &redact::Secrets,
 ) -> GitReconciliation {
     let after = git_snapshot(checkout, sandbox);
     if !after.repository {
@@ -2190,13 +2294,18 @@ fn reconcile(
         ],
     )
     .unwrap_or_default();
+    // Before the cut, so that no part of a value stays at the end.
+    diff = secrets.text(&diff);
     let diff_truncated = diff.len() > DIFF_LIMIT;
     diff.truncate(diff.floor_char_boundary(DIFF_LIMIT.min(diff.len())));
     GitReconciliation {
         repository: true,
         head_before: before.head.clone(),
         head_after: after.head.clone(),
-        changed_files: changed_files(after.status.as_deref().unwrap_or_default()),
+        changed_files: changed_files(after.status.as_deref().unwrap_or_default())
+            .iter()
+            .map(|path| secrets.text(path))
+            .collect(),
         diff,
         diff_truncated,
         note: before

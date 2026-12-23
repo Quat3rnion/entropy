@@ -86,6 +86,19 @@ pub struct ForgeStore {
     pub(crate) upstream_changes: Mutex<()>,
 }
 
+pub(crate) const TOKEN_VAR_RULE: &str =
+    "token_var must be the name of a GitLab token variable, such as GITLAB_TOKEN. \
+     Use capital letters, digits and underscores, include GITLAB and end with TOKEN or _PAT.";
+
+/// The value of this variable is sent to GitLab, so it can name only a
+/// variable that holds a GitLab token.
+pub(crate) fn gitlab_token_var(name: &str) -> bool {
+    name.bytes()
+        .all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit())
+        && name.contains("GITLAB")
+        && (name.ends_with("TOKEN") || name.ends_with("_PAT"))
+}
+
 impl ForgeStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
@@ -283,14 +296,8 @@ impl ForgeStore {
         stored.updated_at = Utc::now();
         if let Some(var) = stored.token_var.as_deref() {
             let clean = var.trim();
-            if clean.is_empty()
-                || !clean
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
-            {
-                return Err(
-                    "token_var must be an environment variable name like GITLAB_TOKEN".into(),
-                );
+            if !gitlab_token_var(clean) {
+                return Err(TOKEN_VAR_RULE.into());
             }
             stored.token_var = Some(clean.to_string());
         }
