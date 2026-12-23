@@ -32,14 +32,15 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use uuid::Uuid;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree, HANDLE, STILL_ACTIVE, TRUE},
-    Security::Authorization::{ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
+    Security::Authorization::ConvertStringSidToSidW,
     Security::{
-        AddAccessAllowedAceEx, AddAccessDeniedAceEx, GetLengthSid, GetSecurityDescriptorControl,
-        InitializeAcl, InitializeSecurityDescriptor, SetKernelObjectSecurity,
-        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, ACL, ACL_REVISION,
-        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PSID,
-        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ,
-        SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
+        AddAccessAllowedAceEx, AddAccessDeniedAceEx, GetKernelObjectSecurity, GetLengthSid,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, InitializeAcl,
+        InitializeSecurityDescriptor, SetKernelObjectSecurity, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_PROTECTED,
+        SID_AND_ATTRIBUTES,
     },
     Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -193,55 +194,76 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The descriptor `GetNamedSecurityInfoW` allocates, freed on drop. The DACL
-/// pointer points into it.
+/// The stored security descriptor of a file. The DACL pointer points into it.
+/// `GetNamedSecurityInfoW` is not used: it derives inheritance flags from the
+/// parent for a DACL without the auto-inherited state. A write would store
+/// those flags, and the file would no longer inherit from its folder.
 struct Descriptor {
-    raw: *mut std::ffi::c_void,
+    raw: Vec<u64>,
     dacl: *mut ACL,
 }
 
 impl Descriptor {
     fn read(path: &Path) -> std::io::Result<Self> {
-        let name = wide(&path.to_string_lossy());
-        let mut descriptor = Self {
-            raw: std::ptr::null_mut(),
-            dacl: std::ptr::null_mut(),
-        };
-        let status = unsafe {
-            GetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut descriptor.dacl,
-                std::ptr::null_mut(),
-                &mut descriptor.raw,
-            )
-        };
-        if status != 0 {
-            return Err(std::io::Error::from_raw_os_error(status as i32));
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let mut raw = vec![0u64; 64];
+        loop {
+            let size = (raw.len() * 8) as u32;
+            let mut needed = 0u32;
+            let read = unsafe {
+                GetKernelObjectSecurity(
+                    file.as_raw_handle(),
+                    DACL_SECURITY_INFORMATION,
+                    raw.as_mut_ptr().cast(),
+                    size,
+                    &mut needed,
+                )
+            };
+            if read != 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if needed <= size {
+                return Err(error);
+            }
+            raw.resize((needed as usize).div_ceil(8), 0);
         }
-        Ok(descriptor)
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl = std::ptr::null_mut();
+        if unsafe {
+            GetSecurityDescriptorDacl(
+                raw.as_mut_ptr().cast(),
+                &mut present,
+                &mut dacl,
+                &mut defaulted,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if present == 0 {
+            dacl = std::ptr::null_mut();
+        }
+        Ok(Self { raw, dacl })
     }
 
     /// The inheritance state of the DACL, which a write must keep.
     fn control(&self) -> std::io::Result<u16> {
         let (mut control, mut revision) = (0u16, 0u32);
-        if unsafe { GetSecurityDescriptorControl(self.raw, &mut control, &mut revision) } == 0 {
+        if unsafe {
+            GetSecurityDescriptorControl(
+                self.raw.as_ptr().cast_mut().cast(),
+                &mut control,
+                &mut revision,
+            )
+        } == 0
+        {
             return Err(std::io::Error::last_os_error());
         }
         Ok(control)
-    }
-}
-
-impl Drop for Descriptor {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe {
-                LocalFree(self.raw);
-            }
-        }
     }
 }
 
