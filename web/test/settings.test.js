@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import {ROLES, passwordProblem, passwordPayload, authFailure, blankSchedule, intervalSeconds, scheduleProblem, schedulePayload, frequentWarning, intervalText, kindText, normaliseKind, sortSchedules, noteTone, unreadCount, notificationQuery, notificationPageQuery, notificationCountQuery, NOTE_PAGE, sortNotes, targetOf, runResult, runsSummary, cardSchedulePayload, kindProblem, configDraft, configParse, configProblem, sameJson, RUNTIME} from '../src/lib/settings.js';
 
 test('password form: name, role, password and a matching repeat; the payload carries the password once and nothing else', () => {
-  const f = {name: ' ana ', role: 'admin', password: 'pw', confirm: 'pw'}; assert.equal(passwordProblem(f), ''); assert.deepEqual(passwordPayload(f), {name: 'ana', role: 'admin', password: 'pw'});
+  const f = {name: ' ana ', role: 'admin', password: 'twelve chars', confirm: 'twelve chars'}; assert.equal(passwordProblem(f), ''); assert.deepEqual(passwordPayload(f), {name: 'ana', role: 'admin', password: 'twelve chars'});
   assert.match(passwordProblem({...f, name: ' '}), /user name/); assert.match(passwordProblem({...f, role: 'root'}), /role/); assert.match(passwordProblem({...f, password: ' ', confirm: ' '}), /password/); assert.match(passwordProblem({...f, confirm: 'x'}), /differ/); assert.deepEqual(ROLES, ['viewer', 'operator', 'admin', 'owner']);
   assert.equal(authFailure('/auth/password: an owner session is required (401)'), 'unauthorised'); assert.equal(authFailure('x (404)'), 'missing'); assert.equal(authFailure('x (400)'), 'refused');
 });
@@ -98,5 +98,5 @@ test('language servers: a PUT keeps the other field; an empty command clears wit
 });
 
 test('password form asks to repeat the password before it reports a mismatch (CC-12)', () => {
-  assert.equal(passwordProblem({name: 'a', role: 'admin', password: 'x', confirm: ''}), 'Repeat the password.');
+  assert.equal(passwordProblem({name: 'a', role: 'admin', password: 'twelve chars', confirm: ''}), 'Repeat the password.');
 });

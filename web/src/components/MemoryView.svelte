@@ -266,7 +266,7 @@
                 <li><button class="mem-row" data-recall={r.entry.id} onclick={() => open(r.entry.id)}><span class="mem-glyph" aria-hidden="true">{r.entry.kind[0].toUpperCase()}</span><span class="grow"><b class="truncate block">{r.entry.title}</b><span class="faint xs">{r.entry.kind} | {scopeLabel(r.entry.scope, ctx, shortId)}</span></span><span class="badge plain" title="Ranking score">score {Number(r.score).toFixed(2)}</span></button></li>{/each}</ol>
             {/if}
           {:else}
-            {#key editing?.id ?? 'new'}<MemoryEntryForm bind:this={form} entry={editing} {ownerOptions} sourceOpts={srcOpts} onsaved={saved} oncancel={() => { editing = null; panel = 'detail'; }} />{/key}
+            {#key editing?.id ?? 'new'}<MemoryEntryForm bind:this={form} entry={editing} {ownerOptions} sourceOpts={srcOpts} {ctx} onstale={reload} onsaved={saved} oncancel={() => { editing = null; panel = 'detail'; }} />{/key}
           {/if}
         </div>
       </div>

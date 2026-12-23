@@ -140,6 +140,19 @@ export function splitFrontMatter(text) {
   const s = String(text ?? ''), m = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(s);
   return m ? {front: m[1], body: s.slice(m[0].length)} : {front: '', body: s};
 }
+// Characters that a screen does not show, or that change the direction of the text around them. Line feeds and tabs are normal text.
+const HIDDEN = /(?:(?![\n\t])[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800])+/gu;
+/** A text in order as {text} and {marks, count}: marks names each hidden character of a run, for example "U+202E U+2066". */
+export function sourceParts(text) {
+  const s = String(text ?? '').replace(/\r\n/g, '\n'), out = []; let from = 0;
+  for (const m of s.matchAll(HIDDEN)) {
+    if (m.index > from) out.push({text: s.slice(from, m.index)});
+    const codes = [...m[0]].map(c => 'U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0'));
+    out.push({marks: codes.join(' '), count: codes.length}); from = m.index + m[0].length;
+  }
+  if (from < s.length) out.push({text: s.slice(from)});
+  return out;
+}
 export const skillKeyParts = key => { const p = String(key ?? '').split('/'); return p.length === 3 ? {owner: p[0], repo: p[1], skill: p[2]} : null; };
 export const importScope = (value, ui) => (value || 'user');
 export const previewState = p => (p && typeof p.content === 'string' ? {ok: true, truncated: !!p.truncated, sha: String(p.sha256 ?? ''), command: String(p.install_command ?? ''), url: String(p.url ?? '')} : {ok: false});

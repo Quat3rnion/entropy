@@ -5,13 +5,14 @@
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Markdown from './Markdown.svelte';
+  import MemoryDeleted from './MemoryDeleted.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, put, del, enc} from '../lib/api.js';
   import {relTime, clock, redactText, shortId} from '../lib/format.js';
-  import {LINK_INFO, linkLabel, scopeLabel, entryOptions, linkKindOptions, blankLink, linkProblem, linkPayload, existingLink, percent, statusTone, formToEntry, entryToForm} from '../lib/memory.js';
+  import {LINK_INFO, linkLabel, scopeLabel, entryOptions, linkKindOptions, blankLink, linkProblem, linkPayload, existingLink, percent, statusTone, entryText} from '../lib/memory.js';
 
   let {id, nodes = [], edges = [], ctx = {}, onselect, onedit, onchanged, onchain, onclose} = $props();
-  let ex = $state(null), err = $state(''), lf = $state(blankLink()), supBy = $state(''), actionErr = $state(''), adding = $state(false);
+  let ex = $state(null), err = $state(''), lf = $state(blankLink()), supBy = $state(''), actionErr = $state(''), adding = $state(false), gone = $state.raw(null);
   const uid = Math.random().toString(36).slice(2, 7);
   let token = 0;
 
@@ -19,7 +20,7 @@
     const my = ++token; ex = null; err = '';
     try { const r = await api(`/memory/explain/${enc(id)}`); if (my === token) ex = r; } catch (e) { if (my === token) err = e.message; }
   }
-  $effect(() => { id; lf = blankLink(); supBy = ''; actionErr = ''; adding = false; load(); });
+  $effect(() => { id; lf = blankLink(); supBy = ''; actionErr = ''; adding = false; gone = null; load(); });
 
   const known = $derived(new Map([...nodes.map(n => [n.id, n]), ...(ex?.supersession ?? []).map(n => [n.id, n])]));
   const title = oid => known.get(oid)?.title ?? null;
@@ -30,15 +31,35 @@
   const dup = $derived(payload ? existingLink([...(ex?.incoming ?? []), ...(ex?.outgoing ?? [])], payload) : null);
 
   async function run(fn, msg, target) { actionErr = ''; const ok = await submit(fn, msg, target); if (!ok) actionErr = ui.failure; else { await load(); onchanged?.(); } return ok; }
-  const retract = () => run(() => post(`/memory/entries/${enc(id)}/retract`, {}), `Memory ${e.title} retracted.`, e.title);
   const remove = async () => { actionErr = ''; const ok = await submit(() => del(`/memory/entries/${enc(id)}`), `Memory ${e.title} deleted with its links.`, e.title); if (!ok) actionErr = ui.failure; else { onchanged?.(); onclose?.(); } };
   const addLink = async () => { if (!payload) return; const ok = await run(() => post('/memory/links', payload), dup ? 'Link updated.' : 'Link added.', e.title); if (ok) { lf = blankLink(); adding = false; } };
   const unlink = l => run(() => post('/memory/links/remove', {from: l.from, to: l.to, kind: l.kind}), 'Link removed.', e.title);
-  const setStatus = (status, by) => run(() => put(`/memory/entries/${enc(id)}`, {...formToEntry(entryToForm(e), e), status, superseded_by: by}), status === 'active' ? `Memory ${e.title} is active again.` : `Memory ${e.title} marked superseded.`, e.title);
+  // A status change writes the whole entry, so it names the version that is on the screen. A newer version is shown instead of overwritten.
+  async function setStatus(status, by) {
+    actionErr = ''; const was = e, target = id; let stale = false;
+    const done = {active: `Memory ${was.title} is active again.`, superseded: `Memory ${was.title} marked superseded.`, retracted: `Memory ${was.title} retracted.`};
+    const ok = await submit(async () => {
+      try { return await put(`/memory/entries/${enc(target)}`, {...$state.snapshot(was), status, superseded_by: by, expected_updated_at: was.updated_at}); }
+      catch (x) {
+        if (x.status === 404) { if (id === target) gone = was; throw new Error('This entry was deleted after you opened it. Nothing was changed.', {cause: x}); }
+        if (x.status === 409) { stale = true; throw new Error('This entry changed after you opened it, so nothing was changed. The newer version is shown. Check it, then try again.', {cause: x}); }
+        throw x;
+      }
+    }, done[status], was.title);
+    if (id !== target) return;
+    if (!ok) actionErr = ui.failure;
+    if (ok || stale) await load();
+    if (ok || stale || gone) onchanged?.();
+  }
+  const retract = () => setStatus('retracted', e.superseded_by ?? null);
 </script>
 
 <div class="mem-detail" data-detail={id}>
-  {#if err}<p class="note bad" role="alert">The entry could not be read: {err}</p>
+  {#if gone}
+    <header class="between"><h3 data-detail-title>{gone.title}</h3><button class="btn small" onclick={onclose} aria-label="Close the entry details">Close</button></header>
+    <MemoryDeleted text={entryText(gone)} />
+    <div data-body><Markdown text={gone.body} label="Text of the deleted entry" /></div>
+  {:else if err}<p class="note bad" role="alert">The entry could not be read: {err}</p>
   {:else if !ex}<p class="hint">Loading the entry...</p>
   {:else}
     <header class="between"><h3 data-detail-title>{e.title}</h3><button class="btn small" onclick={onclose} aria-label="Close the entry details">Close</button></header>

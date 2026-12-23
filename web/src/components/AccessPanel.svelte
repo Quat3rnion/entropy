@@ -11,7 +11,7 @@
   import AuthPanel from './AuthPanel.svelte';
   import {ui, loadAuth, signIn, setupOwner, signOut, setSignInRequired, submit} from '../lib/store.svelte.js';
   import {api, del, enc} from '../lib/api.js';
-  import {setupProblem, signInProblem, ROLE_ORDER} from '../lib/auth.js';
+  import {setupProblem, signInProblem, signInFailure, PASSWORD_HINT, ROLE_ORDER} from '../lib/auth.js';
 
   const a = $derived(ui.auth);
   const me = $derived(a.principal);
@@ -37,7 +37,7 @@
     if (problem || formBusy) return;
     formBusy = true; formErr = '';
     try { await (setup ? setupOwner(f) : signIn(f)); f = {name: '', password: '', confirm: ''}; }
-    catch (x) { formErr = x.status === 401 ? 'The name or the password is wrong.' : x.message; f.password = ''; f.confirm = ''; }
+    catch (x) { const r = signInFailure(x); formErr = r.text; if (!r.busy) { f.password = ''; f.confirm = ''; } }
     finally { formBusy = false; }
   }
   async function flip(on) {
@@ -81,7 +81,8 @@
         {/if}
         <form class="form narrow" onsubmit={go} aria-label={setup ? 'Create the first owner' : 'Sign in'} data-access-form={setup ? 'setup' : 'signin'}>
           <label class="field"><span>{setup ? 'Owner name' : 'User name'}</span><input bind:value={f.name} autocomplete="username" spellcheck="false" autocapitalize="off" maxlength="120"></label>
-          <label class="field"><span>Password</span><input type="password" bind:value={f.password} autocomplete={setup ? 'new-password' : 'current-password'} aria-describedby={problem ? 'ac-problem' : undefined}></label>
+          <div class="stack tight"><label class="field"><span>Password</span><input type="password" bind:value={f.password} autocomplete={setup ? 'new-password' : 'current-password'} aria-describedby={[setup && 'ac-min', problem && 'ac-problem'].filter(Boolean).join(' ') || undefined}></label>
+            {#if setup}<p class="hint xs" id="ac-min" data-password-hint>{PASSWORD_HINT}</p>{/if}</div>
           {#if setup}<label class="field"><span>Repeat the password</span><input type="password" bind:value={f.confirm} autocomplete="new-password" aria-describedby={problem ? 'ac-problem' : undefined} aria-invalid={mismatch ? 'true' : undefined}></label>{/if}
           {#if problem && (f.name || f.password || f.confirm)}<p class="hint" class:bad-t={mismatch} id="ac-problem" data-problem>{problem}</p>{/if}
           {#if formErr}<p class="note bad" role="alert" data-access-error>{formErr}</p>{/if}

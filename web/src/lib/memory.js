@@ -128,6 +128,22 @@ export function formToEntry(f, base = null) {
     access_count: base?.access_count ?? 0, created_at: base?.created_at ?? now, updated_at: now, last_accessed: base?.last_accessed ?? null};
 }
 
+// The text of an entry, for a copy when the entry itself is gone.
+export const entryText = f => [f.title.trim(), f.body, Array.isArray(f.tags) ? f.tags.join(', ') : f.tags, f.source, ...f.evidence.map(x => `Evidence: ${x.quote}${x.source ? ` (${x.source})` : ''}`)].filter(x => String(x ?? '').trim()).join('\n\n');
+// What the newer version of an entry changed, as rows for EditConflict. The status is not a form field: a save keeps the newer one.
+const FIELD_LABELS = {title: 'Title', body: 'Memory', kind: 'Kind', scope: 'Belongs to', tags: 'Tags', source: 'Source', evidence: 'Evidence', salience: 'Salience', confidence: 'Confidence', pinned: 'Pinned'};
+export function newerRows(changes, before, newer, scopeName = scopeLabel) {
+  const rows = [], value = {scope: () => scopeName(newer.scope), evidence: () => (newer.evidence ?? []).map(x => x.quote + (x.source ? ` (${x.source})` : '')).join('\n'),
+    salience: () => percent(newer.salience), confidence: () => percent(newer.confidence), pinned: () => (newer.pinned ? 'yes' : 'no')};
+  if (before.status !== newer.status) rows.push({label: 'Status', value: newer.status, kept: false, note: 'a save keeps it'});
+  for (const c of changes) {
+    const field = c.field.startsWith('scope') ? 'scope' : c.field, label = FIELD_LABELS[field];
+    const row = rows.find(r => r.label === label);
+    if (row) row.kept ||= c.kept; else rows.push({label, value: value[field]?.() ?? String(c.value ?? ''), kept: c.kept});
+  }
+  return rows;
+}
+
 // ---- link form ----
 export const blankLink = () => ({other: '', kind: 'relates_to', direction: 'out', weight: 0.5, note: ''});
 export function linkProblem(f, selfId) {

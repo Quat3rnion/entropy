@@ -123,7 +123,7 @@ module.exports = suite('m730', [
     assert.equal(await t.page.locator('[data-user-btn]').count(), 0, 'nobody is signed in, so the header shows no user');
     assert.equal(await t.page.locator('[data-signin-state]').getAttribute('data-signin-state'), 'off');
     const setup = t.page.getByRole('form', {name: 'Create the first owner'}); await setup.waitFor(); assert.match(await t.page.locator('[data-setup-intro]').innerText(), /No user exists yet/);
-    await setup.getByLabel('Owner name').fill('ana'); await setup.getByLabel('Password', {exact: true}).fill('a'); await setup.getByLabel('Repeat the password').fill('b');
+    await setup.getByLabel('Owner name').fill('ana'); await setup.getByLabel('Password', {exact: true}).fill('twelve chars'); await setup.getByLabel('Repeat the password').fill('b');
     assert.match(await setup.locator('[data-problem]').innerText(), /differ/); assert.ok(await setup.getByRole('button', {name: 'Create owner and sign in'}).isDisabled());
     await noOverflow(t); await t.shot(`m730-access-setup-${t.vpName}.png`);
     st = STATE({required: false, has_users: true, principal: {id: 'o', name: 'ana', role: 'owner'}}); await reopen(t);

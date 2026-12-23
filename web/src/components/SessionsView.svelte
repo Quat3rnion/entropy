@@ -24,7 +24,7 @@
   import ToolCallRow from './ToolCallRow.svelte';
   import CardToolApproval from './CardToolApproval.svelte';
   import {toolRecord} from '../lib/tool-text.js';
-  import {parseApproval, parseToolEntry} from '../lib/toolfmt.js';
+  import {parseApproval, parseToolEntry, shownRole} from '../lib/toolfmt.js';
   import SubagentBlock from './SubagentBlock.svelte';
   import {parseSubagentEntry} from '../lib/subagents.js';
   import InteractionCard from './InteractionCard.svelte';
@@ -356,9 +356,9 @@
   {:else if t.role === 'tool_approval' && !trSource && parseApproval(t.text)}
     <li data-role={t.role}><CardToolApproval part={parseApproval(t.text)} readOnly={t.reverted} /></li>
   {:else}
-  {@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
+  {@const role = shownRole(t.role)}{@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-  <li data-role={t.role}>{#if ui.chatDensity === 'compact'}<LineHead role={t.role} at={t.at} {zen} />{:else}<div class="between"><b title={zen ? clock(t.at) : undefined}>{t.role}</b>{#if zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}</div>{/if}
+  <li data-role={role}>{#if ui.chatDensity === 'compact'}<LineHead {role} at={t.at} {zen} />{:else}<div class="between"><b title={zen ? clock(t.at) : undefined}>{role}</b>{#if zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}</div>{/if}
       {#if ['steer', 'queued', 'forge_event'].includes(t.role)}<span class="badge plain" data-delivered>delivered</span>{/if}
       {#if t.role === 'assistant_interrupted'}<span class="badge" data-tone="warn" data-interrupted>interrupted</span>{/if}
       {#if isSubEntry(t) && !trSource}<SubagentBlock part={parseSubagentEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
@@ -369,7 +369,7 @@
       {:else if t.role === 'tool'}<Markdown text={toolRecord(redactText(t.text))} redact={false} source label="Tool record with visible control escapes" />
       {:else if t.role === 'interaction' && !trSource && parseInteraction(t.text)}<InteractionCard id={parseInteraction(t.text).id} />
       {:else if t.role === 'forge_event'}<p class="pre-wrap wrap-any">{redactText(t.text)}</p>
-      {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else if t.text || !t.attachments?.length}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}{#if t.attachments?.length && !trSource}<AttachmentList ids={t.attachments} />{/if}</li>
+      {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{role} message, original text">{redactText(t.text)}</pre>{:else if t.text || !t.attachments?.length}<Markdown text={t.text} source={trSource} label="{role} message" />{/if}{#if t.attachments?.length && !trSource}<AttachmentList ids={t.attachments} />{/if}</li>
   {/if}
 {/snippet}
 

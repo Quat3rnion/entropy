@@ -88,3 +88,15 @@ test('context events: the latest is kept on the turn; the done answer replaces i
   assert.equal(t.context.tokens, 320); assert.equal(t.context.live, undefined);
   const u = streamTurn('hi', 'now', 'id2'); applyEvent(u, 'context', {tokens: 5}); applyEvent(u, 'done', {text: 'ok'}); assert.equal(u.context.tokens, 5, 'a done answer without context keeps the last event');
 });
+
+test('a cut-off reply shows only what the record does not have; a live turn is not drawn twice', async () => {
+  const {unrecordedReply, withoutLiveTurn} = await import('../src/lib/chatstream.js');
+  const u = {role: 'user', text: 'go'}, p = text => ({role: 'assistant_progress', text}), tool = {role: 'tool', text: '{}'};
+  assert.equal(unrecordedReply('First.\n\nSecond so', [u]), 'First.\n\nSecond so');
+  assert.equal(unrecordedReply('First.\n\nSecond so', [u, p('First.'), tool]), 'Second so');
+  assert.equal(unrecordedReply('First. Second so', [u, p('First.'), tool, p('Second so far.'), tool]), '');
+  assert.equal(unrecordedReply('First.', [u, p('First.'), tool, p('Later.')]), '');
+  assert.equal(unrecordedReply('Other', [u, p('First.')]), 'Other', 'text that the record does not have is not dropped');
+  const old = [u, {role: 'assistant', text: 'a'}];
+  assert.deepEqual(withoutLiveTurn([...old, u, p('First.'), tool], 'go'), old); assert.deepEqual(withoutLiveTurn(old, 'go'), old); assert.deepEqual(withoutLiveTurn([...old, u], 'go'), old);
+});

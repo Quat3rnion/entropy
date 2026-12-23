@@ -129,3 +129,14 @@ test('glob misses show the pattern, not one file', () => {
   assert.deepEqual(chips.map(chip => chip.text), ['No files match']);
   assert.equal(chips[0].title, output);
 });
+
+test('text next to tool calls is assistant text in its place before the calls', () => {
+  const tool = n => ({role: 'tool', text: JSON.stringify({name: n, arguments: {}, output: 'ok'})});
+  const rows = [{role: 'user', text: 'go'}, {role: 'assistant_progress', text: 'First I read.'}, tool('read'), tool('grep'), {role: 'assistant_progress', text: 'Now I edit.'}, tool('write'), {role: 'assistant', text: 'Done.'}];
+  const h = chatHistory(rows);
+  assert.deepEqual(h.map(m => m.role), ['user', 'assistant']); assert.equal(h[1].text, 'Done.');
+  assert.deepEqual(h[1].tools.map(c => c.kind === 'progress' ? c.text : c.name), ['First I read.', 'read', 'grep', 'Now I edit.', 'write']);
+  // A run with no answer yet is still an assistant message, not a message of role "tool".
+  assert.deepEqual(chatHistory(rows.slice(0, 3)).map(m => [m.role, m.text, m.tools.length]), [['user', '', 0], ['assistant', '', 2]].map((r, i) => (i ? r : ['user', 'go', 0])));
+  assert.deepEqual(transcriptItems(rows).map(x => x.role), ['user', 'assistant', 'tool', 'tool', 'assistant', 'tool', 'assistant']);
+});

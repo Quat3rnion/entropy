@@ -346,6 +346,29 @@ export const atBottom = (el, slack = 32) => !!el && el.scrollHeight - el.scrollT
 /** The answer text of a streamed turn so far: every text part, in order. */
 export const answerText = turn => (turn?.parts ?? []).filter(p => p.kind === 'text').map(p => p.text).join('');
 
+const INPUTS = ['user', 'steer', 'queued'];
+/**
+ * What a cut-off stream showed and the record does not show yet. The controller records the text next to tool calls when the calls arrive, so
+ * that part of the partial reply is already in the entries.
+ */
+export function unrecordedReply(partial, entries) {
+  const list = entries ?? [], from = list.findLastIndex(e => !e?.reverted && INPUTS.includes(e?.role));
+  let rest = String(partial ?? '').trim();
+  for (const e of list.slice(from + 1)) {
+    const text = e?.role === 'assistant_progress' ? String(e.text ?? '').trim() : '';
+    if (!text) continue;
+    if (!rest.startsWith(text)) return text.startsWith(rest) ? '' : rest;
+    rest = rest.slice(text.length).trim();
+  }
+  return rest;
+}
+
+/** Recorded entries without the turn that the page still draws from its stream: its message and all that it recorded so far. */
+export function withoutLiveTurn(entries, input) {
+  const at = entries.findLastIndex(e => !e?.reverted && INPUTS.includes(e?.role) && e.text === input);
+  return at < 0 || entries.slice(at + 1).some(e => ['assistant', 'assistant_interrupted'].includes(e?.role)) ? entries : entries.slice(0, at);
+}
+
 /** Body and decision path for an approval. */
 export const approvalPath = (requestId, verb) => `/permissions/approvals/${encodeURIComponent(requestId)}/${verb === 'approve' ? 'approve' : 'deny'}`;
 

@@ -4,6 +4,7 @@
   import LegacyGitLabToken from './LegacyGitLabToken.svelte';
   import {untrack, onDestroy} from 'svelte';
   import Combo from './Combo.svelte';
+  import RoleNeed from './RoleNeed.svelte';
   import {ui, need} from '../lib/store.svelte.js';
   import {api, put, enc} from '../lib/api.js';
   import {relTime, clock, redactText} from '../lib/format.js';
@@ -23,6 +24,9 @@
   const authOff = $derived(ui.auth.status === 'ready' && !ui.auth.required);
   const admin = $derived(!!principal?.id && ['admin', 'owner'].includes(principal.role));
   const credentialNeed = $derived(need('GET', credential, {signedIn: true}) || need('PUT', credential, {signedIn: true}) || need('POST', `${credential}/remove`, {signedIn: true}));
+  // The connection test, the project list and the branch list need the same role. The lists load only after a test.
+  const testNeed = $derived(need('GET', '/forge/whoami') || need('GET', '/forge/projects') || need('GET', '/forge/branches'));
+  const saveNeed = $derived(need('PUT', `/projects/${enc(project)}/forge`));
   let changing = $state(false), saving = $state(false), generation = 0, live = true;
   onDestroy(() => { live = false; });
   function invalidate() {
@@ -38,6 +42,7 @@
   $effect(() => { const g = f.gitlab; if (canList && g && g !== branchFor) { branchFor = g; loadBranches(g); } });
 
   async function test() {
+    if (testNeed) return;
     invalidate(); const g = generation; testing = true;
     try {
       const r = await api('/forge/whoami' + forgeQuery({project}), {cache: 'no-store', redirect: 'error'});
@@ -63,7 +68,7 @@
     catch { if (current()) branchErr = 'Could not load branches for this project.'; } finally { if (current()) branchLoading = false; }
   }
   async function save() {
-    if (problem || !dirty || saving || changing || testing) return; saveErr = ''; saved = null; saving = true;
+    if (saveNeed || problem || !dirty || saving || changing || testing) return; saveErr = ''; saved = null; saving = true;
     if (v.tokenVar !== f.tokenVar.trim()) invalidate();
     try {
       const r = await put(`/projects/${enc(project)}/forge`, settingsPayload(f));
@@ -78,7 +83,7 @@
 <section class="panel" aria-labelledby="gc-h-{uid}" data-forge-connection>
   <header><h2 id="gc-h-{uid}">Connection</h2>
     <span class="cluster"><span class="badge wrap" data-tone={conn.tone} data-conn-state><span class="shape" aria-hidden="true"></span>{conn.label}</span>
-      <button class="btn small" disabled={testing || changing || saving || !settings} onclick={test} data-test-connection>{testing ? 'Testing...' : 'Test connection'}</button></span></header>
+      <button class="btn small" disabled={testing || changing || saving || !settings || !!testNeed} onclick={test} data-test-connection>{testing ? 'Testing...' : 'Test connection'}</button><RoleNeed need={testNeed} what="Test connection" /></span></header>
   <div class="body">
     {#if error}<div class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-settings-error>{missing ? 'This controller has no GitLab endpoint (HTTP 404). ' : 'The GitLab settings could not be read. '}{error}
       {#if missing}<p>Use a controller that supports GitLab settings, then retry here.</p>{/if}
@@ -88,10 +93,10 @@
       {#if who?.error}<div class="note bad" role="alert" data-whoami-error><b>Test failed.</b> {who.error}
         {#if who.reason}<p class="reason">The controller said: <span data-whoami-reason>{who.reason}</span></p>{/if}</div>
       {:else if who?.ok}<p class="note ok" role="status" data-whoami-ok><b>Connected as <span data-account>{who.username}</span></b>{who.name ? ` (${who.name})` : ''}.</p>{/if}
-      <section class="stack tight" aria-labelledby="{uid}-glab">
+      {#if !testNeed}<section class="stack tight" aria-labelledby="{uid}-glab">
         <h3 id="{uid}-glab">Controller host sign-in</h3>
         <p class="hint">The controller uses the first of these that it finds: a saved project token, a token in the controller's environment (<code>{v.tokenVar || 'GITLAB_TOKEN'}</code>), then the <code>glab</code> sign-in of the account that runs the controller. To use host sign-in, run <code>glab auth login</code> as that account on the controller host and choose the GitLab host for this project. Then select <b>Test connection</b> here.</p>
-      </section>
+      </section>{/if}
       {#if admin && !credentialNeed}
         <ForgeCredential {project} onchange={() => { changing = true; invalidate(); }} onsettled={() => changing = false} />
       {:else if authOff}
@@ -111,14 +116,16 @@
           <dt>Default branch</dt><dd>{v.branch || 'not chosen'}</dd>
           {#if v.at}<dt>Saved</dt><dd><time datetime={v.at} title={clock(v.at)}>{relTime(v.at, ui.now)}</time></dd>{/if}
         </dl>
-        <div><button class="btn small" aria-expanded={editing} aria-controls="gf-{uid}" onclick={() => { editing = !editing; if (editing) f = blankForm(settings); }}>{editing ? 'Close settings' : 'Edit settings'}</button></div>
+        <div class="cluster"><button class="btn small" disabled={!!saveNeed} aria-expanded={editing && !saveNeed} aria-controls="gf-{uid}" onclick={() => { editing = !editing; if (editing) f = blankForm(settings); }}>{editing && !saveNeed ? 'Close settings' : 'Edit settings'}</button><RoleNeed need={saveNeed} what="Edit settings" /></div>
       {/if}
 
-      {#if editing || !v.saved}
+      {#if saveNeed}
+        {#if !v.saved}<p class="hint" data-settings-reader>No GitLab project is saved.{' '}{saveNeed === 'unknown' ? 'The controller did not report who can choose one.' : `Choosing one needs the ${saveNeed} role.`}</p>{/if}
+      {:else if editing || !v.saved}
         <form class="form narrow" id="gf-{uid}" aria-label="GitLab settings" onsubmit={e => { e.preventDefault(); save(); }} data-forge-form>
           {#if v.tokenVar}
             <label class="field"><span>Legacy token variable (name only)</span><input bind:value={f.tokenVar} autocomplete="off" spellcheck="false" data-token-input></label>
-            <p class="hint xs">Used when there is no stored project token. Clear this name and save to use host sign-in instead. Do not enter a token here.</p>
+            <p class="hint xs">Used when there is no stored project token. The name must contain GITLAB and end with TOKEN or _PAT. Clear this name and save to use host sign-in instead. Do not enter a token here.</p>
           {/if}
           {#if canList}
             <Combo label="GitLab project" bind:value={f.gitlab} onchange={() => { f.branch = ''; branches = []; branchFor = ''; }} options={projects} loading={projLoading && !projects.length} error={projErr} onquery={searchProjects} fallback={fallbackProject} clearable

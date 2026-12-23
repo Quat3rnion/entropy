@@ -71,3 +71,12 @@ test('readiness: steps, optional ones, the next step and where each step leads; 
   assert.deepEqual(readinessTarget('settings:providers'), {view: 'settings', cc: 'providers', label: 'Control Center, Providers'}); assert.equal(readinessTarget('projects').view, 'projects'); assert.equal(readinessTarget('nope'), null); assert.equal(readinessTarget('skills').view, 'skills');
   assert.equal(savedState({saved: true}), 'saved'); assert.equal(savedState({saved: false}), 'unsaved'); assert.equal(savedState({}), 'unknown'); assert.match(SKILL_WHAT, /never run as code/);
 });
+
+test('skill source: hidden and direction-changing characters become marks; normal text, tabs and line ends stay', async () => {
+  const {sourceParts} = await import('../src/lib/catalog.js');
+  assert.deepEqual(sourceParts('a\tb\r\nc'), [{text: 'a\tb\nc'}]);
+  assert.deepEqual(sourceParts('x\u202Ey\u200B\u2066z'), [{text: 'x'}, {marks: 'U+202E', count: 1}, {text: 'y'}, {marks: 'U+200B U+2066', count: 2}, {text: 'z'}]);
+  for (const c of ['\u0000', '\r', '\u001b', '\u00ad', '\u034f', '\u061c', '\u115f', '\u200d', '\u2028', '\u2060', '\u2800', '\u3164', '\ufe0f', '\ufeff', '\ud800', '\u{e0041}', '\u{e0100}'])
+    assert.equal(sourceParts(`a${c}b`)[1]?.count, 1, c.codePointAt(0).toString(16));
+  assert.deepEqual(sourceParts('\u00e9 \u4e2d \u05d0 \u{1f511}'), [{text: '\u00e9 \u4e2d \u05d0 \u{1f511}'}]); assert.deepEqual(sourceParts(null), []);
+});

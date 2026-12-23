@@ -74,9 +74,10 @@ test('principalOf accepts only a named principal and keeps the role in the known
   assert.equal(principalOf({name: 'x', role: 'root'}).role, 'viewer');
 });
 
+const PW = 'twelve chars';
 test('forms: sign-in and first owner checks; credentials trim the name only', () => {
   assert.match(signInProblem({name: '', password: 'x'}), /user name/); assert.match(signInProblem({name: 'a', password: ''}), /password/); assert.equal(signInProblem({name: 'a', password: 'x'}), '');
-  assert.match(setupProblem({name: 'a', password: 'x', confirm: 'y'}), /differ/); assert.equal(setupProblem({name: 'a', password: 'x', confirm: 'x'}), '');
+  assert.match(setupProblem({name: 'a', password: PW, confirm: 'y'}), /differ/); assert.equal(setupProblem({name: 'a', password: PW, confirm: PW}), '');
   assert.deepEqual(credentials({name: ' ana ', password: ' p '}), {name: 'ana', password: ' p '});
   assert.equal(isSignInRoute('/auth/login'), true); assert.equal(isSignInRoute('/api/auth/setup'), true); assert.equal(isSignInRoute('/auth/logout'), false);
 });
@@ -118,6 +119,23 @@ test('blockOf follows the controller: sign-in off opens ordinary routes; signed_
 });
 
 test('setup form asks to repeat the password before it reports a mismatch (CC-12)', () => {
-  assert.equal(setupProblem({name: 'a', password: 'x', confirm: ''}), 'Repeat the password.');
-  assert.match(setupProblem({name: 'a', password: 'x', confirm: 'y'}), /differ/);
+  assert.equal(setupProblem({name: 'a', password: PW, confirm: ''}), 'Repeat the password.');
+  assert.match(setupProblem({name: 'a', password: PW, confirm: 'y'}), /differ/);
+});
+
+test('a new password has at least 12 characters; a sign-in has no minimum', async () => {
+  const {passwordProblem} = await import('../src/lib/settings.js');
+  const user = password => ({name: 'a', role: 'admin', password, confirm: password});
+  assert.match(setupProblem(user('eleven char')), /at least 12 characters/); assert.match(passwordProblem(user('eleven char')), /at least 12 characters/);
+  assert.equal(setupProblem(user(PW)), ''); assert.equal(passwordProblem(user(PW)), '');
+  // The controller counts characters: six emoji are twelve UTF-16 units, but six characters.
+  assert.match(setupProblem(user('\u{1F511}'.repeat(6))), /at least 12/); assert.equal(setupProblem(user('\u{1F511}'.repeat(12))), '');
+  assert.equal(signInProblem({name: 'a', password: 'old'}), '');
+});
+
+test('a slowed or busy sign-in shows the controller text and is not a wrong password', async () => {
+  const {signInFailure} = await import('../src/lib/auth.js');
+  assert.deepEqual(signInFailure({status: 429, message: 'Too many sign-in attempts. Try again.'}), {text: 'Too many sign-in attempts. Try again.', busy: true});
+  assert.equal(signInFailure({status: 503, message: 'Busy.'}).busy, true);
+  assert.deepEqual(signInFailure({status: 401, message: 'invalid (401)'}), {text: 'The name or the password is wrong.', busy: false});
 });

@@ -5,7 +5,7 @@
   import {onMount, tick} from 'svelte';
   import InfoNote from './InfoNote.svelte';
   import {ui, signIn, setupOwner} from '../lib/store.svelte.js';
-  import {signInProblem, setupProblem} from '../lib/auth.js';
+  import {signInProblem, setupProblem, signInFailure, PASSWORD_HINT} from '../lib/auth.js';
   import {viewLabel} from '../lib/nav.js';
 
   const setup = $derived(!ui.auth.has_users);
@@ -14,13 +14,14 @@
   // SH-15: the hint says why the button is disabled; the fields and the button point to it.
   const showProblem = $derived(!!problem && !!(f.name || f.password || f.confirm));
   const hintId = $derived(showProblem ? 'si-problem' : undefined);
+  const passId = $derived([setup && 'si-min', hintId].filter(Boolean).join(' ') || undefined);
 
   async function go(e) {
     e.preventDefault();
     if (problem || busy) return;
     busy = true; err = '';
     try { await (setup ? setupOwner(f) : signIn(f)); }
-    catch (x) { err = x.status === 401 ? 'The name or the password is wrong.' : x.message; f.password = ''; f.confirm = ''; await tick(); document.getElementById('si-pass')?.focus(); }
+    catch (x) { const r = signInFailure(x); err = r.text; if (!r.busy) { f.password = ''; f.confirm = ''; } await tick(); document.getElementById('si-pass')?.focus(); }
     finally { busy = false; }
   }
   onMount(() => nameEl?.focus());
@@ -41,7 +42,8 @@
       {#if ui.auth.expired}<p class="note warn" role="status" data-expired>Your session ended. Sign in again to go back to {viewLabel(ui.view)}.</p>{/if}
       <form class="form" onsubmit={go} aria-labelledby="si-h" novalidate>
         <label class="field"><span>{setup ? 'Owner name' : 'User name'}</span><input id="si-name" aria-describedby={hintId} bind:this={nameEl} bind:value={f.name} autocomplete="username" spellcheck="false" autocapitalize="off" maxlength="120" required></label>
-        <label class="field"><span>Password</span><input id="si-pass" aria-describedby={hintId} type="password" bind:value={f.password} autocomplete={setup ? 'new-password' : 'current-password'} required></label>
+        <div class="stack tight"><label class="field"><span>Password</span><input id="si-pass" aria-describedby={passId} type="password" bind:value={f.password} autocomplete={setup ? 'new-password' : 'current-password'} required></label>
+          {#if setup}<p class="hint xs" id="si-min" data-password-hint>{PASSWORD_HINT}</p>{/if}</div>
         {#if setup}<label class="field"><span>Repeat the password</span><input type="password" aria-describedby={hintId} bind:value={f.confirm} autocomplete="new-password" required></label>{/if}
         {#if showProblem}<p class="hint bad-t" id="si-problem" role="status" data-problem>{problem}</p>{/if}
         {#if err}<p class="note bad" role="alert" data-signin-error>{err}</p>{/if}

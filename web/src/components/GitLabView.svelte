@@ -7,7 +7,7 @@
   import ForgeConnection from './ForgeConnection.svelte';
   import ForgeItems from './ForgeItems.svelte';
   import ForgeLinksTab from './ForgeLinksTab.svelte';
-  import {ui, projectLabel, refreshForgeLinks, refreshCardList} from '../lib/store.svelte.js';
+  import {ui, need, projectLabel, refreshForgeLinks, refreshCardList} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
   import {settingsView} from '../lib/forge.js';
   let settings = $state(null), err = $state(''), tab = $state('issues'), forProject = '';
@@ -37,7 +37,7 @@
         <div class="cluster" style="margin-top:var(--s-2)"><button class="btn small" onclick={load} data-gl-retry>Retry</button></div></div>
     {:else if !settings && err}<p class="note warn" role="status" data-gl-lists-error>The lists are not available: this controller has no GitLab endpoint.</p>
     {:else if !settings}<p class="hint">Reading the GitLab settings...</p>
-    {:else if !v.gitlab}<div class="empty left" data-choose-project><h3>Choose the GitLab project first</h3><p>Test the connection, then choose and save a GitLab project to see its {tab === 'issues' ? 'issues' : 'merge requests'}.</p></div>
+    {:else if !v.gitlab}<div class="empty left" data-choose-project><h3>Choose the GitLab project first</h3><p>{need('GET', '/forge/whoami') ? 'An Operator can test the connection and save a GitLab project. Then you can see' : 'Test the connection, then choose and save a GitLab project to see'} its {tab === 'issues' ? 'issues' : 'merge requests'}.</p></div>
     {:else}{#key `${tab}|${v.gitlab}`}<ForgeItems kind={tab === 'issues' ? 'issue' : 'merge_request'} project={ui.project} gitlab={v.gitlab} />{/key}{/if}
   </div>
 </div>

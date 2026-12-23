@@ -924,13 +924,18 @@ export function runChoices(runs, sessions, current) {
   });
 }
 
+// The controller records the text next to tool calls as "assistant_progress", before the rows of those calls. To a reader it is assistant text.
+export const shownRole = role => (role === 'assistant_progress' ? 'assistant' : String(role ?? ''));
+
 /**
  * A recorded chat transcript as the chat shows it live: the tool rows recorded between a user message and the assistant answer sit inside that
- * answer, before its text. Tool rows with no answer after them stay a message of their own (role "tool"). An assistant entry that repeats the user
+ * answer, before its text. Text that came next to the calls is a {kind: 'progress', text} part in its place among them. Rows with no answer
+ * after them stay a message of their own (role "tool", or "assistant" when they have such text). An assistant entry that repeats the user
  * message before it, with no tool call between, is marked echo.
  */
 export function chatHistory(entries) {
   const out = []; let pending = [], pendingAt = null, pendingFlags = {}, lastUser = null, turn;
+  const unanswered = () => ({role: pending.some(c => c.kind === 'progress') ? 'assistant' : 'tool', at: pendingAt, text: '', tools: pairCalls(pending), echo: false, ...pendingFlags});
   // M7.32: an "attachments" entry ({"ids": [...]}) right after a user entry becomes that message's attachments.
   for (const e of foldAttachments(entries)) {
     const role = String(e?.role ?? ''), text = String(e?.text ?? '');
@@ -939,7 +944,7 @@ export function chatHistory(entries) {
     // M773: a "subagent" entry is a block among the tool calls. The controller records no task row for a task that started a child, so a
     // recorded task row is a refused task and stays as it is.
     // M775: message and child_card entries sit among the tool calls too; messages join their agent_message call (pairCalls).
-    const sub = role === 'subagent' ? parseSubagentEntry(text) : role === 'message' ? parseMessageEntry(text) : role === 'child_card' ? parseChildCard(text) : role === 'tool_approval' ? parseApproval(text) : null;
+    const sub = role === 'subagent' ? parseSubagentEntry(text) : role === 'message' ? parseMessageEntry(text) : role === 'child_card' ? parseChildCard(text) : role === 'tool_approval' ? parseApproval(text) : role === 'assistant_progress' ? {kind: 'progress', text} : null;
     if (role === 'tool' || sub) {
       if (!pending.length) { pendingAt = e?.at ?? null; pendingFlags = flags; }
       pending.push(sub ?? parseToolEntry(text)); continue;
@@ -949,13 +954,13 @@ export function chatHistory(entries) {
       const echo = !interrupted && !pending.length && lastUser !== null && lastUser.trim() === text.trim() && !text.startsWith('/');
       out.push({role: 'assistant', at: e?.at, text, tools: pairCalls(pending), echo, ...(interrupted ? {interrupted} : {}), ...flags}); pending = []; lastUser = null; continue;
     }
-    if (pending.length) { out.push({role: 'tool', at: pendingAt, text: '', tools: pairCalls(pending), echo: false, ...pendingFlags}); pending = []; lastUser = null; }
+    if (pending.length) { out.push(unanswered()); pending = []; lastUser = null; }
     // M7.31: an interaction entry is JSON {id, kind, title}; the page reads the row by id for its payload and outcome.
     const ref = role === 'interaction' ? parseInteraction(text) : null;
     out.push({role, at: e?.at, text, tools: [], echo: false, ...flags, ...(ref ? {ref} : {}), ...(['steer', 'queued', 'forge_event'].includes(role) ? {delivered: true} : {}), ...(role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})});
     if (role !== 'harness_notice') lastUser = role === 'user' ? text : null;
   }
-  if (pending.length) out.push({role: 'tool', at: pendingAt, text: '', tools: pairCalls(pending), echo: false, ...pendingFlags});
+  if (pending.length) out.push(unanswered());
   return out;
 }
 
@@ -973,13 +978,13 @@ export function transcriptItems(entries) {
     : e?.role === 'subagent' && parseSubagentEntry(e.text) ? {i, at: e.at, role: 'subagent', sub: parseSubagentEntry(e.text)}
     : e?.role === 'interaction' && parseInteraction(e.text) ? {i, at: e.at, role: 'interaction', text: String(e.text ?? ''), ref: parseInteraction(e.text)}
     : e?.role === 'run_model' ? {i, at: e.at, role: 'run_model', runModel: jsonOf(e.text)}
-    : {i, at: e?.at, role: String(e?.role ?? ''), text: String(e?.text ?? ''), ...(e?.role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}));
+    : {i, at: e?.at, role: shownRole(e?.role), text: String(e?.text ?? ''), ...(e?.role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}));
   const {byCall, paired} = pairMessages(items, x => (x.role === 'tool' ? x.call : null), x => (x.role === 'message' ? x.msg : null));
   return items.flatMap((x, k) => (paired.has(k) ? [] : byCall.has(k) ? [{...x, call: {...x.call, messages: byCall.get(k)}}] : [x]));
 }
 
 /** M775: pair the messages in a list of recorded calls (chat history) with their agent_message calls; unpaired messages stay in place. */
 export function pairCalls(list) {
-  const {byCall, paired} = pairMessages(list, c => (c?.kind === 'message' || c?.kind === 'subagent' || c?.kind === 'child_card' ? null : c), c => (c?.kind === 'message' ? c : null));
+  const {byCall, paired} = pairMessages(list, c => (c?.kind === 'message' || c?.kind === 'subagent' || c?.kind === 'child_card' || c?.kind === 'progress' ? null : c), c => (c?.kind === 'message' ? c : null));
   return (list ?? []).flatMap((c, k) => (paired.has(k) ? [] : byCall.has(k) ? [{...c, messages: byCall.get(k)}] : [c]));
 }

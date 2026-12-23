@@ -1,6 +1,8 @@
 // Pure helpers for the Control Center panels added in M7.14: authentication, schedules, notifications, extension configuration and the runtime page.
 // No network, no DOM. Every rule mirrors what the controller (9e2c95b) enforces; the controller still decides.
 
+import {shortPassword} from './auth.js';
+
 // ---- authentication: POST /api/auth/password {name, role, password} ----
 export const ROLES = ['viewer', 'operator', 'admin', 'owner'];
 export const ROLE_HELP = {
@@ -13,6 +15,7 @@ export function passwordProblem(f) {
   if (!f.name.trim()) return 'Enter the user name.';
   if (!ROLES.includes(f.role)) return 'Choose a role.';
   if (!f.password.trim()) return 'Enter a password.';
+  if (shortPassword(f.password)) return shortPassword(f.password);
   if (!f.confirm) return 'Repeat the password.';
   if (f.password !== f.confirm) return 'The two passwords differ.';
   return '';

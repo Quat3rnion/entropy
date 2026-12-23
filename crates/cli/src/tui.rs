@@ -485,7 +485,7 @@ impl App {
                     .filter(|e| !e.reverted)
                     .map(|e| match e.role.as_str() {
                         "user" => Row::User(e.text),
-                        "assistant" => Row::Reply(e.text),
+                        "assistant" | "assistant_progress" => Row::Reply(e.text),
                         "thinking" => Row::Thinking(e.text),
                         "tool" => {
                             let data: Value = serde_json::from_str(&e.text).unwrap_or(Value::Null);

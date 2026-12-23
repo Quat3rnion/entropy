@@ -2,19 +2,27 @@
   // Create or edit one memory entry (POST /api/memory/entries, PUT /api/memory/entries/:id). Scope owners and sources are chosen from loaded lists. When editing, the
   // status, the superseded-by link and the access counters stay as the controller has them.
   import {onMount} from 'svelte';
+  import EditConflict from './EditConflict.svelte';
+  import MemoryDeleted from './MemoryDeleted.svelte';
   import Combo from './Combo.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
-  import {post, put, enc} from '../lib/api.js';
+  import {api, post, put, enc} from '../lib/api.js';
+  import {shortId} from '../lib/format.js';
+  import {mergeEdit} from '../lib/editConflict.js';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
-  import {KINDS, SCOPE_TYPES, TITLE_MAX, BODY_MAX, EVIDENCE_MAX, blankEntry, entryToForm, entryProblem, formToEntry, kindOptions, tagWarning, tagsOf, KIND_HELP} from '../lib/memory.js';
+  import {KINDS, SCOPE_TYPES, TITLE_MAX, BODY_MAX, EVIDENCE_MAX, blankEntry, entryToForm, entryProblem, formToEntry, kindOptions, tagWarning, tagsOf, KIND_HELP, entryText, newerRows, scopeLabel} from '../lib/memory.js';
 
-  let {entry = null, ownerOptions = {}, sourceOpts = [], onsaved, oncancel} = $props();
-  // The form is keyed by entry id, so the starting values are read once.
-  const original = JSON.stringify(entry ? entryToForm(entry) : blankEntry());
-  let f = $state(JSON.parse(original)), err = $state('');
+  let {entry = null, ownerOptions = {}, sourceOpts = [], ctx = {}, onsaved, oncancel, onstale} = $props();
+  // The form is keyed by entry id, so the starting values are read once. base is the version that the next save replaces.
+  // svelte-ignore state_referenced_locally
+  const first = entry ? entryToForm(entry) : blankEntry();
+  // svelte-ignore state_referenced_locally
+  let base = $state.raw(entry);
+  let original = $state.raw(JSON.stringify(first)), conflict = $state.raw(null), gone = $state(false);
+  let f = $state(first), err = $state('');
   // The form owns its draft. The parent guards its own row and panel changes with this record (allowDiscard);
   // view and project changes reach it through the registry. Nothing is written to browser storage.
-  export const draft = {scope: 'view', label: 'memory entry', dirty: () => JSON.stringify(f) !== original, discard: () => { f = JSON.parse(original); err = ''; oncancel?.(); }};
+  export const draft = {scope: 'view', label: 'memory entry', dirty: () => JSON.stringify(f) !== original, discard: () => { f = JSON.parse(original); err = ''; conflict = null; oncancel?.(); }};
   onMount(() => registerDraft(draft));
   const uid = Math.random().toString(36).slice(2, 7);
   const problem = $derived(entryProblem(f));
@@ -28,15 +36,33 @@
   const addEvidence = () => { f.evidence = [...f.evidence, {quote: '', source: ''}]; };
   const dropEvidence = i => { f.evidence = f.evidence.filter((_, k) => k !== i); };
   async function save() {
-    if (problem) return; err = '';
-    const body = formToEntry(f, entry);
-    const ok = await submit(async () => (entry ? put(`/memory/entries/${enc(entry.id)}`, body) : post('/memory/entries', body)), r => `Memory ${r.title} saved.`, f.title.trim());
+    if (problem || gone) return; err = '';
+    const body = formToEntry(f, base);
+    const ok = await submit(async () => {
+      if (!base) return post('/memory/entries', body);
+      try { return await put(`/memory/entries/${enc(base.id)}`, {...body, expected_updated_at: base.updated_at}); }
+      catch (e) { if (e.status === 404) deleted(e); if (e.status === 409) await newer(e); throw e; }
+    }, r => `Memory ${r.title} saved.`, f.title.trim());
     if (!ok) { err = ui.failure; return; }
     onsaved?.();
   }
+  function deleted(cause) { gone = true; conflict = null; onstale?.(); throw new Error('This entry was deleted after you opened it. Nothing was saved.', {cause}); }
+  // Someone else saved this entry first. Read that version and keep the typed text; the next save names the version shown here.
+  async function newer(cause) {
+    let fresh;
+    try { fresh = await api(`/memory/entries/${enc(base.id)}`); }
+    catch (e) { if (e.status === 404) deleted(e); throw new Error('This entry changed after you opened it, and the newer version could not be read. Your text is not saved. Try again.', {cause}); }
+    const form = entryToForm(fresh), merged = mergeEdit($state.snapshot(f), JSON.parse(original), form, [['scopeType', 'scopeId']]);
+    conflict = {rows: newerRows(merged.changes, base, fresh, s => scopeLabel(s, ctx, shortId))};
+    f = merged.form; original = JSON.stringify(form); base = fresh; onstale?.();
+    throw new Error('This entry changed after you opened it. Your text is not saved; the newer version is shown.', {cause});
+  }
+  function useNewer() { if (draft.dirty() && !allowDiscard({...draft, discard: () => {}})) return; f = JSON.parse(original); conflict = null; err = ''; }
 </script>
 
 <form class="form" onsubmit={e => { e.preventDefault(); save(); }} aria-label={entry ? 'Edit memory entry' : 'New memory entry'}>
+  {#if gone}<MemoryDeleted text={entryText(f)} />
+  {:else if conflict}{#key conflict}<EditConflict what="entry" rows={conflict.rows} disabled={ui.busy} onuse={useNewer} />{/key}{/if}
   {#if problem}
     <details class="disclosure"><summary class="hint" id="memory-requirement-{uid}" data-problem>Before saving: {problem}</summary>
       <p class="dbody hint">Enter a title and the memory text. If the memory is not global, select the project, agent or session it belongs to.</p></details>
@@ -73,7 +99,7 @@
     <div><button type="button" class="btn small" onclick={addEvidence} disabled={f.evidence.length >= EVIDENCE_MAX}>Add evidence</button></div>
   </fieldset>
 
-  {#if entry && entry.status !== 'active'}<p class="note warn" role="status">This entry is {entry.status}{entry.superseded_by ? ' (superseded by another entry)' : ''}. Saving keeps that status.</p>{/if}
-  <div class="cluster"><button class="btn primary" aria-describedby={problem ? `memory-requirement-${uid}` : undefined} disabled={ui.busy || !!problem}>{entry ? 'Save changes' : 'Create entry'}</button><button type="button" class="btn" onclick={() => { if (!draft.dirty()) oncancel?.(); else allowDiscard(draft); }}>Cancel</button></div>
-  {#if err}<p class="note bad" role="alert" data-form-error>{err}</p>{/if}
+  {#if base && base.status !== 'active'}<p class="note warn" role="status">This entry is {base.status}{base.superseded_by ? ' (superseded by another entry)' : ''}. Saving keeps that status.</p>{/if}
+  <div class="cluster"><button class="btn primary" aria-describedby={problem ? `memory-requirement-${uid}` : undefined} disabled={ui.busy || !!problem || gone}>{entry ? 'Save changes' : 'Create entry'}</button><button type="button" class="btn" onclick={() => { if (!draft.dirty()) oncancel?.(); else allowDiscard(draft); }}>Cancel</button></div>
+  {#if err && !gone && !conflict}<p class="note bad" role="alert" data-form-error>{err}</p>{/if}
 </form>

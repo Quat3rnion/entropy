@@ -49,7 +49,7 @@
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
-  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText, streamOutcome, answerText} from '../lib/chatstream.js';
+  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText, streamOutcome, answerText, unrecordedReply, withoutLiveTurn} from '../lib/chatstream.js';
   import {liveStream, liveSid, trackStream, noteStreamSession, releaseStream} from '../lib/chatLive.js';
   import {deliveredRole} from '../lib/steering.js';
   import ApprovalChoices from './ApprovalChoices.svelte';
@@ -381,12 +381,11 @@
       const top = restoring === id ? readingPosition(scope, id) : null;
       // A turn the controller is still answering stays on the page: clearing it here would drop Stop, let a
       // second send fork the run and duplicate the user line when the next frame folds. The transcript
-      // repeats the in-flight message; the live turn draws it once, so the repeated row goes.
+      // repeats the in-flight message and its first rows; the live turn draws them once, so the repeated rows go.
       const liveTurn = liveStream(key)?.turn ?? null;
       const keep = liveTurn ? (ui.chat[key] ?? []).filter(t => t.id === liveTurn.id) : [];
       if (keep.length) {
-        const last = h.at(-1);
-        if (last?.role === 'user' && last.text === liveTurn.input) h = h.slice(0, -1);
+        h = withoutLiveTurn(h, liveTurn.input);
         history = h; ui.chat[key] = keep;
       } else { history = h; ui.chat[key] = []; }
       await tick();
@@ -725,8 +724,10 @@
   // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
   // "echo" mark when the controller's answer repeats the message before it.
   const histRows = $derived(chatHistory(acp ? history?.filter(e => !['acp_starting', 'acp_session'].includes(e.role)) : history));
-  const partialAfter = $derived(detached && partial && !turns.length
-    ? histRows.findLastIndex(row => !row.reverted && ['user', 'queued', 'steer'].includes(row.role)) : -1);
+  // The rest of a cut-off reply, without the text that the record shows by now. It belongs after those rows.
+  const partialRest = $derived(unrecordedReply(partial, history));
+  const partialAfter = $derived(!detached || !partialRest || turns.length ? -1 : partialRest.length < partial.trim().length ? histRows.length - 1
+    : histRows.findLastIndex(row => !row.reverted && ['user', 'queued', 'steer'].includes(row.role)));
   const restoreAt = $derived(restoreRows(histRows));
   // The operator message after each transcript row: a recorded openui-lang block that this message answered stays answered after a reload.
   const nextInput = $derived.by(() => { const out = []; let next = ''; for (let i = histRows.length - 1; i >= 0; i--) { out[i] = next; if (['user', 'steer', 'queued'].includes(histRows[i].role)) next = histRows[i].text; } return out; });
@@ -909,8 +910,8 @@
     </div>
 {/snippet}
 {#snippet zenAsks(asks)}{#each asks as a (a.part.id + ':' + a.index)}<p class="hint xs">From subagent <b>{a.agent || 'subagent'}</b>:</p>{@render part(a.owner, a.part, a.index)}{/each}{/snippet}
-{#snippet histCall(c, readOnly)}
-  {#if c.kind === 'approval'}{@render approval(c, readOnly)}{:else if c.kind === 'subagent'}<SubagentBlock part={c} onopen={openChild} {cardTitle} />{:else if c.kind === 'message'}<MessageRow msg={c} readBy={chatReads?.get(c.id)} />{:else if c.kind === 'child_card'}<ChildCardBlock child={c} />{:else if isMessagingLine(c)}<MessageCall call={c} reads={chatReads} />{:else}<ToolCallRow call={c} {cardTitle} />{/if}
+{#snippet histCall(c, readOnly, answered = '')}
+  {#if c.kind === 'approval'}{@render approval(c, readOnly)}{:else if c.kind === 'subagent'}<SubagentBlock part={c} onopen={openChild} {cardTitle} />{:else if c.kind === 'message'}<MessageRow msg={c} readBy={chatReads?.get(c.id)} />{:else if c.kind === 'child_card'}<ChildCardBlock child={c} />{:else if c.kind === 'progress'}<div class="m-text"><AnswerText text={c.text} label="assistant message" onaction={blockAction} disabled={readOnly} {answered} /></div>{:else if isMessagingLine(c)}<MessageCall call={c} reads={chatReads} />{:else}<ToolCallRow call={c} {cardTitle} />{/if}
 {/snippet}
 {#snippet jump()}
   <span class="jump" data-jump>
@@ -1006,22 +1007,22 @@
             <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>{/if}
             <div class="m-body">{#if m.interrupted}<span class="badge" data-tone="warn">interrupted</span>{/if}{#if m.delivered}<span class="badge plain" data-delivered>delivered</span>{/if}
               {#if ui.zen}
-                {#each zenRuns(m.tools, c => c.kind !== 'approval') as g (g.key)}
+                {#each zenRuns(m.tools, c => !['approval', 'progress'].includes(c.kind)) as g (g.key)}
                   {#if g.work}
                     {@const tools = g.items.map(x => x.item)}
-                    <ZenWork stats={callStats(tools)} images={callImages(tools)}>{#each g.items as x (x.index)}{@render histCall(x.item, m.reverted)}{/each}</ZenWork>
-                  {:else}{@render histCall(g.item, m.reverted)}{/if}
+                    <ZenWork stats={callStats(tools)} images={callImages(tools)}>{#each g.items as x (x.index)}{@render histCall(x.item, m.reverted, nextInput[i])}{/each}</ZenWork>
+                  {:else}{@render histCall(g.item, m.reverted, nextInput[i])}{/if}
                 {/each}
               {:else}
                 {#each toolRuns(m.tools, c => !c.kind && c) as g (g.key)}
-                  {#if g.work}<ToolGroup count={g.items.length}>{#each g.items as x (x.index)}{@render histCall(x.item, m.reverted)}{/each}</ToolGroup>
-                  {:else}{@render histCall(g.item, m.reverted)}{/if}
+                  {#if g.work}<ToolGroup count={g.items.length}>{#each g.items as x (x.index)}{@render histCall(x.item, m.reverted, nextInput[i])}{/each}</ToolGroup>
+                  {:else}{@render histCall(g.item, m.reverted, nextInput[i])}{/if}
                 {/each}
               {/if}
-              {#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} answered={nextInput[i]} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>{#if restoreAt.has(i)}{@render restoreButton(m.turn)}{/if}</div>{' '}
+              {#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant' && !m.text}<!-- Only the parts above were recorded. -->{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} answered={nextInput[i]} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>{#if restoreAt.has(i)}{@render restoreButton(m.turn)}{/if}</div>{' '}
           {/if}
         </li>{#if i === partialAfter}
-          <li class="chat-note"><p class="hint xs">Partial reply</p><p class="pre-wrap">{redactText(partial)}</p></li>
+          <li class="chat-note"><p class="hint xs">Partial reply</p><p class="pre-wrap">{redactText(partialRest)}</p></li>
         {/if}
       {/each}
       {#each turns as t, ti (t.id)}

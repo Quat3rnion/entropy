@@ -181,10 +181,10 @@ module.exports = suite('cc-fixes', [
     await f.getByText(/Lowering the role ends/).waitFor();
     // The password form names the role it keeps, not the unsaved choice above it.
     assert.match(await pw.locator('[data-auth-effective]').innerText(), /role stays operator/);
-    await pw.getByLabel(/^New password/).fill('pw-1'); await pw.getByLabel('Repeat the password').fill('pw-1');
+    await pw.getByLabel(/^New password/).fill('new-password-1'); await pw.getByLabel('Repeat the password').fill('new-password-1');
     await pw.getByRole('button', {name: 'Set password'}).click(); await t.page.locator('[data-auth-done]').filter({hasText: 'Password set for bo'}).waitFor();
     // Setting a password alone does not apply an unsaved role choice.
-    assert.deepEqual(posts, [{name: 'bo', role: 'operator', password: 'pw-1', precondition: 'role-unchanged'}]);
+    assert.deepEqual(posts, [{name: 'bo', role: 'operator', password: 'new-password-1', precondition: 'role-unchanged'}]);
     assert.deepEqual(changes, [{name: 'bo', body: {role: 'operator'}}]);
     // The last owner: a lower role is not offered as a save, and the reason is shown.
     await t.page.locator('[data-user="owner-ana"]').getByRole('button', {name: 'Change the role or password of owner-ana'}).click();
@@ -222,9 +222,9 @@ module.exports = suite('cc-fixes', [
     assert.match(await pf.locator('[data-self-password]').innerText(), /ends your session/);
     assert.match(await pf.locator('[data-auth-effective]').innerText(), /role stays owner; the unsaved admin choice above is not sent/);
     await t.shot(`cc-108-self-${t.vpName}.png`);
-    await pf.getByLabel(/^New password/).fill('pw-2'); await pf.getByLabel('Repeat the password').fill('pw-2'); await pf.getByLabel('Repeat the password').press('Enter');
+    await pf.getByLabel(/^New password/).fill('new-password-2'); await pf.getByLabel('Repeat the password').fill('new-password-2'); await pf.getByLabel('Repeat the password').press('Enter');
     await t.page.locator('[data-auth-done]').filter({hasText: 'Your session ended'}).waitFor();
-    assert.deepEqual(posts, [{name: 'owner-ana', role: 'owner', password: 'pw-2', precondition: 'role-unchanged'}]); assert.deepEqual(changes, []);
+    assert.deepEqual(posts, [{name: 'owner-ana', role: 'owner', password: 'new-password-2', precondition: 'role-unchanged'}]); assert.deepEqual(changes, []);
     // One owner: removal is not offered, and the reason is visible.
     list = [me, {id: 'pri-1', name: 'bo', role: 'viewer'}];
     await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.locator('[data-user="bo"]').waitFor();
@@ -249,7 +249,7 @@ module.exports = suite('cc-fixes', [
     await cc(t, 'Access');
     await t.page.locator('[data-user=" bo "]').getByRole('button', {name: 'Change the role or password of bo'}).click();
     const pw = t.page.getByRole('form', {name: 'Set a new password for bo'});
-    await pw.getByLabel(/^New password/).fill('pw-1'); await pw.getByLabel('Repeat the password').fill('pw-1');
+    await pw.getByLabel(/^New password/).fill('new-password-1'); await pw.getByLabel('Repeat the password').fill('new-password-1');
     await pw.getByRole('button', {name: 'Set password'}).click();
     await t.page.locator('[data-auth-done]').filter({hasText: 'Password set for'}).waitFor();
     assert.equal(posts.length, 1);

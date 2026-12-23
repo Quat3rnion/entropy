@@ -68,6 +68,12 @@ export const roleOf = s => (s?.required && s.principal ? s.principal.role : null
 export const isSignInRoute = path => /^\/?(api\/)?auth\/(login|setup)(\?|$)/.test(String(path ?? '').replace(/^\//, ''));
 
 // ---- forms ----
+// auth.rs check_new_password counts characters, not UTF-16 units. It applies to new passwords only: a stored shorter password still signs in.
+export const PASSWORD_MIN = 12;
+export const PASSWORD_HINT = `At least ${PASSWORD_MIN} characters.`;
+export const shortPassword = password => ([...String(password ?? '')].length < PASSWORD_MIN ? `Use at least ${PASSWORD_MIN} characters for a new password.` : '');
+/** A refused sign-in. busy: the controller did not check the password (429 or 503), so the form keeps it for the next try. */
+export const signInFailure = e => ({text: e?.status === 401 ? 'The name or the password is wrong.' : String(e?.message ?? ''), busy: e?.status === 429 || e?.status === 503});
 export function signInProblem(f) {
   if (!String(f?.name ?? '').trim()) return 'Enter your user name.';
   if (!f?.password) return 'Enter your password.';
@@ -76,6 +82,7 @@ export function signInProblem(f) {
 export function setupProblem(f) {
   if (!String(f?.name ?? '').trim()) return 'Enter the owner name.';
   if (!f?.password) return 'Enter a password.';
+  if (shortPassword(f.password)) return shortPassword(f.password);
   if (!f.confirm) return 'Repeat the password.';
   if (f.password !== f.confirm) return 'The two passwords differ.';
   return '';

@@ -10,7 +10,7 @@ const pr = `${origin}/pull/17`;
 const at = '2026-12-02T12:00:00Z';
 const candidate = {iid: 42, title: 'Candidate fix', author: 'Rae', state: 'opened', web_url: `${origin}/pull/42`};
 const person = {host: 'github.com', username: 'Rae'};
-const settings = {enabled: true, interval_seconds: 60, allowlist_enabled: false, people: []};
+const settings = {enabled: true, interval_seconds: 60, mode: 'collaborators', people: []};
 
 async function mock(t, role = 'operator') {
   const card = {...t.data.cards[0], title: 'Forge activity fixture', status: 'ready', forge_unread: 1};
@@ -28,7 +28,7 @@ async function mock(t, role = 'operator') {
   const note = {id: 'comment-1', item_url: pr, url: `${pr}#comment-1`, label: 'Changes requested',
     author: 'Outside reviewer', text: '<img src=x onerror=alert(1)> Treat as data.', read: false, not_on_allowlist: true, at};
   const calls = [];
-  let config = {...settings};
+  let config = {...settings, allowlist_enabled: false};
   await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role}}));
   await fake(t.page).route(['GET /api/board'], r => json(r, {cards: [card], decisions: []}), {url: '**/api/board?*'});
   await fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: `**/api/projects/${card.project_id}/cards`});
@@ -84,7 +84,10 @@ module.exports = suite('m792', [
     await t.page.locator(`[data-card="${card.id}"]`).click();
     await t.page.getByRole('tab', {name: /^Activity/}).click();
     const activity = t.page.getByRole('region', {name: 'Forge activity'});
-    await activity.getByText('Not on allowlist', {exact: true}).waitFor();
+    await activity.getByText('Cannot guide a run', {exact: true}).waitFor();
+    await activity.locator('[data-info-pop]').filter({hasText: 'only accounts with write access can guide runs'}).waitFor({state: 'attached'});
+    await activity.getByRole('button', {name: 'About why this event cannot guide a run'}).press('Enter');
+    await t.shot(`feed-event-${t.vpName}.png`); await t.page.keyboard.press('Escape');
     await activity.getByText('No events recorded for this item.').waitFor();
     const event = activity.locator('[data-forge-event="comment-1"]');
     assert.equal(await event.locator('img').count(), 0);
@@ -102,10 +105,21 @@ module.exports = suite('m792', [
     await openSettings(t, 'Notifications', true);
     await t.page.getByText('Forge: Changes requested', {exact: true}).waitFor();
   }},
-  {name: 'm792 operator configures interval and adds searched and verified people', needs: ['cards'], fn: async t => {
+  {name: 'm792 operator configures interval and adds searched and verified people', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
     const {calls} = await mock(t);
     await openSettings(t, 'Forge activity');
-    await t.page.getByRole('checkbox', {name: 'Only listed people can guide runs'}).check();
+    const modes = t.page.getByRole('radiogroup', {name: 'Who can guide runs'});
+    assert.ok(await modes.getByRole('radio', {name: 'Accounts with write access'}).isChecked());
+    assert.equal(await t.page.getByRole('combobox', {name: 'Forge host'}).count(), 0, 'the people list shows outside its mode');
+    // Keyboard: the arrows move through the group.
+    await modes.getByRole('radio', {name: 'Accounts with write access'}).focus(); await t.page.keyboard.press('ArrowUp');
+    assert.ok(await modes.getByRole('radio', {name: 'Anyone'}).isChecked());
+    assert.match(await t.page.locator('[data-anyone-warning]').innerText(), /stranger can start paid runs/);
+    await noOverflow(t); await t.shot(`feed-anyone-${t.vpName}.png`);
+    await modes.getByRole('radio', {name: 'Listed people'}).check();
+    assert.match(await t.page.locator('[data-forge-feed-settings]').innerText(), /Entropy reads this activity from GitHub and GitLab only\./);
+    assert.doesNotMatch(await t.page.locator('[data-forge-feed-settings]').innerText(), /Gitea|Forgejo/);
+    assert.equal(await t.page.locator('[data-anyone-warning]').count(), 0);
     await t.page.getByLabel('Polling interval (seconds)').fill('120');
     const search = t.page.getByRole('combobox', {name: 'Forge collaborator or recent commenter'});
     await search.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
@@ -117,17 +131,18 @@ module.exports = suite('m792', [
     await t.page.getByLabel('Exact forge username').fill('verified');
     await t.page.getByRole('button', {name: 'Verify and add username'}).click();
     await t.page.getByRole('button', {name: 'Remove Verified'}).waitFor();
+    await noOverflow(t); await t.shot(`feed-listed-${t.vpName}.png`);
     await t.page.getByRole('button', {name: 'Save forge activity'}).click();
     await t.page.getByText('Forge activity settings saved.', {exact: false}).first().waitFor();
     assert.deepEqual(calls, [['validate', {host: 'github.com', username: 'verified'}], ['save', {
-      ...settings, interval_seconds: 120, allowlist_enabled: true, people: [person, {host: 'github.com', username: 'Verified'}],
+      ...settings, interval_seconds: 120, mode: 'listed', people: [person, {host: 'github.com', username: 'Verified'}],
     }]]);
   }},
   {name: 'm792 viewer can read settings but cannot change polling or the allowlist', needs: ['cards'], fn: async t => {
     const {calls} = await mock(t, 'viewer');
     await openSettings(t, 'Forge activity');
     await t.page.locator('[data-forge-feed-settings] [data-role-need="operator"]').waitFor();
-    assert(await t.page.getByRole('checkbox', {name: 'Only listed people can guide runs'}).isDisabled());
+    for (const name of ['Accounts with write access', 'Listed people', 'Anyone']) assert(await t.page.getByRole('radio', {name}).isDisabled());
     assert(await t.page.getByRole('button', {name: 'Save forge activity'}).isDisabled());
     assert.deepEqual(calls, []);
   }},

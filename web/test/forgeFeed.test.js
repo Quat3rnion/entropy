@@ -21,3 +21,13 @@ test('polling interval accepts whole seconds from 15 to 3600', () => {
   for (const value of [undefined, 0, 14, 15.5, 3601]) assert.equal(pollIntervalValid(value), false);
   for (const value of [15, 60, 3600]) assert.equal(pollIntervalValid(value), true);
 });
+
+test('feed settings use the mode; older boolean settings map to it and the boolean is not sent back', async () => {
+  const {feedForm, FEED_MODES, guideReason, FEED_FORGES, ANYONE_WARNING} = await import('../src/lib/forgeFeed.js');
+  const base = {enabled: true, interval_seconds: 60, people: []};
+  assert.deepEqual(feedForm({...base, mode: 'anyone', allowlist_enabled: false}), {...base, mode: 'anyone'});
+  assert.equal(feedForm({...base, allowlist_enabled: true}).mode, 'listed'); assert.equal(feedForm({...base, allowlist_enabled: false}).mode, 'collaborators');
+  assert.deepEqual(FEED_MODES.map(m => m.id), ['collaborators', 'listed', 'anyone']);
+  assert.equal(FEED_FORGES, 'Entropy reads this activity from GitHub and GitLab only.'); assert.doesNotMatch(JSON.stringify(FEED_MODES), /Gitea|Forgejo/); assert.match(ANYONE_WARNING, /stranger can start paid runs/);
+  assert.match(guideReason('collaborators'), /write access/); assert.match(guideReason('listed'), /not on the list/); assert.ok(guideReason('').length);
+});

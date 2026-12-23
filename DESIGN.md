@@ -483,7 +483,8 @@ sessions, card run transcripts (`CardTranscript.svelte` in the inspector Overvie
 summary from the arguments (for example `Read src/lib.rs (lines 1–200)`, `Run cargo test`, `List cards`) and the expanded view per tool
 (numbered code with a language, a diff, a terminal block with the exit status, a table, pretty JSON). Blocks longer than 20 lines show
 "Show all N lines". A recorded entry is JSON `{name, arguments, output}`; plain text from an older controller is the output of an unknown
-tool. Raw machine data (exact arguments, exact output, action JSON) is never visible by default: it shows only after the row's `Raw`
+tool. Text that an agent writes next to its calls is recorded with the role `assistant_progress` before the tool rows. `chatHistory()` and
+`shownRole()` draw it as assistant text in that place; no page shows the role name. Raw machine data (exact arguments, exact output, action JSON) is never visible by default: it shows only after the row's `Raw`
 button (`aria-pressed`), with Copy. Editors of configuration JSON are not raw data and stay as they are.
 
 **Tool call families (M7.34).** Every tool call row has the same anatomy, in this order on the collapsed line: the family icon
@@ -721,6 +722,14 @@ rules and the graph adapter live in `lib/planReview.js`.
 - **Saved values can change during an edit.** Keep each field in `lib/settingsDraft.js` (`track`, `rebase`, `conflictOf`): an untouched field
   follows the saved value, an edit stays, and `data-draft-conflict` names the newer value. A form that sends a whole record reads it again
   before the write, and does not write on that press when it changed. A failed read keeps the last options and the choice.
+- **A newer version during an edit.** A save of an agent or a memory entry names the version that was read (`before_revision`,
+  `expected_updated_at`). On 409, `mergeEdit()` (`lib/editConflict.js`) keeps the changed fields and takes the newer values of the others, and
+  `EditConflict.svelte` shows what changed, gets the focus and offers "Use the newer version". The next save names the version that is shown. A
+  deleted memory entry (404) is never created again: `MemoryDeleted.svelte` says so and offers a copy of the text.
+- **Approval of outside text.** `SkillSource.svelte` shows a skill proposal, and the preview before an import, as its exact, unredacted source
+  with the front matter. Hidden and direction-changing characters are marks (`sourceParts()` in `lib/catalog.js`). The rendered view is second.
+- **New passwords.** Show `PASSWORD_HINT` under each new password field and check with `shortPassword()` (`lib/auth.js`). A sign-in form has no
+  minimum. On 429 and 503 it shows the text of the controller and keeps the name and the password.
 - **Chat text.** A session draft is on the controller; only Discard draft and an accepted send delete it, so New chat keeps it. Text without
   a session stays in tab memory for its account and project (`unrecordedText()` in `lib/chatDraft.js`), never in browser storage or a URL. An
   accepted send, New chat in the blank chat and a sign-in change clear it.

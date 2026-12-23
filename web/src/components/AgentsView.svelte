@@ -1,5 +1,5 @@
 <script>
-  import {registerDraft} from '../lib/unsaved.js';
+  import {registerDraft, allowDiscard} from '../lib/unsaved.js';
   // Agents in Control Center, in three separate places: the orchestrator (a singleton), global agents (inherited by every project) and the agents of one
   // project. A project agent with the name of a global agent overrides it in that project. The controller stores and resolves them; names are scoped.
   import InfoNote from './InfoNote.svelte';
@@ -12,6 +12,8 @@
   import AgentModelField from './AgentModelField.svelte';
   import AgentPermissionEditor from './AgentPermissionEditor.svelte';
   import PhaseModelFields from './PhaseModelFields.svelte';
+  import EditConflict from './EditConflict.svelte';
+  import {mergeEdit} from '../lib/editConflict.js';
   import {phaseKey, targetLabel} from '../lib/phaseModels.js';
   import {ui, submit, need, refreshAgents, projectRows, projectLabel, goTo} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
@@ -88,7 +90,7 @@
   const open = (scope, d) => {
     loadModelRoutes(); // a route can be new since this page opened
     phaseProfile = null; saveError = ''; policyDirty = false; aPending = []; a = d ? agentToForm(d) : blank();
-    ed = {scope, project: pid, projectRows: proj, name: d?.name ?? '', initial: JSON.stringify(a)};
+    ed = {scope, project: pid, projectRows: proj, name: d?.name ?? '', revision: d?.revision, initial: JSON.stringify(a)};
   };
   const close = () => { ed = null; a = blank(); policyDirty = false; };
   const editorDirty = () => (ed ? ed.initial !== JSON.stringify(a) || aPending.length > 0 || policyDirty : !!phaseProfile && phaseDirty);
@@ -108,18 +110,46 @@
     const left = scope === 'global' ? await api('/agents/definitions/global') : (await api(`/projects/${enc(scope)}/agents`)).filter(x => typeof x.scope === 'object');
     if (left.some(x => x.name === name)) throw new Error(`The controller answered but "${name}" is still listed. Names with special characters cannot be addressed.`);
   }
+  const storedRows = async form => form.scope === 'project' ? (await api(projectAgentsPath(form.project))).filter(x => typeof x.scope === 'object') : api('/agents/definitions/global');
+  const FIELDS = {soul_md: 'SOUL.md', system_prompt: 'System prompt', model: 'Agent model', tools: 'Tool allowlist', planner_model: 'Planner model', editor_model: 'Editor model'};
+  const shownValue = ({field, value}) => field === 'tools' ? (value ?? []).join(', ') : field === 'model' ? value || 'caller decides' : field.endsWith('_model') ? targetLabel(value) || 'not set' : String(value ?? '');
+  // An agent tool or another user saved this agent first. Keep the typed text and show that version; the next save names its revision.
+  async function showNewer(form, cause) {
+    let row;
+    try { row = (await storedRows(form)).find(x => x.name === form.name); }
+    catch { throw new Error('The agent changed after you opened it, and the newer version could not be read. Your changes are not saved. Try again.', {cause}); }
+    reloadAll();
+    if (!row) throw new Error('The agent was deleted after you opened it. Your changes are not saved.', {cause});
+    if (ed !== form) throw cause;
+    const newer = agentToForm(row), merged = mergeEdit($state.snapshot(a), JSON.parse(form.initial), newer);
+    const rows = merged.changes.map(c => ({label: FIELDS[c.field] ?? c.field, value: shownValue(c), kept: c.kept}));
+    a = merged.form; ed = {...form, revision: row.revision, initial: JSON.stringify(newer), saved: false, conflict: {rows}};
+    throw new Error('The agent changed after you opened it. Your changes are not saved; the newer version is shown.', {cause});
+  }
+  function useNewer() {
+    const dirty = ed.initial !== JSON.stringify(a) || aPending.length > 0;
+    if (dirty && !allowDiscard({label: `agent ${ed.name}`, dirty: () => true, discard: () => {}})) return;
+    a = JSON.parse(ed.initial); aPending = []; saveError = ''; ed = {...ed, conflict: null};
+  }
+  // The answer to a save has no revision. Take it from the list, but only when that row is what was saved; else the next save must conflict.
+  function revisionAfter(form, saved) {
+    const row = (form.scope === 'project' ? proj : globals)?.find(x => x.name === saved.name && (typeof x.scope === 'object') === (form.scope === 'project'));
+    return row && JSON.stringify(agentToForm(row)) === JSON.stringify(agentToForm(saved)) ? row.revision : form.revision ?? 'unknown';
+  }
   const save = async () => { if (formNeed || ui.busy) return; const nm = a.name.trim(), form = ed; let saved; saveError = ''; const ok = await submit(async () => {
     const {scope, name: editing, project} = form;
     const payload = agentPayload(withPending(a), scope === 'project' ? {project} : 'global');
-    if (editing) saved = await api(editPath(form), {method: 'PATCH', body: JSON.stringify(payload)});
-    else saved = await post(scope === 'project' ? projectCreatePath(project) : globalCreatePath, payload);
+    if (editing) {
+      try { saved = await api(editPath(form), {method: 'PATCH', body: JSON.stringify({...payload, ...(form.revision ? {before_revision: form.revision} : {})})}); }
+      catch (e) { if (e.status === 409) await showNewer(form, e); throw e; }
+    } else saved = await post(scope === 'project' ? projectCreatePath(project) : globalCreatePath, payload);
     await reloadAll(); return scope;
   }, s => `${s === 'global' ? 'Global' : 'Project'} agent ${nm} saved. Only the definition was written.`, nm);
     if (ed !== form) return;
     if (!ok) { saveError = ui.failure; return; }
     if (form.name && !policyDirty) { close(); return; }
     aPending = []; a = agentToForm(saved);
-    ed = {...form, name: saved.name, created: !form.name, saved: true, initial: JSON.stringify(a)};
+    ed = {...form, name: saved.name, created: !form.name, saved: true, conflict: null, revision: revisionAfter(form, saved), initial: JSON.stringify(a)};
   };
   const remove = (d, scope) => submit(async () => { await removeChecked(d.name, scope === 'global' ? 'global' : pid); if (ed?.name === d.name && ed.scope === (scope === 'global' ? 'global' : 'project')) close(); await reloadAll(); },
     scope === 'global' ? `Global agent ${d.name} removed.` : `Project agent ${d.name} removed.`, d.name);
@@ -255,6 +285,7 @@
     <Dialog title="{ed.name ? (viewOnly ? 'View' : 'Edit') : 'Add'} {ed.scope} agent{ed.name ? ` ${ed.name}` : ''}" variant="agent-editor" onclose={dismiss}>
       <div class="agent-editor-form">
         <div class="agent-editor-fields">
+          {#if ed.conflict}{#key ed.conflict}<div class="newer"><EditConflict what="agent" save="Save changes to definition" rows={ed.conflict.rows} disabled={ui.busy} onuse={useNewer} /></div>{/key}{/if}
           <form id="agent-definition" class="agent-editor-sections" oninput={() => (saveError = '')} onsubmit={e => { e.preventDefault(); if (!formProblem && !nameClash && !projClash) save(); }} aria-label="Agent definition" aria-busy={ui.busy}>
             <fieldset class="form" disabled={ui.busy || viewOnly}>
               <legend>Identity &amp; instructions</legend>
@@ -309,3 +340,7 @@
     </Dialog>
   {/if}
 </div>
+
+<style>
+  .newer { margin-block-end: var(--gap-section); }
+</style>

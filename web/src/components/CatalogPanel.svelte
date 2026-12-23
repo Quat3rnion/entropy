@@ -11,6 +11,7 @@
   import ConfigEditor from './ConfigEditor.svelte';
   import McpCredential from './McpCredential.svelte';
   import Markdown from './Markdown.svelte';
+  import SkillSource from './SkillSource.svelte';
   import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   import {api, post, put, del, enc} from '../lib/api.js';
@@ -122,7 +123,8 @@
               </dl>
 
               {#if !mcp}
-                <details class="disclosure"><summary>View instructions</summary><div class="dbody" data-instructions>{#if splitFrontMatter(r.config?.instructions).front}<pre class="front" aria-label="Front matter of {r.name}" data-front>{redactText(splitFrontMatter(r.config?.instructions).front)}</pre>{/if}<Markdown text={splitFrontMatter(r.config?.instructions).body} label="Instructions of {r.name}" />
+                <!-- A proposal is open and shows its exact source: the person who approves it must see all that a model would get. -->
+                <details class="disclosure" open={!isTrusted(r)}><summary>View instructions</summary><div class="dbody" data-instructions>{#if !isTrusted(r)}{#if r.config?.instructions}<SkillSource text={r.config.instructions} name={r.name} />{/if}{:else}{#if splitFrontMatter(r.config?.instructions).front}<pre class="front" aria-label="Front matter of {r.name}" data-front>{redactText(splitFrontMatter(r.config?.instructions).front)}</pre>{/if}<Markdown text={splitFrontMatter(r.config?.instructions).body} label="Instructions of {r.name}" />{/if}
                   {#if !r.config?.instructions}<p class="hint">This record has no instructions text.</p>{/if}</div></details>
               {/if}
 

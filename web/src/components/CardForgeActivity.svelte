@@ -2,10 +2,11 @@
   import {untrack} from 'svelte';
   import {api, enc, post} from '../lib/api.js';
   import {safeUrl} from '../lib/forge.js';
-  import {feedGroups} from '../lib/forgeFeed.js';
+  import {feedGroups, feedForm, guideReason} from '../lib/forgeFeed.js';
   import {clock, redactText} from '../lib/format.js';
   import {forgeLinksOf, need, refreshBoard, submit, ui} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
+  import InfoNote from './InfoNote.svelte';
 
   let {card} = $props();
   let events = $state(null), error = $state(''), failed = $state({});
@@ -26,6 +27,15 @@
     ui.board?.cards?.find(row => row.id === card.id)?.forge_unread;
     untrack(read);
     return () => { serial++; };
+  });
+  // The reason for the mark depends on who can guide runs in this project. A failed read leaves the general reason.
+  let mode = $state('');
+  const marked = $derived(!!events?.some(event => event.not_on_allowlist));
+  $effect(() => {
+    if (!marked) return;
+    let active = true; mode = '';
+    api(`/projects/${enc(card.project_id)}/forge/activity`).then(r => { if (active) mode = feedForm(r).mode; }).catch(() => {});
+    return () => { active = false; };
   });
   async function mark(event) {
     failed[event.id] = '';
@@ -56,7 +66,7 @@
           <li class="item-card" data-forge-event={event.id} data-read={String(event.read)}>
             <div class="cluster"><b>{event.label}</b>
               {#if !event.read}<span class="badge" data-tone="info">Unread</span>{/if}
-              {#if event.not_on_allowlist}<span class="badge" data-tone="warn">Not on allowlist</span>{/if}
+              {#if event.not_on_allowlist}<span class="cluster"><span class="badge" data-tone="warn" data-cannot-guide>Cannot guide a run</span><InfoNote topic="why this event cannot guide a run">{guideReason(mode)} The event shows here and in notifications. It sends no text to an agent and does not return the card to Ready.</InfoNote></span>{/if}
             </div>
             <p class="sub">{redactText(event.author || 'Unknown author')} | <time datetime={event.at}>{clock(event.at)}</time></p>
             {#if event.text}

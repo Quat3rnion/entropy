@@ -62,3 +62,22 @@ test('chain view: a path keeps order and marks a link followed backwards; no tar
   assert.equal(chainView({entries: es, links: [L('a', 'b'), L('a', 'c')]}, 'a', '').mode, 'reach'); assert.equal(chainView({entries: es, links: [L('a', 'b'), L('a', 'c')]}, 'a', 'zzz').mode, 'no_path'); assert.equal(chainView({entries: [E('a')], links: []}, 'a', 'a').mode, 'no_path'); assert.equal(chainView(null, 'a').steps.length, 0);
 });
 test('display helpers', () => { assert.equal(percent(0.456), '46%'); assert.equal(percent(5), '100%'); assert.equal(percent(undefined), '0%'); assert.equal(entryLabel({title: 'x'.repeat(40)}, 10), 'xxxxxxxxx\u2026'); assert.equal(entryLabel({title: 'short'}), 'short'); });
+
+test('a newer version: untouched fields follow it, typed fields stay, and the change list says which is which', async () => {
+  const {mergeEdit} = await import('../src/lib/editConflict.js');
+  const {entryToForm, newerRows, entryText} = await import('../src/lib/memory.js');
+  const e = {id: 'm', title: 'T', body: 'B', kind: 'fact', scope: {type: 'global'}, tags: ['a'], source: '', evidence: [], salience: 0.5, confidence: 0.5, pinned: false, status: 'active'};
+  const n = {...e, title: 'T2', body: 'B2', scope: {type: 'project', id: 'p1'}, status: 'retracted'};
+  const joined = [['scopeType', 'scopeId']];
+  const m = mergeEdit({...entryToForm(e), body: 'mine'}, entryToForm(e), entryToForm(n), joined);
+  assert.equal(m.form.title, 'T2'); assert.equal(m.form.body, 'mine'); assert.equal(m.form.scopeId, 'p1');
+  const rows = newerRows(m.changes, e, n, s => s.id);
+  assert.deepEqual(rows, [{label: 'Status', value: 'retracted', kept: false, note: 'a save keeps it'}, {label: 'Title', value: 'T2', kept: false}, {label: 'Memory', value: 'B2', kept: true}, {label: 'Belongs to', value: 'p1', kept: false}]);
+  // Fields that belong together stay together: an own scope type is not mixed with the newer scope id.
+  const s = mergeEdit({...entryToForm(e), scopeType: 'agent', scopeId: ''}, entryToForm(e), entryToForm(n), joined);
+  assert.deepEqual([s.form.scopeType, s.form.scopeId], ['agent', '']);
+  // No own edit: the form equals the newer version, so it is not dirty. An absent field is absent.
+  assert.equal(JSON.stringify(mergeEdit(entryToForm(e), entryToForm(e), entryToForm(n)).form), JSON.stringify(entryToForm(n)));
+  assert.deepEqual(Object.keys(mergeEdit({a: 1}, {a: 1, planner: 'x'}, {a: 1, planner: 'x'}).form), ['a']);
+  assert.equal(entryText({...e, tags: 'a', evidence: [{quote: 'q', source: 's'}]}), 'T\n\nB\n\na\n\nEvidence: q (s)');
+});

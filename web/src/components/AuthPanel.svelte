@@ -9,6 +9,7 @@
   import Combo from './Combo.svelte';
   import {ui, submit, need, loadAuth} from '../lib/store.svelte.js';
   import {api, enc, post} from '../lib/api.js';
+  import {PASSWORD_HINT} from '../lib/auth.js';
   import {ROLES, ROLE_HELP, passwordProblem, passwordPayload, authFailure} from '../lib/settings.js';
 
   let {onsaved = () => {}, users = null, usersErr = ''} = $props();
@@ -91,7 +92,8 @@
 {/snippet}
 
 {#snippet passwords(label)}
-  <label class="field"><span>{label}</span><input type="password" bind:value={f.password} autocomplete="new-password" spellcheck="false" aria-describedby={problem ? `ap-${uid}` : undefined}></label>
+  <div class="stack tight"><label class="field"><span>{label}</span><input type="password" bind:value={f.password} autocomplete="new-password" spellcheck="false" aria-describedby="ap-min-{uid}{problem ? ` ap-${uid}` : ''}"></label>
+    <p class="hint xs" id="ap-min-{uid}" data-password-hint>{PASSWORD_HINT}</p></div>
   <label class="field"><span>Repeat the password</span><input type="password" bind:value={f.confirm} autocomplete="new-password" spellcheck="false" aria-invalid={mismatch ? 'true' : undefined} aria-describedby={problem ? `ap-${uid}` : undefined}></label>
 {/snippet}
 

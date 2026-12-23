@@ -4,11 +4,11 @@
   // the Installed list; nothing is trusted or enabled. Registry keys come from search results and are never typed. A skill preview is shown as inert text.
   import {onMount, tick} from 'svelte';
   import Combo from './Combo.svelte';
-  import Markdown from './Markdown.svelte';
+  import SkillSource from './SkillSource.svelte';
   import {ui, submit, projectRows} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
-  import {projectOptions, relTime, clock, shortId, redactText} from '../lib/format.js';
-  import {indexStatus, searchPlan, searchQuery, narrow, keyQuery, splitFrontMatter, syncBody, syncOutcome, syncText, syncLabel, readCursor, writeCursor, mcpEntryView, previewState, MCP_SOURCES, SKILLS_SH_NOTE, SKILL_WHAT, MCP_WHAT} from '../lib/catalog.js';
+  import {projectOptions, relTime, clock, shortId} from '../lib/format.js';
+  import {indexStatus, searchPlan, searchQuery, narrow, keyQuery, syncBody, syncOutcome, syncText, syncLabel, readCursor, writeCursor, mcpEntryView, previewState, MCP_SOURCES, SKILLS_SH_NOTE, SKILL_WHAT, MCP_WHAT} from '../lib/catalog.js';
 
   let {kind = 'skill', onimported} = $props();
   const mcp = $derived(kind === 'mcp');
@@ -146,7 +146,7 @@
               <p class="hint xs" data-preview-note>Untrusted content from a third party, shown as inert text. Nothing in it is run.</p>
               <dl class="kv small-kv"><dt>SHA-256</dt><dd><code class="wrap-any" data-sha>{pv.sha}</code></dd><dt>Install command</dt><dd><code class="wrap-any" data-install-command>{pv.command || 'not given'}</code> <span class="faint xs">for the skills tool, shown only. This page does not run it.</span></dd></dl>
               {#if pv.truncated}<p class="note warn" role="status" data-truncated>The preview was cut by the controller. What you see is not the whole file.</p>{/if}
-              <div class="preview-box" data-preview>{#if splitFrontMatter(detail.preview.content).front}<pre class="front" aria-label="Front matter of {picked.name}" data-front>{redactText(splitFrontMatter(detail.preview.content).front)}</pre>{/if}<Markdown text={splitFrontMatter(detail.preview.content).body} label="SKILL.md of {picked.name}" toggle /></div>
+              <div class="preview-box" data-preview>{#key picked.key}<SkillSource text={detail.preview.content} name="SKILL.md of {picked.name}" />{/key}</div>
             {/if}
           {:else}
             {#if detailLoading}<p class="hint">Fetching the detail page of this entry...</p>{:else if detailErr}<p class="note bad" role="alert" data-preview-error>The detail could not be read: {detailErr}</p>{/if}
@@ -167,4 +167,5 @@
 <style>
   /* A long SKILL.md scrolls inside its own box, so the page stays short on a narrow screen (UI review AI-8). */
   .preview-box { max-height: min(60vh, 640px); overflow: auto; overscroll-behavior: contain; padding: var(--s-2) var(--s-3); border: 1px solid var(--line-soft); border-radius: var(--r-md); }
+  .preview-box :global(pre.md-plain) { max-height: none; }
 </style>
