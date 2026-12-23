@@ -51,7 +51,9 @@ const POLL: Duration = Duration::from_millis(200);
 
 /// The guest subnet of the internet path. It is private to the sandbox: the
 /// host never sees it, and nothing on the host answers it except pasta.
-const GUEST_ADDRESS: &str = "192.0.2.2/30";
+const GUEST_ADDRESS: &str = "192.0.2.2";
+/// Older pasta versions do not read a prefix in the address.
+const GUEST_PREFIX: &str = "30";
 const GUEST_GATEWAY: &str = "192.0.2.1";
 
 /// The private ranges that stand for everything the host keeps to itself: the
@@ -226,7 +228,7 @@ fn pasta_probe() -> Result<(), String> {
 /// guest runs IPv4 only, so there is no IPv6 path around the restrictions.
 /// What the guest may still reach on the host's own addresses is closed by the
 /// wrapper's prohibit routes, not by pasta.
-fn pasta_flags() -> [&'static str; 19] {
+fn pasta_flags() -> [&'static str; 21] {
     [
         "-q",
         "-f",
@@ -245,6 +247,8 @@ fn pasta_flags() -> [&'static str; 19] {
         "none",
         "-a",
         GUEST_ADDRESS,
+        "-n",
+        GUEST_PREFIX,
         "-g",
         GUEST_GATEWAY,
     ]
