@@ -389,3 +389,8 @@ polls (the board, the card and what the form reads), and then checks the value, 
 restore dialog, the run settings, the schedule form, the owner profile, the Links tab and a card conversation. The review tests also bring
 a new attempt and a new revision while text is typed: the text stays, and nothing can be sent until the operator chooses. The composer test
 checks Steer, Queue and Stop at 360x570 during a followed run. All answers are mocked, so the read-only pass writes nothing.
+
+## Writes without an answer
+
+`suites/unknown-results.cjs` ends a write without an answer (mocked) in the interaction cards, interface blocks, chat approvals, Stop, Tool permissions
+and the configuration editor. Each view must say "Result not known", read the state again, keep the input and send nothing again.

@@ -9,7 +9,7 @@
   import {ui, need, submit, isBusy, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const roleNeed = $derived(need('POST', '/queue/drain'));
-  import {api, post, del, enc} from '../lib/api.js';
+  import {api, post, del, enc, outcomeUnknown} from '../lib/api.js';
   import ErrorDetails from './ErrorDetails.svelte';
   import {plainError} from '../lib/management.js';
   import {relTime, clock} from '../lib/format.js';
@@ -68,6 +68,7 @@
       catch (e) { failure = e.message; throw e; }
     }, r => cancelText(r, it.name), it.name, {key, label: `Cancelling queued ${it.name}`});
     if (!ok) rowErr = {id: it.id, msg: failure};
+    if (outcomeUnknown(failure)) await load();
   }
 </script>
 
@@ -100,7 +101,7 @@
                       <div class="faint xs qw-meta"><span data-queue-project>{it.project}</span>{#if it.at}{' · queued '}<time datetime={it.at} title={clock(it.at)} data-queue-at>{relTime(it.at, ui.now)}</time>{/if}</div>
                     </div>
                     <span class="row-acts qw-acts"><ConfirmButton small label="Cancel" confirmLabel="Confirm cancel" disabled={draining || isBusy(itemKey(it.id)) || !!roleNeed} onconfirm={() => cancel(it)} /></span>
-                    {#if rowErr.msg && rowErr.id === it.id}<p class="note bad slim qw-err" role="alert" data-row-error>Cancel failed: {rowErr.msg}</p>{/if}
+                    {#if rowErr.msg && rowErr.id === it.id}<p class="note {outcomeUnknown(rowErr.msg) ? 'warn' : 'bad'} slim qw-err" role="alert" data-row-error>{outcomeUnknown(rowErr.msg) ? 'Result not known.' : 'Cancel failed:'} {rowErr.msg}</p>{/if}
                   </li>
                 {/each}
               </ol>

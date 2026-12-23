@@ -4,12 +4,13 @@
   // call resolves true. With two or more Cards that hold Buttons, each card is one decision: a press marks the choice, and the choices are sent
   // together when every card has one, or earlier with "Send choices". Without onaction the block is display only.
   import OpenUINode from './OpenUINode.svelte';
+  import {outcomeUnknown} from '../lib/api.js';
   import {parseOpenUI, initialValues, filledValues, buttonMessage, choicesMessage, answeredBy} from '../lib/openui.js';
   let {source = '', onaction = null, disabled = false, label = 'Interface block', actionNote = '', answered = ''} = $props();
   const uid = 'oui-' + Math.random().toString(36).slice(2, 8);
   const parsed = $derived(parseOpenUI(source));
   const cardGroups = $derived(parsed.ok ? parsed.groups.filter(g => g.key !== 'root') : []);
-  let sending = $state(false), err = $state(''), sent = $state('');
+  let sending = $state(false), err = $state(''), unknown = $state(false), sent = $state('');
   const ctx = $state({uid, values: {}, picks: {}, done: false, canAct: false, collect: false, groupKeys: [], press: () => {}});
   let forSource = null;
   $effect(() => {
@@ -28,7 +29,7 @@
     try {
       const ok = await onaction(result);
       if (ok !== false) { ctx.done = true; sent = result.text; }
-    } catch (e) { err = e?.message ?? String(e); }
+    } catch (e) { err = e?.message ?? String(e); unknown = outcomeUnknown(e); }
     finally { sending = false; }
   }
   const values = () => filledValues(ctx.values, parsed.fields);
@@ -65,7 +66,7 @@
     {/if}
     {#if parsed.buttons.length && !onaction}<p class="hint xs" data-openui-inert>{actionNote || 'The buttons of this block work in the chat where it was sent.'}</p>{/if}
     {#if sending}<p class="hint xs" role="status">Sending...</p>{/if}
-    {#if err}<p class="note bad slim" role="alert" data-openui-send-error>Not sent: {err}</p>{/if}
+    {#if err}<p class="note {unknown ? 'warn' : 'bad'} slim" role="alert" data-openui-send-error>{#if unknown}<b>Result not known.</b> {err} Your choices are still here.{:else}Not sent: {err}{/if}</p>{/if}
     {#if ctx.done && sent}<p class="hint xs" role="status" data-openui-sent>Sent: <span class="pre-wrap">{sent}</span></p>{/if}
   {/if}
 </div>

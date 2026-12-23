@@ -8,7 +8,7 @@
   import RoleNeed from './RoleNeed.svelte';
   import Combo from './Combo.svelte';
   import {ui, submit, need, loadAuth} from '../lib/store.svelte.js';
-  import {api, enc, post} from '../lib/api.js';
+  import {api, enc, post, outcomeUnknown} from '../lib/api.js';
   import {PASSWORD_HINT} from '../lib/auth.js';
   import {ROLES, ROLE_HELP, passwordProblem, passwordPayload, authFailure} from '../lib/settings.js';
 
@@ -62,12 +62,15 @@
     if (current) body.name = current.name;
     const ok = await submit(async () => post('/auth/password', body), r => `Password set for ${r.name}.${mine ? ' Your session ended; sign in again.' : ''}`, body.name);
     clearPassword();
-    if (!ok) { err = ui.failure; return; }
+    if (!ok) { err = ui.failure; await readAgain(mine); return; }
     done = {name: body.name, role: body.role, action: 'password', self: mine};
     if (mode === 'new') f.name = '';
     // A new password ends every session of that user, so your own page is signed out.
     if (mine) await loadAuth(); else await onsaved();
   }
+
+  // No answer came: show the users (and this session) as the controller has them now.
+  async function readAgain(mine) { if (outcomeUnknown(err)) await (mine ? loadAuth() : onsaved()); }
 
   async function saveRole() {
     if (roleBlocked) return;
@@ -78,7 +81,7 @@
       `Role changed for ${name} to ${role}.${mine && lower ? ' Your session ended; sign in again.' : ''}`,
       name
     );
-    if (!ok) { err = ui.failure; return; }
+    if (!ok) { err = ui.failure; await readAgain(mine); return; }
     done = {name, role, action: 'role', self: mine && lower};
     if (mine) await loadAuth();
     else await onsaved();
@@ -148,7 +151,7 @@
       {/if}
     {/if}
     {#if err}
-      <p class="note bad" role="alert" data-auth-error data-auth-kind={kind}><b>{kind === 'unauthorised' ? 'Sign-in required.' : kind === 'missing' && !roleError ? 'This controller has no credential endpoint (HTTP 404).' : 'The controller refused the change.'}</b> {err}</p>
+      <p class="note {kind === 'unknown' ? 'warn' : 'bad'}" role="alert" data-auth-error data-auth-kind={kind}><b>{kind === 'unknown' ? 'Result not known.' : kind === 'unauthorised' ? 'Sign-in required.' : kind === 'missing' && !roleError ? 'This controller has no credential endpoint (HTTP 404).' : 'The controller refused the change.'}</b> {err}</p>
     {/if}
     {#if done}<p class="note ok" role="status" data-auth-done>{#if done.action === 'role'}Role changed for <b>{done.name}</b> to <b>{done.role}</b>.{:else}Password set for <b>{done.name}</b> with role <b>{done.role}</b>. The password was not kept in this page.{/if}{#if done.self}{' '}Your session ended; sign in again.{/if}</p>{/if}
   </div>

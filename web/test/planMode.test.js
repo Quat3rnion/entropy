@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {planFields, planDraft, planProblem, decisionProblem, modeValue} from '../src/lib/planMode.js';
+import {planFields, planDraft, planProblem, decisionProblem, modeValue, adoptPlan} from '../src/lib/planMode.js';
 import {autoRunView} from '../src/lib/autorun.js';
 
 test('the editor represents each list as one entry per line', () => {
@@ -28,4 +28,13 @@ test('inherit and explicit off stay distinct, and a planning run shows checks as
   const result = autoRunView({status: 'plan_ready', card_state: 'plan_ready'});
   assert.equal(result.title, 'Plan ready');
   assert.deepEqual(result.checks.map(check => check.state), ['not_run', 'not_run', 'not_run']);
+});
+
+test('an edit continues from a newer plan: the typed list stays, the others follow, and the changes are listed', () => {
+  const original = planFields({steps: ['Old'], files: ['a.rs'], checks: ['Test']});
+  const next = adoptPlan({...original, steps: 'Mine'}, original, {revision: 7, draft: {steps: ['Theirs'], files: ['a.rs', 'b.rs'], checks: ['Test']}});
+  assert.equal(next.revision, 7);
+  assert.deepEqual(next.fields, {steps: 'Mine', files: 'a.rs\nb.rs', checks: 'Test'});
+  assert.deepEqual(next.original, {steps: 'Theirs', files: 'a.rs\nb.rs', checks: 'Test'});
+  assert.deepEqual(next.rows, [{label: 'Steps', value: 'Theirs', kept: true}, {label: 'Files', value: 'a.rs\nb.rs', kept: false}]);
 });

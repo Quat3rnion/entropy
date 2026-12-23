@@ -670,7 +670,7 @@
         const receipt = await post(`/sessions/${enc(id)}/inject`, {kind: 'stop'});
         if (id === recovering) stopErr = stopCleanupWarning(receipt);
       } catch (e) {
-        if (id === recovering) { stopping = false; stopErr = `The controller did not stop the run: ${e.message}`; }
+        if (id === recovering) { stopping = false; stopErr = outcomeUnknown(e) ? `Result not known. ${e.message}` : `The controller did not stop the run: ${e.message}`; }
       }
       return;
     }
@@ -686,12 +686,13 @@
       if (warning) stopErr = `The run stopped. ${warning}`;
       stopTimer = setTimeout(() => { if (abortCtl === ctl) ctl.abort(); }, 20000);
     }
-    catch (e) { stopErr = `The controller did not stop the run: ${e.message}. This page stopped listening instead.`; if (t) t.stopVia = ''; ctl.abort(); }
+    catch (e) { stopErr = outcomeUnknown(e) ? `Result not known. ${e.message} This page stopped listening.` : `The controller did not stop the run: ${e.message}. This page stopped listening instead.`; if (t) t.stopVia = ''; ctl.abort(); }
   }
   // M7.31: a Button in an openui-lang block of an answer sends its message as the operator's next chat message.
   async function blockAction(r) {
     if (sending || streaming) throw new Error('The orchestrator is still answering. Press the button again when the answer is complete.');
-    const ok = await send(r.text);
+    const before = turns.at(-1)?.id, ok = await send(r.text), last = turns.at(-1);
+    if (!ok && last?.unknown && last.id !== before) throw Object.assign(new Error('The controller can have accepted the message. Check the session in the conversation before you press the button again.'), {unknown: true});
     if (!ok) throw new Error('The controller refused the message; the reason is in the conversation.');
     return true;
   }
@@ -702,6 +703,11 @@
     decisions[rid] = {state: 'sending', verb, error: ''};
     const ok = await submit(() => post(approvalPath(rid, verb), approvalBody(p.name, verb, p.options?.length && remember, reviewedHash)), `${verb === 'approve' ? 'Approved' : 'Denied'} ${p.name} in chat.`, p.name);
     decisions[rid] = ok ? {state: verb === 'approve' ? 'approved' : 'denied', verb, remembered: verb === 'approve' && !!p.options?.length && remember === 'project', reviewed: principal === ui.auth.principal ? reviewed : undefined} : {state: 'failed', verb, error: ui.failure || 'Another action is still running. Try again when it finishes.'};
+    if (decisions[rid].state === 'failed' && outcomeUnknown(decisions[rid].error)) decisions[rid].waits = await stillWaits(rid);
+  }
+  // Is an approval request still pending in the controller? null when that cannot be read.
+  async function stillWaits(rid) {
+    try { return (await api('/permissions/pending')).some(r => r.id === rid); } catch { return null; }
   }
   // M773: Open session on a subagent block opens the child's read-only transcript here; its note links back to the parent.
   function openChild(id) { if (id) { selectSession(id); loadSessions(); } }
@@ -719,7 +725,7 @@
       sessions = [...(sessions ?? []), s]; selectSession(s.id); await loadSessions();
       return {id: s.id};
     }
-    catch (e) { sessErr = e.message; return {error: e.message}; } finally { starting = false; }
+    catch (e) { if (outcomeUnknown(e)) await loadSessions(); sessErr = e.message; return {error: e.message}; } finally { starting = false; }
   }
   // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
   // "echo" mark when the controller's answer repeats the message before it.
@@ -903,7 +909,8 @@
       {:else if extension}
         <ExtensionChangeReview requestId={p.requestId} tool={p.name} {actions} />
       {:else}{@render actions()}{/if}
-      {#if d?.state === 'failed'}<p class="note bad slim" role="alert" data-decision-error>The decision was not recorded: {d.error}</p>{/if}
+      {#if d?.state === 'failed' && outcomeUnknown(d.error)}<p class="note warn slim" role="alert" data-decision-error><b>Result not known.</b> {d.error} {d.waits ? 'The controller still shows this request as waiting.' : d.waits === false ? 'This request does not wait for a decision any more.' : 'Control Center, Tool permissions shows if the request still waits.'}</p>
+      {:else if d?.state === 'failed'}<p class="note bad slim" role="alert" data-decision-error>The decision was not recorded: {d.error}</p>{/if}
       {#if p.orphan}<p class="note warn slim" role="status" data-orphan>The answer finished while this call waited, so the run continued without it. A decision now updates the approval request only.</p>{/if}
       {#if !p.requestId}<p class="hint xs">The controller sent no request id, so this call cannot be decided here. Use Control Center, Tool permissions.</p>{/if}
       {/if}
@@ -1178,7 +1185,7 @@
     {#if parentOf}<div class="note info slim cluster c-child" role="status" data-child-session>Subagent session: read-only. Continue in the parent chat.
       <button type="button" class="btn small" data-open-parent onclick={() => selectSession(parentOf)}>Open the parent chat</button></div>{/if}
     {#if detached}<p class="hint xs" class:run-note={!recoveryError} role="status">{recoveryError ? `Could not refresh the run: ${recoveryError} Retrying…` : 'Following the recorded run. Enter queues a message.'}</p>{/if}
-    {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
+    {#if stopErr}<p class="note {outcomeUnknown(stopErr) ? 'warn' : 'bad'} slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert" data-inject-error>{injectErr}</p>{/if}
     {#if mini && !reviewerSession}<MiniContext bind:this={miniContext} />{/if}
     {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>

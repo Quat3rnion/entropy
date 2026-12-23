@@ -21,7 +21,7 @@
   const adminNeed = $derived(need('POST', '/providers'));
   // Sign-in needs the operator role (the controller's rule for /providers/oauth); a key or a custom endpoint needs admin.
   const signNeed = $derived((ui.auth?.principal ? need('POST', '/providers/oauth/start', {signedIn: true}) : 'operator'));
-  import {api, post, put, del, enc} from '../lib/api.js';
+  import {api, post, put, del, enc, outcomeUnknown} from '../lib/api.js';
   import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {redactText, shortId} from '../lib/format.js';
   import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';
@@ -242,7 +242,7 @@
                       <details class="disclosure inline err-detail" data-test-details><summary>Details</summary><code><span data-test-status>{v.status ? `HTTP ${v.status}` : 'no HTTP response'}</span>, <span data-test-ok>{t.result.ok ? 'ok' : 'failed'}</span></code></details></div>
                   {:else}<p><b>Configuration check:</b> {v.text}</p>{/if}
                 </div>{/if}
-              {#if refreshes[p.id]?.error}{@const pe = plainError(refreshes[p.id].error)}<div class="note bad" role="alert" data-refresh-error><p>Could not refresh the models. {pe.text}</p><ErrorDetails detail={pe.detail} /></div>
+              {#if refreshes[p.id]?.error}{@const pe = plainError(refreshes[p.id].error)}<div class="note bad" role="alert" data-refresh-error><p>{outcomeUnknown(refreshes[p.id].error) ? 'Result not known.' : 'Could not refresh the models.'} {pe.text}</p><ErrorDetails detail={pe.detail} /></div>
               {:else if refreshes[p.id]?.result}{@const r = refreshes[p.id].result}
                 <div class="note {r.ok ? 'ok' : 'bad'}" role="status" data-refresh={p.id}><p><b>Model refresh {r.ok ? 'worked' : 'failed'}.</b> {modelList(r).length} {modelList(r).length === 1 ? 'model' : 'models'} found.{#if r.error}{' '}<span data-refresh-controller-error>{redactText(r.error)}</span>{/if}</p>
                   <ErrorDetails detail={r.status ? `The endpoint answered HTTP ${r.status}.` : 'The endpoint sent no answer.'} /></div>{/if}

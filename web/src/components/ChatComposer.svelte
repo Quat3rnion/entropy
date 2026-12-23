@@ -12,7 +12,7 @@
   import {ui, need, cardChoices, projectRows} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const opNeed = $derived(need('POST', '/chat'));
-  import {api, post, del, enc} from '../lib/api.js';
+  import {api, post, del, enc, outcomeUnknown} from '../lib/api.js';
   import {humanSize, relTime, outputSpeed, usageTiles, cardOptions, filterOptions, redactText, shortId} from '../lib/format.js';
   import {tokenAt, suggest, applySuggestion, commandWithArguments, commandHint} from '../lib/orchestrator.js';
   import {activeSkills, dropSkill} from '../lib/context.js';
@@ -228,7 +228,7 @@
     holdBusy = true; holdErr = '';
     try {
       const r = await onstart?.();
-      if (!r?.id) { holdErr = `No session was started, so nothing was attached: ${r?.error || 'the controller did not answer'}. The files stay here until you try again or cancel.`; return; }
+      if (!r?.id) { holdErr = outcomeUnknown(r?.error) ? `Result not known. ${r.error} Look for the new session in the session list. The files are not uploaded; they stay here until you try again or cancel.` : `No session was started, so nothing was attached: ${r?.error || 'the controller did not answer'}. The files stay here until you try again or cancel.`; return; }
       // The new session reaches this composer as the sid prop; its effects reset the chips and the draft epoch first.
       await tick();
       if (held !== files) return;

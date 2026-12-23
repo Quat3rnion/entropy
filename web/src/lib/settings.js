@@ -2,6 +2,7 @@
 // No network, no DOM. Every rule mirrors what the controller (9e2c95b) enforces; the controller still decides.
 
 import {shortPassword} from './auth.js';
+import {outcomeUnknown} from './api.js';
 
 // ---- authentication: POST /api/auth/password {name, role, password} ----
 export const ROLES = ['viewer', 'operator', 'admin', 'owner'];
@@ -23,7 +24,7 @@ export function passwordProblem(f) {
 // The body carries the password once. The caller clears the form afterwards.
 export const passwordPayload = f => ({name: f.name.trim(), role: f.role, password: f.password});
 // 401 from this route means the controller wants an owner session (ENTROPY_REQUIRE_AUTH is on and this browser holds none, or not an owner one).
-export const authFailure = message => (/\(401\)/.test(String(message ?? '')) ? 'unauthorised' : /\(404\)/.test(String(message ?? '')) ? 'missing' : 'refused');
+export const authFailure = message => (outcomeUnknown(String(message ?? '')) ? 'unknown' : /\(401\)/.test(String(message ?? '')) ? 'unauthorised' : /\(404\)/.test(String(message ?? '')) ? 'missing' : 'refused');
 
 // ---- schedules: GET/POST /api/schedules, POST /:id/run, POST /:id/enable, DELETE /:id ----
 export const UNITS = [['seconds', 1], ['minutes', 60], ['hours', 3600], ['days', 86400]];

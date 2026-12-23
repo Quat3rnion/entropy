@@ -10,7 +10,7 @@
   import HtmlFrame from './HtmlFrame.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import {ui, submit, need, interactionResolved} from '../lib/store.svelte.js';
-  import {api, post} from '../lib/api.js';
+  import {api, post, outcomeUnknown} from '../lib/api.js';
   import {relTime, clock, redactText} from '../lib/format.js';
   import {normalizeRow, rowFromFrame, titleOf, KIND_LABEL, questionsOf, emptyForm, pick, questionProblems, questionAnswer, answeredView, optionLabel,
     awaitOf, renderAnswer, interactionPath, answerPath, declinePath, secretPath} from '../lib/interactions.js';
@@ -49,6 +49,8 @@
   const problems = $derived(row?.kind === 'question' ? questionProblems(row.payload, form) : []);
   const wait = $derived(row?.kind === 'render' ? awaitOf(row.payload) : 'now');
   const answerable = $derived(pending && !(row?.kind === 'render' && wait === 'none'));
+  // No answer came, so the result is not known. Once the stored row has left the pending state, that state is the result.
+  const unknown = $derived(outcomeUnknown(err));
   const needAns = $derived(need('POST', answerPath(id)));
   const can = $derived(answerable && !needAns && !sending);
   const stateTone = {pending: 'warn', answered: 'ok', declined: 'unknown', expired: 'unknown'};
@@ -62,7 +64,7 @@
     if (done && r) { row = r; onresolved?.(r); interactionResolved(r); return true; }
     if (!done) {
       const msg = ui.failure || 'Another action is still running. Try again when it finishes.';
-      if (/\(409\)$/.test(msg)) { gone = true; await load(); } else err = msg;
+      if (/\(409\)$/.test(msg)) { gone = true; await load(); } else { err = msg; if (outcomeUnknown(msg)) await load(); }
     }
     return false;
   }
@@ -172,5 +174,10 @@
   {#if row && row.state === 'declined'}<p class="note slim" role="status" data-ia-declined>Declined. The agent was told that you declined.</p>{/if}
   {#if row && row.state === 'expired'}<p class="note slim" role="status">Expired before an answer arrived.</p>{/if}
   {#if gone}<p class="note warn slim" role="status" data-ia-gone>This interaction is no longer pending (HTTP 409). Its latest state is shown.</p>{/if}
-  {#if err}<p class="note bad slim" role="alert" data-row-error data-ia-error>Not sent: {err}</p>{/if}
+  {#if err && !unknown}<p class="note bad slim" role="alert" data-row-error data-ia-error>Not sent: {err}</p>
+  {:else if err && pending}<div class="note warn slim stack tight" role="alert" data-row-error data-ia-error data-ia-unknown>
+    <p><b>Result not known.</b> {err}</p>
+    <p>{#if loadErr || absent}The state of this request could not be read. {loadErr}{:else}The controller still shows this request as waiting.{/if} {kind === 'secret' ? 'The secret was removed from the field. Check the state before you enter it again.' : 'Your answer is still here. Check the state before you send it again.'}</p>
+    <div><button type="button" class="btn small" onclick={load}>Check the state</button></div>
+  </div>{/if}
 </div>

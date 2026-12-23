@@ -128,6 +128,53 @@ module.exports = suite('kept-drafts', [
     const n = d.seen.length; await drawer(t).getByRole('button', {name: 'Cancel edit'}).click(); await settle(t); assert.equal(d.seen.length, n + 1); assert.equal(await steps.inputValue(), TEXT);
     d.mode = 'accept'; await drawer(t).getByRole('button', {name: 'Cancel edit'}).click(); await settle(t); assert.equal(await steps.count(), 0); await quiet(t, d, 'a discarded plan edit');
   }},
+  {...spec, name: 'card forms: the run settings of the worktree ask before they go', fn: async t => {
+    const st = await card(t), {d} = st;
+    await fake(t).json('GET /api/git/branches', []);
+    await st.open(); await quiet(t, d, 'unread run settings'); await t.inspect('Workspace');
+    const use = drawer(t).locator('[data-override-worktree]'); await use.waitFor(); await group(t, 'Overview').click(); await settle(t); assert.deepEqual(d.seen, [], 'unchanged run settings asked');
+    await t.inspect('Workspace'); await use.check();
+    await keeps(t, d, 'run settings', async () => assert.ok(await use.isChecked(), 'the choice was lost'));
+    await show(use); await noOverflow(t); await t.shot(`run-settings-kept-${t.vpName}.png`);
+    d.mode = 'accept'; await group(t, 'Overview').click(); await settle(t); await t.inspect('Workspace'); await use.waitFor(); assert.ok(!await use.isChecked());
+    await use.check(); await drawer(t).locator('[data-override-save]').click(); await drawer(t).locator('[data-override-form]').getByText('Saved.', {exact: true}).waitFor();
+    await quiet(t, d, 'saved run settings'); assert.deepEqual(st.writes.map(w => [w[0], w[1].worktree]), [['execution', true]]);
+  }},
+  {...spec, name: 'card plan: a newer plan keeps the typed text, shows what changed, and is not replaced before the next press', fn: async t => {
+    const st = await card(t, {status: 'plan_ready', plan: {state: 'ready', revision: 1, draft: {steps: ['Change the sum'], files: ['app.rs'], checks: ['Run the tests']}}}), {d} = st, puts = [];
+    await fake(t).route(['PATCH /api/cards/{card}/plan'], r => {
+      const {revision, draft} = r.request().postDataJSON(); puts.push([revision, draft.steps, draft.files]);
+      if (st.lost === 'before') return r.abort('connectionreset');
+      if (st.card.status !== 'plan_ready' || revision !== st.card.plan.revision) return json(r, {error: 'The plan changed or is no longer waiting for review. Reload it and try again.'}, 409);
+      st.card.plan = {...st.card.plan, revision: revision + 1, draft};
+      return st.lost ? r.abort('connectionreset') : json(r, st.card.plan);
+    });
+    await st.open(); const form = drawer(t).getByRole('form', {name: 'Edit card plan'}), steps = form.getByLabel('Steps', {exact: true}), files = form.getByLabel('Files', {exact: true});
+    const edit = () => drawer(t).getByRole('button', {name: 'Edit plan'}).click(), save = () => form.getByRole('button', {name: 'Save plan'}).click();
+    await edit(); await steps.fill(TEXT);
+    st.card.plan = {...st.card.plan, revision: 2, draft: {steps: ['Newer step'], files: ['app.rs', 'lib.rs'], checks: ['Run the tests']}};
+    await save(); const note = form.locator('[data-edit-conflict]'); await note.waitFor({timeout: 5000});
+    assert.deepEqual(puts.map(p => p[0]), [1], 'one press sent more than one save'); assert.equal(st.card.plan.draft.steps[0], 'Newer step');
+    assert.equal(await steps.inputValue(), TEXT); assert.equal(await files.inputValue(), 'app.rs\nlib.rs', 'an untouched field did not follow the newer plan');
+    assert.equal(await note.locator('[data-newer-field=Steps] pre').innerText(), 'Newer step'); assert.equal(await note.locator('[data-newer-field=Files]').getAttribute('data-kept'), 'false');
+    assert.ok(await note.evaluate(e => e === document.activeElement), 'the focus did not move to the note'); assert.equal(await drawer(t).locator('[data-row-error]').count(), 0);
+    await show(note); await noOverflow(t); await t.shot(`plan-conflict-${t.vpName}.png`);
+    // The user can take the newer plan, after a question; the next press saves from the newer revision.
+    await note.getByRole('button', {name: 'Use the newer version'}).click(); assert.match(d.seen.at(-1), /card plan/); assert.equal(await steps.inputValue(), TEXT);
+    await form.getByRole('button', {name: 'Save plan'}).press('Enter'); await form.waitFor({state: 'detached'});
+    assert.deepEqual(puts[1], [2, [TEXT], ['app.rs', 'lib.rs']]);
+    // No answer: the result is not known, the text stays and nothing is sent again.
+    await edit(); await steps.fill('Third'); st.lost = 'before'; await save();
+    const error = drawer(t).locator('[data-card-plan] [data-row-error]'); await error.waitFor(); assert.match(await error.innerText(), /^Result not known\. The [\s\S]* again\. Your text is still here\.$/); assert.doesNotMatch(await error.innerText(), /not saved/i);
+    assert.equal(await steps.inputValue(), 'Third'); assert.equal(puts.length, 3); await show(error); await noOverflow(t); await t.shot(`plan-unknown-${t.vpName}.png`);
+    // The controller stored it, but the answer was lost: the plan is read again and the edit is complete.
+    st.lost = 'after'; await save(); await form.waitFor({state: 'detached'}); assert.equal(puts.length, 4); await drawer(t).locator('[data-card-plan] li', {hasText: 'Third'}).waitFor();
+    // Another user approves the plan during the edit: the text stays until the user cancels.
+    await edit(); await steps.fill(TEXT); st.card.status = 'ready'; st.card.plan = {...st.card.plan, state: 'approved', revision: 5, approval_comment: ''};
+    const closed = drawer(t).locator('[data-plan-closed]'); await closed.waitFor({timeout: 12000}); assert.equal(await steps.inputValue(), TEXT); assert.ok(await form.getByRole('button', {name: 'Save plan'}).isDisabled());
+    await show(closed); await noOverflow(t); await t.shot(`plan-closed-${t.vpName}.png`);
+    d.mode = 'accept'; await form.getByRole('button', {name: 'Cancel edit'}).click(); assert.equal(await form.count(), 0); assert.equal(puts.length, 4);
+  }},
   {...spec, viewports: ['desktop'], boardMode: 'kanban', name: 'card forms: opening another tab of the same card from the board keeps the plan comment and does not ask', fn: async t => {
     const st = await card(t, {status: 'plan_ready', plan: {state: 'ready', revision: 1, draft: {steps: ['Change the sum'], files: ['app.rs'], checks: ['Run the tests']}}}), {d} = st;
     await t.open({view: 'board'}); const tile = t.page.locator(`[data-card="${st.card.id}"]`); await t.revealColumn('plan_ready'); await tile.click();

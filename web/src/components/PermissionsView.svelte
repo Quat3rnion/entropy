@@ -11,14 +11,14 @@
   import {approvalBody, isAgentOrInstall, requiresExactReview as exactReview} from '../lib/agentChangeReview.js';
   import {isExtensionChange} from '../lib/extensionChangeReview.js';
   import {ui, submit, refreshAgents, projectLabel} from '../lib/store.svelte.js';
-  import {api, post, enc} from '../lib/api.js';
+  import {api, post, enc, outcomeUnknown} from '../lib/api.js';
   import {relTime, clock, shortId} from '../lib/format.js';
   import {permissionAgents, PERMISSION_FIELDS} from '../lib/orchestrator.js';
   import {approvalScope} from '../lib/approvalScope.js';
   // CC-11: the pending list carries no argument preview. Say so, and point to the resources when the controller sent them.
   const hasResources = r => !exactReview(r.tool) && (r.resources ?? []).some(x => PERMISSION_FIELDS.some(f => x[f]));
   let agent = $state(''), editor = $state(), dirty = $state(false);
-  let pending = $state(null), pendErr = $state(''), decideErr = $state(''), filter = $state('all'), cleared = $state('');
+  let pending = $state(null), pendErr = $state(''), decideErr = $state(''), decided = $state(''), filter = $state('all'), cleared = $state('');
   const choices = $derived(permissionAgents({orchestrator: ui.agentsGlobal?.name ?? 'orchestrator', agents: ui.agents ?? []}));
   // 1.03: a filter whose agent has nothing left falls back to all agents, so no request hides behind an unreachable selector.
   const scope = $derived(approvalScope(pending, filter));
@@ -35,8 +35,8 @@
     const body = approvalBody(r.tool, verb, r.remember_options?.length && remember, reviewedHash);
     await post(`/permissions/approvals/${enc(r.id)}/${verb}`, body);
   }, `${verb === 'approve' ? 'Approved' : 'Denied'} ${r.tool} for ${r.agent}.`, r.agent).then(async ok => {
-    decideErr = ok ? '' : ui.failure;
-    if (ok && remember === 'project' && agent === r.agent && !dirty) await editor?.reload();
+    decideErr = ok ? '' : ui.failure; decided = `${verb === 'approve' ? 'Approve' : 'Deny'} ${r.tool} for ${r.agent}`;
+    if ((ok || outcomeUnknown(decideErr)) && remember === 'project' && agent === r.agent && !dirty) await editor?.reload();
     await loadPending(); return ok;
   });
 </script>
@@ -91,7 +91,8 @@
           {/each}
         </ul>
       {/if}
-      {#if decideErr}<p class="note bad" role="alert" data-decide-error>The decision was not recorded: {decideErr}</p>{/if}
+      {#if outcomeUnknown(decideErr)}<p class="note warn wrap-any" role="alert" data-decide-error><b>Result not known.</b> {decided}: {decideErr} {pendErr ? 'The list could not be read again.' : 'The list was read again: a request that is still in it has no recorded decision yet.'}</p>
+      {:else if decideErr}<p class="note bad" role="alert" data-decide-error>The decision was not recorded: {decideErr}</p>{/if}
     </div>
   </section>
 </div>

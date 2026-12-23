@@ -1,7 +1,14 @@
+import {mergeEdit} from './editConflict.js';
+
 export const PLAN_FIELDS = {steps: 'Steps', files: 'Files', checks: 'Checks'};
 const mapFields = fn => Object.fromEntries(Object.keys(PLAN_FIELDS).map(key => [key, fn(key)]));
 export const planFields = draft => mapFields(key => (draft?.[key] ?? []).join('\n'));
 export const planDraft = fields => mapFields(key => (fields[key] ?? '').split(/\r?\n/).map(line => line.trim()).filter(Boolean));
+/** Continue an edit from a newer plan. fields is the form, original what it started from. rows are for EditConflict: what the newer plan changed. */
+export function adoptPlan(fields, original, plan) {
+  const newer = planFields(plan.draft), {form, changes} = mergeEdit(fields, original, newer);
+  return {fields: form, original: newer, revision: plan.revision, rows: changes.map(({field, value, kept}) => ({label: PLAN_FIELDS[field], value, kept}))};
+}
 const bytes = text => new TextEncoder().encode(text).length;
 export function planProblem(draft) {
   if (!draft.steps.length) return 'Enter at least one step.';

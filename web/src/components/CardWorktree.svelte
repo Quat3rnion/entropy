@@ -4,7 +4,8 @@
   // Base branch and the worktree switch are the card's execution override (GET/PUT /api/cards/:id/execution). Remove (DELETE) refuses while
   // the worktree has uncommitted files; this page offers no forced removal.
   import InfoNote from './InfoNote.svelte';
-  import {untrack} from 'svelte';
+  import {onMount, untrack} from 'svelte';
+  import {registerDraft} from '../lib/unsaved.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import RoleNeed from './RoleNeed.svelte';
@@ -38,6 +39,7 @@
   const dirtyForm = $derived(!!ov && (useWt !== !!ov.worktree || (base || '') !== (ov.base_branch || '') || planMode !== modeChoice(ov.plan_mode) || plannerDirty || editorDirty));
   async function loadBranches() { if (directory === '') { brErr = NO_DIRECTORY; branches = []; return; } try { branches = await api('/git/branches' + gitQuery({project: card.project_id || ui.project})); brErr = ''; } catch (e) { brErr = e.message; branches = []; } }
   function setOverride(row) { ov = row; useWt = !!row.worktree; base = row.base_branch ?? ''; planMode = modeChoice(row.plan_mode); planner = row.planner_model ?? null; editor = row.editor_model ?? null; }
+  onMount(() => registerDraft({scope: 'card', label: 'run settings', dirty: () => dirtyForm && !role, discard: () => setOverride(ov)}));
   async function loadOverride() { try { setOverride(await api(overridePath)); ovErr = ''; } catch (e) { ovErr = e.message; } }
   $effect(() => { cardId; wt = null; wtErr = ''; removeErr = ''; removed = false; untrack(loadOverride); });
   $effect(() => { cardId; status; directory; gonePath = ''; untrack(loadBranches); });

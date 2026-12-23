@@ -1,10 +1,11 @@
 <script>
   import ConfirmButton from './ConfirmButton.svelte';
+  import EditConflict from './EditConflict.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import {onMount, tick} from 'svelte';
-  import {api, enc} from '../lib/api.js';
+  import {api, enc, outcomeUnknown} from '../lib/api.js';
   import {redactText} from '../lib/format.js';
-  import {PLAN_FIELDS, planFields, planDraft, planProblem, decisionProblem} from '../lib/planMode.js';
+  import {PLAN_FIELDS, planFields, planDraft, planProblem, adoptPlan, decisionProblem} from '../lib/planMode.js';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {ui, need, submit, isBusy, refreshDetail, refreshBoard} from '../lib/store.svelte.js';
 
@@ -13,7 +14,7 @@
   const path = $derived(`/cards/${enc(card.id)}/plan`);
   const role = $derived(need('PATCH', path));
   let fields = $state(planFields()), editing = $state(false), editRevision = $state(0), comment = $state(''), original = '', deciding = false;
-  let error = $state(''), heading = $state();
+  let error = $state(''), conflict = $state(null), heading = $state();
   const busy = $derived(isBusy(`card:${card.id}`));
   const draft = $derived(planDraft(fields));
   const problem = $derived(planProblem(draft));
@@ -26,8 +27,23 @@
   onMount(() => registerDraft({scope: 'inspector', label: 'card plan', dirty: () => (!!comment.trim() && !deciding) || edited.dirty(), discard: () => { comment = ''; editing = false; }}));
   function cancelEdit() { if (allowDiscard(edited)) { editing = false; heading?.focus(); } }
 
+  // The plan changed before the save (409), or no answer came. Read it again: the edit continues from the newer plan and keeps the typed
+  // text. Nothing is sent here. Returns 'saved' when the plan already has this text, 'newer' when the form took a newer version.
+  async function takeNewer(id, sent) {
+    const newer = (await api(`/cards/${enc(id)}`).catch(() => null))?.plan;
+    if (id !== card.id || !newer?.draft || newer.state !== 'ready' || newer.revision === editRevision) return '';
+    if (JSON.stringify(planFields(newer.draft)) === JSON.stringify(planFields(sent))) return 'saved';
+    const next = adoptPlan($state.snapshot(fields), JSON.parse(original), newer);
+    fields = next.fields; original = JSON.stringify(next.original); editRevision = next.revision; conflict = {rows: next.rows};
+    return 'newer';
+  }
+  function useNewer() {
+    if (!allowDiscard({...edited, discard: () => { fields = JSON.parse(original); }})) return;
+    conflict = null; heading?.focus();
+  }
+
   function edit() {
-    error = '';
+    error = ''; conflict = null;
     fields = planFields(plan.draft);
     original = JSON.stringify(fields);
     editRevision = plan.revision;
@@ -50,7 +66,14 @@
           ui.transcriptRev = (ui.transcriptRev ?? 0) + 1;
           if (!edit && result.error && id === card.id) error = result.error;
           return result;
-        } catch (e) { failure = e.message; throw e; }
+        } catch (e) {
+          failure = e.message;
+          const found = edit && (e.status === 409 || e.unknown) ? await takeNewer(id, payload.draft) : '';
+          if (found === 'saved') { await Promise.all([refreshBoard(), id === ui.selected && refreshDetail()]); return; }
+          if (found !== 'newer') throw e;
+          failure = '';
+          throw new Error('The plan changed after you opened it. Your edit is not saved; the newer version is shown.', {cause: e});
+        }
       }, edit ? 'Plan saved.' : action === 'approve' ? 'Plan approved.' : 'Plan rejected.', title,
       {key, label: edit ? `Saving plan for ${title}` : action === 'approve' ? (run ? `Approving and running ${title}` : `Approving plan for ${title}`) : `Rejecting plan for ${title}`});
       if (id !== card.id) return;
@@ -84,19 +107,22 @@
     <p class="hint">The agent can read but cannot change the project during planning.</p>
   {/if}
 
-  {#if editing && waiting}
-    <form class="form" aria-label="Edit card plan" onsubmit={event => { event.preventDefault(); if (!problem) send('edit'); }}>
+  {#if editing}
+    {#if !waiting}<p class="note warn slim" role="status" data-plan-closed>The card does not wait for plan approval now, so this edit cannot be saved. Your text stays here until you select Cancel edit.</p>{/if}
+    <form class="form" aria-label="Edit card plan" onsubmit={event => { event.preventDefault(); if (!problem && waiting) send('edit'); }}>
       <p class="hint">Enter one item per line.</p>
       {#each Object.entries(PLAN_FIELDS) as [key, label] (key)}
-        <label class="field"><span>{label}</span><textarea rows="3" bind:value={fields[key]} disabled={busy}></textarea></label>
+        <label class="field"><span>{label}</span><textarea rows="3" bind:value={fields[key]} disabled={busy} readonly={!waiting}></textarea></label>
       {/each}
       {#if problem}<p class="hint bad-t" data-problem>{problem}</p>{/if}
+      {#if conflict && waiting}{#key conflict}<EditConflict what="plan" save="Save plan" rows={conflict.rows.map(r => ({...r, value: redactText(r.value)}))} disabled={busy} onuse={useNewer} />{/key}{/if}
       <div class="cluster">
-        <button class="btn small primary" disabled={busy || !!role || !!problem}>Save plan</button>
+        <button class="btn small primary" disabled={busy || !!role || !!problem || !waiting}>Save plan</button>
         <button class="btn small" type="button" disabled={busy} onclick={cancelEdit}>Cancel edit</button>
       </div>
     </form>
-  {:else if plan.draft && plan.state !== 'planning'}
+  {/if}
+  {#if !(editing && waiting) && plan.draft && plan.state !== 'planning'}
     <div class="stack tight">
       {#each Object.entries(PLAN_FIELDS) as [key, label] (key)}
         <div>
@@ -124,5 +150,5 @@
       <RoleNeed need={role} what="changing the plan" />
     </div>
   {/if}
-  {#if error}<p class="note bad" role="alert" data-row-error>{error}</p>{/if}
+  {#if error}{@const unknown = outcomeUnknown(error)}<p class="note {unknown ? 'warn' : 'bad'}" role="alert" data-row-error>{#if unknown}<b>Result not known.</b>{' '}{/if}{error}{#if unknown && (editing || comment.trim())}{' '}Your text is still here.{/if}</p>{/if}
 </section>

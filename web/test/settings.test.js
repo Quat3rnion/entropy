@@ -100,3 +100,7 @@ test('language servers: a PUT keeps the other field; an empty command clears wit
 test('password form asks to repeat the password before it reports a mismatch (CC-12)', () => {
   assert.equal(passwordProblem({name: 'a', role: 'admin', password: 'twelve chars', confirm: ''}), 'Repeat the password.');
 });
+
+test('authentication: a change without an answer is not a refusal', () => {
+  assert.equal(authFailure('The connection to the controller ended without an answer. The controller can still be working on it. Check the current state before you do it again.'), 'unknown');
+});

@@ -46,7 +46,7 @@
   import {callImages, foldAttachments} from '../lib/images.js';
   import {runs as zenRuns, callStats, toolRuns} from '../lib/zen.js';
   import ToolGroup from './ToolGroup.svelte';
-  import {api, post, enc, apiUrl, clockOffset} from '../lib/api.js';
+  import {api, post, enc, apiUrl, clockOffset, outcomeUnknown} from '../lib/api.js';
   import {polledRead} from '../lib/poll.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionLabel, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
   import {sessionSearchPath, searchProblem, searchCursor, SESSION_SEARCH_PAGE, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, reclaimTargets, runsCut, RUNS_PAGE, RECLAIM_DEFAULT_SECS, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
@@ -258,7 +258,7 @@
       if (!st) throw new Error('The controller accepted the request but named no outcome. Reload the list to read the session status.');
       list = withStatus(list, id, st); found = withStatus(found, id, st);
       reconcileReceipt = receipt;
-    } catch (e) { rcErr = {id, msg: e.message}; throw e; }
+    } catch (e) { rcErr = {id, msg: e.message}; if (outcomeUnknown(e)) await loadList(); throw e; }
   }, () => stopReceiptMessage(reconcileReceipt ?? {}, `Session reconciled as ${outcome}.`), id); };
   const stop = () => submit(async () => {
     const receipt = await post(`/sessions/${enc(ui.session)}/inject`, {kind: 'stop'});
@@ -494,7 +494,7 @@
                 </div>
                 {#if !canReconcile(sel)}<p class="hint xs">Only an unknown session can be reconciled. This session is {sel.status}.</p>{/if}
               </div>
-              {#if rcErr.msg && rcErr.id === sel.id}<p class="note bad" role="alert" data-row-error>Reconcile failed: {rcErr.msg}</p>{/if}
+              {#if rcErr.msg && rcErr.id === sel.id}<p class="note {outcomeUnknown(rcErr.msg) ? 'warn' : 'bad'}" role="alert" data-row-error>{outcomeUnknown(rcErr.msg) ? 'Result not known.' : 'Reconcile failed:'} {rcErr.msg}</p>{/if}
             </div>
           </section>
 
