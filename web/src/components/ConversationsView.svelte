@@ -14,6 +14,7 @@
   import MessageRow from './MessageRow.svelte';
   import ConversationHub from './ConversationHub.svelte';
   import {api, enc} from '../lib/api.js';
+  import {polledRead} from '../lib/poll.js';
   import {ui, submit, isBusy, need} from '../lib/store.svelte.js';
   import {isReviewerSession} from '../lib/sessions.js';
   import {relTime, clock, redactText, agentOptions} from '../lib/format.js';
@@ -49,7 +50,7 @@
   const scopeQ = $derived({project: proj, ...(card ? {card} : {}), ...(session ? {session} : {})});
 
   // quiet: a background poll. It keeps the Refresh button and aria-busy still, and keeps the last good list when the read fails.
-  async function load({quiet = false} = {}) {
+  const load = polledRead(async ({quiet = false} = {}) => {
     const p = proj; if (!p) return;
     const t = ++token; if (!quiet) loading = true;
     try {
@@ -67,8 +68,8 @@
       if (t !== token || quiet) return;
       if (e.status === 404) { tAbsent = true; tErr = ''; threads = null; } else { tErr = e.message; }
     } finally { if (t === token) loading = false; }
-  }
-  async function loadThread(id = root, {quiet = false} = {}) {
+  });
+  const loadThread = polledRead(async (id = root, {quiet = false} = {}) => {
     if (id === null || !proj) return;
     const t = ++mToken; mErr = '';
     try {
@@ -77,7 +78,7 @@
       msgs = rows;
       if (focusId !== null && !quiet) { await tick(); const el = document.querySelector(`[data-conversations="${pfx}"] [data-msg-id="${focusId}"]`); if (el) { el.scrollIntoView({block: 'center'}); el.focus({preventScroll: true}); } }
     } catch (e) { if (t === mToken && !quiet) { mErr = e.message; msgs = msgs ?? null; } }
-  }
+  });
   // New messages and unread counts arrive without a press on Refresh: read the threads (and the open thread) every 3 seconds, like the
   // session transcript. A hidden tab, a missing endpoint or a send in progress skips the read.
   const POLL_MS = 3000;
@@ -85,8 +86,8 @@
     if (!proj || (page && !browseThreads)) return;
     const id = setInterval(() => {
       if (document.hidden || tAbsent || loading) return;
-      load({quiet: true});
-      if (root !== null && msgs !== null && mode !== 'new') loadThread(root, {quiet: true});
+      load.tick({quiet: true});
+      if (root !== null && msgs !== null && mode !== 'new') loadThread.tick(root, {quiet: true});
     }, POLL_MS);
     return () => clearInterval(id);
   });

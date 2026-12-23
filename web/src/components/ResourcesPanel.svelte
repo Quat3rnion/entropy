@@ -61,7 +61,18 @@
   // Names for the owner of a ticket: the card title, the session goal or agent, else a short ID that says what it is.
   const cardTitle = id => cards().find(c => c.id === id)?.title ?? cardChoices().find(c => c.id === id)?.title ?? '';
   const sessionLabel = id => { const s = (ui.sessions ?? []).find(x => x.id === id); return s ? (s.title || s.goal || s.agent || '') : ''; };
-  const runOf = id => (ui.runs ?? []).find(r => r.id === id) ?? null;
+  // The run list holds only the newest closed runs. The run of an older ticket is read by its ID, one time for each ID. Only a card has a worker run.
+  let olderRuns = $state({});
+  const askedRuns = new Set();
+  const runOf = id => (ui.runs ?? []).find(r => r.id === id) ?? olderRuns[id] ?? null;
+  $effect(() => {
+    if (!snap || !ui.runs) return;
+    for (const t of snap.resources.flatMap(r => [...r.holders, ...r.queue, ...r.history])) {
+      if (!t.runId || !t.cardId || askedRuns.has(t.runId) || ui.runs.some(r => r.id === t.runId)) continue;
+      askedRuns.add(t.runId);
+      api(`/runs/${enc(t.runId)}`).then(run => { olderRuns[t.runId] = run; }, () => { /* the short ID stays */ });
+    }
+  });
   function openSession(id) { ui.session = id; ui.view = 'sessions'; }
   function openCard(id) { ui.view = 'board'; selectCard(id); }
 

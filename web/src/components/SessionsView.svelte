@@ -47,8 +47,9 @@
   import {runs as zenRuns, callStats, toolRuns} from '../lib/zen.js';
   import ToolGroup from './ToolGroup.svelte';
   import {api, post, enc, apiUrl} from '../lib/api.js';
+  import {polledRead} from '../lib/poll.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionLabel, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
-  import {sessionSearchPath, searchProblem, searchCursor, SESSION_SEARCH_PAGE, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, reclaimTargets, RECLAIM_DEFAULT_SECS, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
+  import {sessionSearchPath, searchProblem, searchCursor, SESSION_SEARCH_PAGE, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, reclaimTargets, runsCut, RUNS_PAGE, RECLAIM_DEFAULT_SECS, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
   import {stopReceiptMessage} from '../lib/stopReceipt.js';
   import StalledMark from './StalledMark.svelte';
 
@@ -62,7 +63,7 @@
   let traceDetail = $state({}), traceDetailErr = $state({}), myTrace = $state(undefined), myTraceErr = $state(''), traceLookupTok = 0;
   let goal = $state(''), agent = $state(''), showNew = $state(false);
   let found = $state(null), foundErr = $state(''), rcErr = $state({id: '', msg: ''});
-  let runs = $state(null), runsErr = $state(''), runSel = $state(''), runScope = $state('project'), hbNote = $state('operator heartbeat'), reclaimSecs = $state(RECLAIM_DEFAULT_SECS), reclaimLimit = $state(2), reclaimed = $state(null), reclaimNote = $state('');
+  let runs = $state(null), runsErr = $state(''), runLimit = $state(RUNS_PAGE), runsLimit = $state(RUNS_PAGE), runSel = $state(''), runScope = $state('project'), hbNote = $state('operator heartbeat'), reclaimSecs = $state(RECLAIM_DEFAULT_SECS), reclaimLimit = $state(2), reclaimed = $state(null), reclaimNote = $state('');
   let b = $state({recipients: [], body: ''}), receipts = $state(null);
   const sel = $derived((list ?? []).find(s => s.id === ui.session) ?? (found ?? []).find(s => s.id === ui.session));
   // The list poll replaces the session objects. Child panels get these values, so a poll does not restart them or clear typed text.
@@ -122,29 +123,28 @@
   // The controller refuses a threshold that is not a whole number from 1 to its bound; the form says so
   // before the request goes out instead of sending 0, a fraction or an overflowing value.
   const reclaimErr = $derived(reclaimFormError(reclaimSecs, reclaimLimit));
-  // The controller applies Reclaim to every project. The form follows the scope of the list above it: it shows each run that it will mark, and
-  // it stays off while the controller would also mark runs that this scope does not show.
-  const stale = $derived(reclaimErr ? [] : reclaimTargets(runs, reclaimSecs, ui.now));
-  const staleHere = $derived(stale.filter(r => shownRuns.some(x => x.id === r.id)));
-  const staleElsewhere = $derived(stale.length - staleHere.length);
+  // The form follows the scope of the list above it and shows each run that it will mark.
+  const runProject = $derived(runScope === 'all' ? '' : ui.project);
+  const stale = $derived(reclaimErr ? [] : reclaimTargets(shownRuns, reclaimSecs, ui.now));
   const reclaimNeed = $derived(need('POST', '/runs/reclaim'));
-  const canReclaim = $derived(!ui.busy && !reclaimNeed && !reclaimErr && staleHere.length > 0 && !staleElsewhere);
+  const canReclaim = $derived(!ui.busy && !reclaimNeed && !reclaimErr && stale.length > 0);
   const openRunCard = id => { ui.view = 'board'; if (ui.view === 'board') selectCard(id, 'overview'); };
   const cardTitle = id => ui.board?.cards.find(c => c.id === id)?.title ?? shortId(id);
-  const shownRuns = $derived((runs ?? []).filter(r => runScope === 'all' || !ui.project || cardIds.has(r.card_id)));
+  const shownRuns = $derived((runs ?? []).filter(r => !runProject || cardIds.has(r.card_id)));
+  const runsShort = $derived(runsCut(runs, runsLimit)), runsMore = $derived(runLimit !== runsLimit && !runsErr);
   // The selected run is resolved inside the shown list: after a project switch a run of another project
   // stays selected in no list and can receive no heartbeat or terminal action.
   const run = $derived(shownRuns.find(r => r.id === runSel) ?? null);
 
-  async function loadList() {
+  const loadList = polledRead(async () => {
     try { list = await api('/sessions' + (scope === 'project' && ui.project ? `?project=${enc(ui.project)}` : '')); listErr = ''; }
     catch (e) { listErr = e.message; }
-  }
-  async function loadTranscript() {
+  });
+  const loadTranscript = polledRead(async () => {
     const id = ui.session; if (!id) return;
     try { const t = await api(`/sessions/${enc(id)}/transcript`); if (id === ui.session) { if (!sameEntries(transcript, t)) transcript = t; trErr = ''; } }
     catch (e) { if (id === ui.session) trErr = e.message; }
-  }
+  });
   async function loadUsage() {
     const id = ui.session; usage = null; usageErr = ''; if (!id) return;
     try { const u = await api(`/usage?session=${enc(id)}`); if (id === ui.session) usage = u; } catch (e) { usageErr = e.message; }
@@ -154,16 +154,19 @@
     const id = ui.session; sctx = undefined; sctxErr = ''; if (!id) return;
     try { const r = await api(`/context?session=${enc(id)}`); if (id === ui.session) sctx = r; } catch (e) { if (id === ui.session) sctxErr = e.message; }
   }
-  async function loadInj() {
+  const loadInj = polledRead(async () => {
     const id = ui.session; if (!id) { inj = null; return; }
     try { const r = await api(`/sessions/${enc(id)}/injections`); if (id === ui.session) { inj = r; injErr = ''; } }
     catch (e) { if (id === ui.session) injErr = e.message; }
-  }
-  async function loadRuns() {
+  });
+  const loadRuns = polledRead(async () => {
     // The stalled list marks the runs that stopped sending heartbeats; it is read again with the runs.
-    if (ui.project) refreshStalled();
-    try { runs = await api('/runs'); runsErr = ''; } catch (e) { runsErr = e.message; }
-  }
+    const stalled = ui.project && refreshStalled(), limit = runLimit;
+    try { const r = await api(`/runs?finished=${limit}`); if (limit === runLimit) { runs = r; runsLimit = limit; runsErr = ''; } } catch (e) { runsErr = e.message; }
+    await stalled;
+  });
+  // The heading takes the focus when the last page removes the button.
+  async function moreRuns() { runLimit = runsLimit + RUNS_PAGE; await loadRuns(); await tick(); if (!runsShort) document.getElementById('rn-h')?.focus(); }
   async function loadTraces() {
     traceOffset = 0; traceDetail = {}; traceDetailErr = {};
     try { traces = await api('/traces/summaries?limit=50&offset=0'); traceOffset = traces.sessions.length; traceErr = ''; }
@@ -206,11 +209,11 @@
     refreshAgents();
     const t = setInterval(() => {
       if (document.hidden) return;
-      loadList();
+      loadList.tick();
       const p = detailPolls({session: sel, view: top, tab: sTab});
-      if (p.injections) loadInj();
-      if (p.transcript) loadTranscript();
-      if (top === 'runs') loadRuns();
+      if (p.injections) loadInj.tick();
+      if (p.transcript) loadTranscript.tick();
+      if (top === 'runs') loadRuns.tick();
     }, 3000);
     return () => clearInterval(t);
   });
@@ -268,12 +271,12 @@
   const terminal = kind => submit(async () => { await post(`/runs/${enc(run.id)}/terminal`, {kind}); await loadRuns(); }, `Run marked ${kind}.`);
   async function reclaim() {
     if (!canReclaim) return;
-    const agreed = new Set(staleHere.map(r => r.id));
+    const agreed = new Set(stale.map(r => r.id)), project = runProject;
     reclaimed = null; reclaimNote = '';
     await loadRuns();
     if (runsErr) { reclaimNote = 'The runs could not be read again, so nothing was marked. Try again.'; return; }
-    if (reclaimTargets(runs, reclaimSecs, Date.now()).some(r => !agreed.has(r.id))) { reclaimNote = 'More runs match now, so nothing was marked. Check the list, then select Reclaim again.'; return; }
-    await submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit)}); }, 'Reclaim finished.');
+    if (project !== runProject || reclaimTargets(shownRuns, reclaimSecs, Date.now()).some(r => !agreed.has(r.id))) { reclaimNote = 'The matching runs changed, so nothing was marked. Check the list, then select Reclaim again.'; return; }
+    await submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit), ...(project && {project_id: project})}); }, 'Reclaim finished.');
     await Promise.all([loadRuns(), loadList()]);
   }
   // The same sender name the Conversations view uses: the signed-in principal, or operator without auth.
@@ -637,13 +640,13 @@
 
   {:else if top === 'runs'}
     <section class="panel" aria-labelledby="rn-h">
-      <header><h2 id="rn-h">Worker runs {#if runs}<span class="count">{shownRuns.length} of {runs.length}</span>{/if}</h2>
+      <header><h2 id="rn-h" tabindex="-1">Worker runs {#if runs}<span class="count" data-runs-count>{shownRuns.length} of {runs.length}{runsShort ? ' loaded' : ''}</span>{/if}</h2>
         <label class="sel"><span class="sr">Scope</span><select bind:value={runScope}><option value="project" disabled={!ui.project}>Cards in this project</option><option value="all">All runs</option></select></label></header>
       <div class="body flush">
-        <p class="hint pad-note"><InfoNote topic="runs">Worker runs report liveness through heartbeats. The list is re-read from the controller every 3 seconds.</InfoNote></p>
+        <p class="hint pad-note">{#if runsShort}<span data-runs-limit>This list holds all open runs and the {runsLimit} newest closed runs. Older closed runs are not in it.</span>{' '}{/if}<InfoNote topic="runs">Worker runs report liveness through heartbeats. The list is re-read from the controller every 3 seconds.</InfoNote></p>
         {#if runsErr}<p class="note bad" role="alert" style="margin:var(--s-3)">{runsErr}</p>{/if}
         {#if !runs && !runsErr}<PanelSkeleton label="Loading runs..." />
-        {:else if runs && !shownRuns.length}<div class="empty"><h3>No runs</h3><p>{runs.length ? 'No run belongs to a card in this project. Choose All runs to see the rest.' : 'No worker run has been recorded.'}</p></div>
+        {:else if runs && !shownRuns.length}<div class="empty"><h3>No runs</h3><p>{runs.length ? `${runsShort ? 'None of these runs belongs' : 'No run belongs'} to a card in this project. ${runsShort ? 'Show more closed runs, or choose' : 'Choose'} All runs to see the rest.` : 'No worker run has been recorded.'}</p></div>
         {:else if runs}
           <ul class="rows">
             {#each shownRuns as r (r.id)}
@@ -655,13 +658,14 @@
             {/each}
           </ul>
         {/if}
+        {#if runsShort}<p class="pad-note"><button type="button" class="btn small" aria-busy={runsMore} onclick={moreRuns} data-more-runs>{runsMore ? 'Loading...' : `Show ${RUNS_PAGE} more closed runs`}</button></p>{/if}
       </div>
     </section>
     <section class="panel" aria-labelledby="rl-h">
       <header><h2 id="rl-h">Selected run</h2></header>
       <div class="body">
         <Combo label="Run" bind:value={runSel} options={runChoices} loading={runs === null && !runsErr} error={runsErr}
-          empty={runs && runs.length ? 'No run belongs to a card in this project. Choose All runs.' : 'No worker run has been recorded by the controller.'} placeholder="Search runs by card, worker or state" />
+          empty={runs && runs.length ? `${runsShort ? 'No loaded run' : 'No run'} belongs to a card in this project. Choose All runs.` : 'No worker run has been recorded by the controller.'} placeholder="Search runs by card, worker or state" />
         {#if run}
           <dl class="kv">
             <dt>Run ID</dt><dd><code>{run.id}</code> <span class="faint">read-only</span></dd>
@@ -688,16 +692,15 @@
         {#if reclaimErr}<p class="note bad" role="alert" data-reclaim-error>{reclaimErr}</p>{/if}
         {#if !reclaimErr && Number(reclaimSecs) < RECLAIM_DEFAULT_SECS}<p class="hint warn-t" data-reclaim-short>Less than 10 minutes can match runs that still work.</p>{/if}
         {#if !reclaimErr && runs}
-          {#if staleHere.length}
+          {#if stale.length}
             <div class="note warn stack tight" data-reclaim-affected>
-              <p><b>{staleHere.length} {staleHere.length === 1 ? 'run matches' : 'runs match'} now.</b> Reclaim marks each one as failed and stops its guarded commands. Its card keeps its status until you release it, or is blocked at the failure limit.</p>
+              <p><b>{stale.length} {stale.length === 1 ? 'run matches' : 'runs match'} now.</b> Reclaim marks each one as failed and stops its guarded commands. Its card keeps its status until you release it, or is blocked at the failure limit.</p>
               <ul class="plain stack tight">
-                {#each staleHere as r (r.id)}<li class="small wrap-any" data-reclaim-run={r.id}>{#if cardIds.has(r.card_id)}<button type="button" class="link" onclick={() => openRunCard(r.card_id)}>{cardTitle(r.card_id)}</button>{:else}{cardTitle(r.card_id)} <span class="faint">(not in this project)</span>{/if}
+                {#each stale as r (r.id)}<li class="small wrap-any" data-reclaim-run={r.id}>{#if cardIds.has(r.card_id)}<button type="button" class="link" onclick={() => openRunCard(r.card_id)}>{cardTitle(r.card_id)}</button>{:else}{cardTitle(r.card_id)} <span class="faint">(not in this project)</span>{/if}
                   <span class="faint">last report {relTime(r.last_heartbeat, ui.now)}, {r.failures} {r.failures === 1 ? 'failure' : 'failures'}.{' '}</span>{#if r.failures + 1 >= Number(reclaimLimit)}<b>Its card will be blocked.</b>{/if}</li>{/each}
               </ul>
             </div>
-          {:else}<p class="hint" role="status" data-reclaim-none>{runScope === 'all' ? 'No run' : 'No run of this project'} was silent for this time.</p>{/if}
-          {#if staleElsewhere}<p class="note warn" data-reclaim-elsewhere>{staleElsewhere} {staleElsewhere === 1 ? 'run' : 'runs'} outside this list also {staleElsewhere === 1 ? 'matches' : 'match'}, and the controller applies Reclaim to every project. So Reclaim is off here. Open a stalled card to release only that card, or choose All runs to see every run first.</p>{/if}
+          {:else}<p class="hint" role="status" data-reclaim-none>{runProject ? 'No run of this project' : 'No run'} was silent for this time.</p>{/if}
         {/if}
         {#if reclaimNote}<p class="note warn" role="status" data-reclaim-note>{reclaimNote}</p>{/if}
         {#if reclaimed}<p class="note {reclaimed.blocked?.length ? 'warn' : 'ok'}" role="status" data-reclaimed>{reclaimText(reclaimed)}</p>{/if}

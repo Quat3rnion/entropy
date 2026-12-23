@@ -407,6 +407,15 @@ module.exports = suite('board-ui', [
     assert.match(text, /^(Run \S+ worker|No run is recorded for this attempt\.)/, text);
     assert.doesNotMatch(text, /\(404\)/);
   }},
+  {name: 'Check run asks for the run of the attempt, so a run that the list no longer holds is found', needs: ['running'], fn: async t => {
+    const at = new Date().toISOString(), asked = [];
+    const run = id => ({id: 'run-old', card_id: 'card-old', attempt_id: id, worker: 'worker-old', state: 'terminated', terminal: 'completed', last_heartbeat: at, failures: 0});
+    await fake(t.page).route(['GET /api/runs'], r => { const id = new URL(r.request().url()).searchParams.get('attempt'); if (id) asked.push(id); return json(r, id ? [run(id)] : []); });
+    await fake(t.page).route({op: 'GET /api/runs/{run_id}', params: {run_id: 'run-old'}}, r => json(r, run(asked[0])));
+    await t.open(); await t.openDrawer(t.data.cards.find(c => c.status === 'running').title); const d = drawer(t); await t.inspect('Execution');
+    await d.getByRole('button', {name: 'Check run'}).first().click();
+    const line = d.locator('li.item-card .sub').first(); await line.waitFor(); assert.match(await line.innerText(), /worker-old/); assert.equal(asked.length, 1);
+  }},
   {name: 'BD-8: a list row has no empty context line', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
     await t.open();
     const empty = await t.page.locator('table.data .row-ctx').evaluateAll(es => es.filter(e => getComputedStyle(e).display !== 'none' && !e.children.length).length);

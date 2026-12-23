@@ -193,7 +193,7 @@
           <details class="disclosure">
             <summary>Polling and warning thresholds</summary>
             <dl class="kv">
-            <dt>Polling</dt><dd>The board polls every 5 seconds while the tab is visible. Chat and live card runs read a stream.</dd>
+            <dt>Polling</dt><dd>While the tab is visible, the board is read again after 5 seconds, or later if the controller is slow or does not answer. Chat and live card runs read a stream.</dd>
             <dt>Thresholds</dt><dd>Round trip: amber from {THRESHOLDS.latencyMs[0]} ms, red from {THRESHOLDS.latencyMs[1]} ms. Board age: amber from {THRESHOLDS.boardAgeS[0]} s, red from {THRESHOLDS.boardAgeS[1]} s. These are interface thresholds, not controller policy.</dd>
             </dl>
           </details>

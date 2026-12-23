@@ -9,6 +9,10 @@ export function reclaimTargets(runs, secs, now) {
   const cutoff = now - Number(secs) * 1000;
   return (runs ?? []).filter(r => r.state === 'active' && !r.terminal && Date.parse(r.last_heartbeat) < cutoff);
 }
+// GET /api/runs?finished=N holds every open run and the N newest closed runs.
+export const RUNS_PAGE = 200;
+/** True when the list holds as many closed runs as the page asked for, so older closed runs can be missing. */
+export const runsCut = (runs, finished) => (runs ?? []).filter(r => r.terminal || !['active', 'stale'].includes(r.state)).length === finished;
 export function reclaimFormError(secs, limit) {
   const check = (name, value, max) => {
     const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;

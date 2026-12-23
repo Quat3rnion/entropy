@@ -128,11 +128,11 @@
       .then(r => { if (active && id === ui.selected) artifacts = r; }).catch(e => { if (active) artifactErr = e.message; });
     return () => { active = false; };
   });
-  // GET /api/runs/{run_id} takes the run id, not the attempt id: find the attempt's run in the run list first.
+  // GET /api/runs/{run_id} takes the run id, not the attempt id: find the run of the attempt first. The run list has only the newest closed runs.
   async function checkRun(attemptId) {
     runs[attemptId] = {loading: true};
     try {
-      const found = runForAttempt(await api('/runs'), attemptId);
+      const found = runForAttempt(await api(`/runs?attempt=${enc(attemptId)}`), attemptId);
       runs[attemptId] = found ? {run: await api(`/runs/${enc(found.id)}`)} : {none: true};
     } catch (e) { runs[attemptId] = {error: e.message}; }
   }

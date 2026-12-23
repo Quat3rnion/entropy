@@ -13,7 +13,7 @@
   import RunReview from './RunReview.svelte';
   import {publicationOwnsCard} from '../lib/publication.js';
   import {ui, cardChoices, cardAction, workflow, dispatchTick, moveCard, need} from '../lib/store.svelte.js';
-  import {checkState} from '../lib/checks.js';
+  import {checkState, contractOptions} from '../lib/checks.js';
   import {statusActions, activeBlock, blockHistory, nextBlock, unblockTarget, openParentsOf, BLOCK_KINDS, BLOCK_RECURRENCE_LIMIT,
     contractFrom, completionMetadata, buildColumns, sectionOptions, missingChecks, recipientOptions, relTime, shortId} from '../lib/format.js';
   import {moveTarget} from '../lib/boardText.js';
@@ -78,7 +78,7 @@
   const target = $derived(unblockTarget(block?.sourcePhase, openParents.length));
   const required = $derived(contract?.checks ?? []);
   const missing = $derived(missingChecks(required, passed));
-  const contractOpts = $derived([...new Set([...contractDraft, ...required, ...recorded.map(c => c.name)])].map(n => ({value: n, label: n, sub: required.includes(n) ? 'in the contract' : recorded.some(c => c.name === n) ? 'recorded on this card' : 'new name'})));
+  const contractOpts = $derived(contractOptions(contractDraft, required, recorded.map(c => c.name)));
   const dupAdd = $derived(!!addName.trim() && contractDraft.includes(addName.trim()));
   function addCheck() { const n = addName.trim(); if (n && !n.includes(',') && !contractDraft.includes(n)) { contractDraft = [...contractDraft, n]; addName = ''; } }
   const label = a => ({specify: 'Specify', block: 'Block', unblock: 'Unblock', changes: 'Request changes', reopen: 'Reopen review', complete: 'Complete', archive: 'Archive', promote: 'Promote', ready: 'Ready', pause: 'Pause', resume: 'Resume', review: 'Request review', cancel: 'Cancel'}[a] ?? a);

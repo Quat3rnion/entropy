@@ -27,3 +27,11 @@ test('the contract knows the recorded checks and the names that it does not', as
   assert.deepEqual(RECORDED_CHECKS, ['regression', 'base']);
   assert.deepEqual(uncountedChecks(['regression', 'unit-tests', 'base', 'shared_tree']), ['unit-tests', 'shared_tree']); assert.deepEqual(uncountedChecks(undefined), []);
 });
+
+test('the contract editor always offers the checks that Entropy records', async () => {
+  const {contractOptions} = await import('../src/lib/checks.js');
+  const rows = (...args) => contractOptions(...args).map(o => [o.value, o.sub]);
+  assert.deepEqual(rows([], [], []), [['regression', 'Entropy records it'], ['base', 'Entropy records it']]);
+  assert.deepEqual(rows(['new', 'base'], ['base', 'lint'], ['regression', 'unit']), [
+    ['regression', 'Entropy records it, recorded on this card'], ['base', 'Entropy records it, in the contract'], ['new', 'new name'], ['lint', 'in the contract'], ['unit', 'recorded on this card']]);
+});

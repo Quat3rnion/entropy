@@ -77,3 +77,13 @@ test('reclaim targets are open runs that were silent for the whole limit; the de
   assert.deepEqual(reclaimTargets(runs, '60', now).map(r => r.id), ['build', 'silent']);
   assert.deepEqual(reclaimTargets(null, 600, now), []);
 });
+
+test('the run list is short only when it holds as many closed runs as it asked for', async () => {
+  const {runsCut} = await import('../src/lib/sessions.js');
+  const run = (state, terminal = null) => ({state, terminal});
+  const closed = n => Array.from({length: n}, () => run('terminated', 'completed'));
+  assert.equal(runsCut(null, 3), false);
+  assert.equal(runsCut([run('active'), run('stale'), ...closed(2)], 3), false, 'open runs do not count');
+  assert.equal(runsCut([run('active'), ...closed(3)], 3), true);
+  assert.equal(runsCut(closed(5), 3), false, 'an older controller sends every run');
+});

@@ -8,8 +8,9 @@ const {json} = require('./_shared.cjs');
 
 const STATE = principal => ({required: true, env_forced: false, has_users: true, principal, route_hints: null});
 const DELAY = 3000;
-// One loop period is the iteration length (>= DELAY) plus the 5s reschedule; the window below must
-// contain the startup burst plus exactly one tick and no second one.
+// One loop period is the iteration length (>= DELAY) plus a wait of three times that length; the windows
+// below must contain the startup burst plus exactly one tick and no second one.
+const PERIOD = 4 * DELAY;
 
 module.exports = suite('auth-polling', [
   {name: 'polling stops for good at sign-out and expiry; re-sign-in resumes exactly one loop', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
@@ -31,7 +32,7 @@ module.exports = suite('auth-polling', [
       await new Promise(resolve => setTimeout(resolve, DELAY));
       return expired ? json(r, {error: 'sign in required'}, 401) : r.fulfill({response});
     });
-    const tick = page.waitForRequest(r => new URL(r.url()).pathname === '/api/health' && health.length >= 2, {timeout: 15000});
+    const tick = page.waitForRequest(r => new URL(r.url()).pathname === '/api/health' && health.length >= 2, {timeout: 30000});
     await t.open();
     // Phase A: sign out while a loop iteration is in flight (its /api/health answer is delayed).
     // The first call is the startup burst; the second is a loop tick.
@@ -40,7 +41,7 @@ module.exports = suite('auth-polling', [
     await page.locator('[data-sign-out]').click();
     await page.locator('[data-signin]').waitFor({timeout: 15000});
     const outAt = Date.now();
-    await page.waitForTimeout(9000); // longer than one loop period: a rescheduled iteration shows up here
+    await page.waitForTimeout(PERIOD + 1000); // longer than one loop period: a rescheduled iteration shows up here
     assert.deepEqual(health.filter(ts => ts > outAt), [], 'polling restarted after sign-out');
     // Phase B: sign in again; exactly one loop resumes (the startup burst plus one tick in the window).
     const gate = page.locator('[data-signin]');
@@ -48,13 +49,13 @@ module.exports = suite('auth-polling', [
     await gate.getByLabel('Password', {exact: true}).fill('pw');
     await gate.getByRole('button', {name: 'Sign in', exact: true}).click();
     await page.locator('.topbar').waitFor({timeout: 15000});
-    await page.waitForTimeout(11500);
+    await page.waitForTimeout(PERIOD + 5000);
     assert.equal(health.filter(ts => ts >= loginAt - 500).length, 2, 're-sign-in must resume exactly one polling loop');
     // Phase C: an expired session closes the gate inside an in-flight iteration, as sign-out does.
     expired = true;
-    await page.locator('[data-signin]').waitFor({timeout: 20000});
+    await page.locator('[data-signin]').waitFor({timeout: 30000});
     const goneAt = Date.now();
-    await page.waitForTimeout(9000);
+    await page.waitForTimeout(PERIOD + 1000);
     assert.deepEqual(health.filter(ts => ts > goneAt), [], 'polling restarted after the session expired');
   }}
 ]);

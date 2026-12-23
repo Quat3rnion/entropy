@@ -46,9 +46,10 @@
       ui.sessions?.some(s => s.id === d.reviewer_session && s.status === 'running')) return null;
     return d;
   });
-  const sensitiveStop = $derived(latest?.kind === 'auto_review.stopped' && latest.detail.reason_code === 'sensitive_evidence');
+  // The automatic review stopped before it sent a request. After these reasons the controller lets the operator start one.
+  const stopped = $derived(latest?.kind === 'auto_review.stopped' && ['sensitive_evidence', 'reviewer_unavailable'].includes(latest.detail.reason_code));
   const eligible = $derived(card.status === 'review' && !card.recipe && !card.phone_workspace_notice &&
-    !!events && (!latest || sensitiveStop || !!retry) && !card.parent_id && !publicationOwns && !review?.publish_requested &&
+    !!events && (!latest || stopped || !!retry) && !card.parent_id && !publicationOwns && !review?.publish_requested &&
     !!review?.attempt_id && review.checks?.regression === 'passed' &&
     typeof revision === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(revision) &&
     Object.hasOwn(PUBLISH_POLICIES, review.publish_policy));

@@ -148,6 +148,24 @@ module.exports = suite('card-auto-review', [
     const body = {attempt_id: claim.attempt_id, candidate_revision: revision, publish_policy: 'auto_merge'};
     assert.deepEqual(run.calls, [body, body, {...body, credential_confirmation: 'opaque-2'}]);
   }},
+  ...[['reviewer_unavailable', true], ['incomplete_evidence', false]].map(([reason_code, offered]) => ({
+    name: `Run review ${offered ? 'stays available' : 'is unavailable'} after the automatic review stopped with ${reason_code}`, needs: ['cards'], viewports: ['desktop','mobile'], fn: async t => {
+      const run = {calls: [], respond: r => json(r, {status: 'needs_operator', message: 'Review finished.'})};
+      const records = await open(t, [event('stopped', {attempt_id: claim.attempt_id, candidate_revision: revision,
+        reviewer_profile: claim.reviewer_profile, result: 'needs_operator', reason_code, reason: 'The automatic review did not start.'})], run);
+      await records.locator('summary').first().waitFor();
+      const start = t.page.getByRole('button', {name: 'Run review', exact: true});
+      if (!offered) { assert.equal(await start.count(), 0); return; }
+      const panel = t.page.getByRole('region', {name: 'Run adversarial review'});
+      await start.press('Enter');
+      assert.doesNotMatch(await panel.innerText(), /credential|billed|Previous review/i);
+      await panel.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+      await t.shot(`review-after-unavailable-${t.vpName}.png`);
+      await panel.getByRole('button', {name: 'Confirm and apply verdict'}).press('Enter');
+      await panel.getByText('Review finished.', {exact: true}).waitFor();
+      assert.deepEqual(run.calls, [{attempt_id: claim.attempt_id, candidate_revision: revision, publish_policy: 'auto_merge'}]);
+    },
+  })),
   {name: 'operator review receipt shows the verdict and prevents a duplicate request', needs: ['cards'], fn: async t => {
     const run = {calls: []};
     const panel = await open(t, [{...finished('needs_operator', approval), kind: 'manual_review.finished'}], run);

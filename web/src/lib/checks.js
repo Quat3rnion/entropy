@@ -15,5 +15,10 @@ export const sharedTreeHint = checks => checks?.regression === 'passed' && check
 
 // The check names that Entropy records for a verified candidate. A published pull request adds the names of the forge checks that passed.
 export const RECORDED_CHECKS = ['regression', 'base'];
+/** The check names that the contract editor offers: the names that Entropy records come first, also before a card has a check. */
+export const contractOptions = (draft, required, recorded) => [...new Set([...RECORDED_CHECKS, ...draft, ...required, ...recorded])].map(name => {
+  const from = required.includes(name) ? 'in the contract' : recorded.includes(name) ? 'recorded on this card' : '';
+  return {value: name, label: name, sub: RECORDED_CHECKS.includes(name) ? `Entropy records it${from && `, ${from}`}` : from || 'new name'};
+});
 /** Required names that stay not_run and block completion, unless a forge check with the same name passes. */
 export const uncountedChecks = names => (names ?? []).filter(n => !RECORDED_CHECKS.includes(n));

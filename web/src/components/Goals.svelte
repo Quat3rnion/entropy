@@ -3,6 +3,7 @@
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {untrack, tick} from 'svelte';
   import {api, enc, post, put} from '../lib/api.js';
+  import {polledRead} from '../lib/poll.js';
   import {ui, need, cardChoices, selectCard, submit, isBusy, refreshBoard} from '../lib/store.svelte.js';
   import {cardOptions, clock, redactText, relTime} from '../lib/format.js';
   import {goalDraft, goalInput, goalProgress, goalSpend, nextHeartbeat} from '../lib/goals.js';
@@ -33,7 +34,7 @@
   const clean = value => redactText(String(value ?? ''));
   const stamp = value => relTime(value, ui.now);
 
-  async function load(id) {
+  const load = polledRead(async (id) => {
     const token = ++seq;
     try {
       const value = await api(`/projects/${enc(id)}/goals`);
@@ -42,7 +43,7 @@
     } catch (err) {
       if (token === seq) readError = err;
     }
-  }
+  });
   async function loadOwners(id) {
     const token = ++ownerSeq;
     owners = null; ownerError = '';
@@ -56,7 +57,7 @@
   $effect(() => {
     const id = project;
     untrack(() => { load(id); });
-    const timer = setInterval(() => load(id), 5000);
+    const timer = setInterval(() => load.tick(id), 5000);
     return () => { clearInterval(timer); seq++; ownerSeq++; };
   });
 

@@ -34,7 +34,7 @@ module.exports = suite('runs-guards', [
     await rc.getByRole('button', {name: 'Confirm reclaim', exact: true}).click();
     await rc.locator('[data-reclaimed]').waitFor();
     assert.equal(posts.length, 1, `the confirmed reclaim sends once, got ${posts.length}`);
-    assert.deepEqual(posts[0], {timeout_secs: 60, failure_limit: 2});
+    assert.deepEqual(posts[0], {timeout_secs: 60, failure_limit: 2, project_id: t.data.projectId});
   }},
   {name: 'runs guards: a run hidden by the project scope takes no heartbeat or terminal action', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const inCard = t.data.cards[0]?.id ?? 'card-guards-project';
@@ -59,5 +59,24 @@ module.exports = suite('runs-guards', [
     // Back under All runs the same run is actionable again.
     await scope.selectOption('all');
     await panel.getByRole('button', {name: 'Record heartbeat'}).waitFor();
+  }},
+  {name: 'runs guards: the list says that older closed runs are missing, and Show more reads them', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], noWaitRows: true, fn: async t => {
+    const asked = [], ended = i => ({...RUN(`run-closed-${i}`, i ? 'card-guards-outside' : t.data.cards[0].id), state: 'terminated', terminal: 'completed', last_heartbeat: new Date(Date.now() - i * 60000).toISOString()});
+    await fake(t.page).route(['GET /api/runs'], r => {
+      const n = Number(new URL(r.request().url()).searchParams.get('finished') ?? 200); asked.push(n);
+      return json(r, [RUN('run-guards-open', t.data.cards[0].id), ...Array.from({length: Math.min(n, 230)}, (_, i) => ended(i))]);
+    });
+    await t.open({view: 'sessions'}); await t.page.locator('#st-runs').click();
+    const list = t.page.locator('section[aria-labelledby=rn-h]'), count = list.locator('[data-runs-count]'), more = list.locator('[data-more-runs]');
+    await list.locator('[data-runs-limit]').waitFor();
+    assert.match(await list.locator('[data-runs-limit]').innerText(), /all open runs and the 200 newest closed runs/);
+    assert.equal(await count.innerText(), '2 of 201 loaded');
+    await list.scrollIntoViewIfNeeded(); assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'the page overflows'); await t.shot(`runs-limit-${t.vpName}.png`);
+    await more.focus(); await t.page.keyboard.press('Enter'); await more.waitFor({state: 'detached'});
+    assert.ok(asked.includes(400), asked.join()); assert.equal(await count.innerText(), '2 of 231'); assert.equal(await list.locator('[data-runs-limit]').count(), 0);
+    assert.equal(await t.page.evaluate(() => document.activeElement?.id), 'rn-h', 'the focus was lost with the button');
+    // The next poll keeps the longer list.
+    asked.length = 0; await t.page.waitForTimeout(3500); const now = asked.filter(n => n !== 200); assert.ok(now.length && now.every(n => n === 400), asked.join());
+    assert.equal(await count.innerText(), '2 of 231');
   }},
 ]);

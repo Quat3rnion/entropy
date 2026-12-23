@@ -94,6 +94,15 @@ const STREAM = () => {
 const ev = (t, name, data) => t.page.evaluate(([n, d]) => window.__sse.send(n, d), [name, data]);
 
 module.exports = suite('resources', [
+  {name: 'resources: a run that the run list no longer holds is read one time for each ID, not at each poll', needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeCardDetail(t, fakeCards(t)); fakeRes(t); const reads = [];
+    await fake(t.page).route(['GET /api/runs'], r => json(r, []));
+    await fake(t.page).route(['GET /api/runs/{run_id}'], r => { reads.push(r.params.run_id); return r.params.run_id === 'run-rg-2' ? json(r, {error: 'not found: run-rg-2'}, 404)
+      : json(r, {id: r.params.run_id, card_id: 'card-rg-run', attempt_id: 'attempt-rg', worker: 'worker-rg', state: 'terminated', terminal: 'completed', last_heartbeat: iso(500), failures: 0}); });
+    await panel(t); const held = res(t, 'build').locator('[data-ticket=tk-hold-1]'); await held.getByText(/worker-rg/).waitFor();
+    await t.page.waitForTimeout(11000);
+    assert.deepEqual(reads.sort(), ['run-rg-1', 'run-rg-2']); assert.match(await held.innerText(), /worker-rg/);
+  }},
   {name: 'resources: the panel lists every resource with capacity and its source, holders by name, the queue in order with positions and estimates, and the history', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeCardDetail(t, fakeCards(t)); fakeRes(t); await panel(t);
     assert.deepEqual(await t.page.locator('[data-resource]').evaluateAll(es => es.map(e => e.dataset.resource)), ['build', 'gpu', 'license-server']);

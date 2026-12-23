@@ -9,6 +9,7 @@
   import ProjectRepoMap from './ProjectRepoMap.svelte';
   import {ui, openProject, refreshProjects} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
+  import {polledRead} from '../lib/poll.js';
   import {revealEditor} from '../lib/reveal.js';
   import {relTime, clock, shortId, shortPath, remoteLabel} from '../lib/format.js';
   import {summaryRows, viewRows, costOf, costPath, costLoader, sandboxText, toggleArchived, SORTS, SHOW} from '../lib/projects.js';
@@ -24,11 +25,11 @@
   pageSummary('projects', () => ({show, sort, search: q, matches: loaded ? shown.length : null}));
 
   let tok = 0;
-  async function load() {
+  const load = polledRead(async () => {
     const t = ++tok;
     try { const r = await api('/projects/summary'); if (t !== tok) return; summary = r; sumErr = ''; sumAbsent = false; }
     catch (e) { if (t !== tok) return; if (/\(404\)/.test(e.message)) { sumAbsent = true; sumErr = ''; } else sumErr = e.message; }
-  }
+  });
 
   // Lazy cost reads: a row asks once while it is on screen; three requests at most run together. The observer stays connected, so
   // Refresh reads every row still on screen again and keeps the last value until the new answer arrives.
@@ -43,7 +44,7 @@
 
   onMount(() => {
     load();
-    const t = setInterval(() => { if (!document.hidden) load(); }, 15000);
+    const t = setInterval(() => { if (!document.hidden) load.tick(); }, 15000);
     return () => { clearInterval(t); loader.stop(); };
   });
   // A project created or enrolled here (or elsewhere) changes the controller list: read the summary again.

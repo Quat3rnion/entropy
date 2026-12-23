@@ -19,6 +19,7 @@
   import {onMount, tick} from 'svelte';
   import {ui, need, submit, isBusy, cardChoices} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
+  import {polledRead} from '../lib/poll.js';
   import {redactText, shortId, relTime, clock} from '../lib/format.js';
   import {openPlanList, takePlanListFocus} from '../lib/planLists.js';
   import {listDetail} from '../lib/listDetail.js';
@@ -57,7 +58,7 @@
   const reviewer = $derived(ui.auth.required ? ui.auth.principal?.name ?? '' : 'operator');
   const P = () => enc(ui.project);
 
-  async function load() {
+  const load = polledRead(async () => {
     const project = ui.project;
     if (!project) { plans = null; plansError = ''; return; }
     const seq = ++loadSeq;
@@ -71,7 +72,7 @@
       plans = null;
       plansError = e.message;
     }
-  }
+  });
   $effect(() => {
     ui.project;
     selPlan = draftMd = editRevision = rationale = error = '';
@@ -79,7 +80,7 @@
     clearGraph(); plans = null; plansError = ''; load();
     return () => { scope++; loadSeq++; };
   });
-  onMount(() => { const t = setInterval(() => { if (!document.hidden) load(); }, 5000); return () => clearInterval(t); });
+  onMount(() => { const t = setInterval(() => { if (!document.hidden) load.tick(); }, 5000); return () => clearInterval(t); });
   // 2.01: arriving from the Knowledge plan list puts focus on this list's heading.
   let listHeading = $state();
   const planNav = listDetail();

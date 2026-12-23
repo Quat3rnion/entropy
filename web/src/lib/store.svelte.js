@@ -1,4 +1,4 @@
-import {api, post, put, del, readAll, enc, onUnauthorized, keepDetail} from './api.js';
+import {api, post, put, del, readAll, enc, onUnauthorized, keepDetail, readLoad} from './api.js';
 import {initialAuth, authReduce, roleOf, needOf, credentials} from './auth.js';
 import {clearPush} from './webPush.js';
 import {sectionFromSearch, INBOX_SECTION} from './pushInbox.js';
@@ -13,6 +13,7 @@ import {doneWatcher} from './celebrate.js';
 import {metaCards} from './boardMeta.js';
 import {leaveDrafts} from './unsaved.js';
 import * as detailNeeds from './cardDetail.js';
+import {pollDelay, POLL_MS} from './poll.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
@@ -144,7 +145,8 @@ export function useTheme(t) { Object.assign(ui, themes.chooseFixed(themePrefs(),
 /** The header quick switch: the dark or light theme of the pair, fixed. */
 export function useMode(mode) { ui.themeFollow = false; ui.theme = mode === 'light' ? 'light' : 'dark'; }
 
-let boardToken = 0, detailToken = 0;
+// The reads that a board refresh starts after the board itself. Only the poll waits for them.
+let boardToken = 0, detailToken = 0, boardReads;
 
 // Card options come from GET /api/projects/:id/cards. The board payload is the fallback for display only.
 export const cards = () => ui.board?.cards ?? [];
@@ -175,7 +177,7 @@ export async function refreshBoard() {
   if (next.settings) ui.settings = next.settings;
   ui.boardErrors = next.errors;
   noteDone(project, next.board?.cards);
-  refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks(); refreshStalled(); refreshCardContext(); refreshInteractions(); refreshCardSpending(project, token);
+  boardReads = Promise.all([refreshMeta(project), refreshCardList(), refreshSections(), refreshForgeLinks(), refreshStalled(), refreshCardContext(), refreshInteractions(), refreshCardSpending(project, token)]);
 }
 
 // M7.38: cards this browser sees move to done. Only a confirmed controller read counts (an optimistic local move can still be refused), and
@@ -246,7 +248,8 @@ async function refreshCardSpending(project, token) {
     const rows = await api(`/projects/${enc(project)}/spending/cards`);
     if (token === boardToken && project === ui.project) ui.cardSpending = rows;
   } catch (e) {
-    if (token === boardToken && project === ui.project) ui.cardSpending = null;
+    // A busy controller (503) says nothing about the spend: keep the last data.
+    if (e.status !== 503 && token === boardToken && project === ui.project) ui.cardSpending = null;
   }
 }
 
@@ -437,7 +440,8 @@ export async function submit(fn, okMessage = '', target = '', {concurrent = fals
   const project = ui.project, generation = accountGeneration, here = liveProject();
   if (key) ui.pending[key] = {label: label || 'Working', started: Date.now(), project};
   if (exclusive) ui.busy = true;
-  if (!key) { ui.failure = ''; ui.notice = ''; }
+  ui.failure = '';
+  if (!key) ui.notice = '';
   try {
     const r = await fn();
     if (generation !== accountGeneration) return true;
@@ -718,12 +722,16 @@ export function startPolling() {
     pause();
     if (document.hidden) return;
     const gen = generation;
+    let wait = POLL_MS;
     const loop = async () => {
       if (gen !== generation || document.hidden) return;
-      await Promise.all([refreshHealth(), ui.project && refreshBoard(), ui.selected && refreshDetail(),
+      const started = Date.now(), failures = readLoad.failures;
+      await Promise.all([refreshHealth(), ui.project && refreshBoard().then(() => boardReads), ui.selected && refreshDetail(),
         refreshSessions(), refreshProjects(), refreshUsage(), refreshRuns(), refreshAgents(), refreshReadiness()]);
       // A hidden, stopped or replaced loop cannot schedule another refresh.
-      if (gen === generation) timer = setTimeout(loop, 5000);
+      if (gen !== generation) return;
+      wait = pollDelay(wait, Date.now() - started, readLoad.failures > failures || !!ui.health?.error || ui.boardErrors.length > 0);
+      timer = setTimeout(loop, Math.max(wait, readLoad.retryAt - Date.now()));
     };
     ui.now = Date.now();
     clock = setInterval(() => { ui.now = Date.now(); }, 2000);

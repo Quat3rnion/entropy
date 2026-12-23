@@ -9,6 +9,7 @@
   import Markdown from './Markdown.svelte';
   import {ui, cardChoices, submit, need} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
+  import {polledRead} from '../lib/poll.js';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {openPlanList, takePlanListFocus} from '../lib/planLists.js';
   import {listDetail} from '../lib/listDetail.js';
@@ -57,7 +58,7 @@
   let loadSeq = 0, searchSeq = 0, ownerSeq = 0, historySeq = 0, scope = 0;
 
   // 3.05: the lists only. Review history is read for the selected plan alone (see historyKey below).
-  async function load() {
+  const load = polledRead(async () => {
     if (!ui.project) return;
     const seq = ++loadSeq, errs = [];
     const get = async (k, path) => { try { return await api(path); } catch (e) { errs.push(`${k}: ${e.message}`); return null; } };
@@ -65,7 +66,7 @@
       get('notes', `/knowledge/notes?project=${P()}`), get('todos', `/knowledge/todos?project=${P()}`), get('plans', `/knowledge/plans?project=${P()}`)]);
     if (seq !== loadSeq) return;
     data = {notes, todos, plans}; errors = errs;
-  }
+  });
   async function search() {
     const text = q.trim(), seq = ++searchSeq;
     if (!text || !ui.project) { found = null; return; }
@@ -105,7 +106,7 @@
     load();
     return () => { scope++; loadSeq++; searchSeq++; ownerSeq++; historySeq++; };
   });
-  onMount(() => { const t = setInterval(() => !document.hidden && !ui.busy && load(), 5000); return () => clearInterval(t); });
+  onMount(() => { const t = setInterval(() => !document.hidden && !ui.busy && load.tick(), 5000); return () => clearInterval(t); });
   // 2.01: arriving from the Work plan list opens the Plans section and puts focus on its heading.
   let planListHeading = $state();
   onMount(() => { if (takePlanListFocus('knowledge')) { tab = 'plans'; tick().then(() => planListHeading?.focus()); } });

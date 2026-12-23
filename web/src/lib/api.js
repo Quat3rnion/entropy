@@ -87,6 +87,19 @@ export function apiPathOf(url) {
   return s.startsWith('/api/') ? s.slice(4) : '';
 }
 
+// Signs of an overloaded or absent controller, for the timer polls: the number of reads without a usable answer, and the time before which
+// the controller asked not to be read again (Retry-After of a 503). A 503 without Retry-After is the error of one feature, not of the whole
+// controller. Nothing here sends a request again.
+export const readLoad = {failures: 0, retryAt: 0};
+function noteRead(status, retryAfter = null) {
+  if (status === 503 ? !retryAfter : ![0, 502, 504].includes(status)) return;
+  readLoad.failures++;
+  if (status !== 503) return;
+  const seconds = Number(retryAfter), at = Number.isFinite(seconds) ? Date.now() + seconds * 1000 : Date.parse(retryAfter);
+  // One hour at most: a timer cannot hold a very long wait and would fire at once.
+  if (at > readLoad.retryAt) readLoad.retryAt = Math.min(at, Date.now() + 3600000);
+}
+
 export async function api(path, options = {}) {
   const timeout = options.timeout ?? 12000, write = (options.method ?? 'GET') !== 'GET';
   let res;
@@ -99,6 +112,7 @@ export async function api(path, options = {}) {
   } catch (e) {
     // A caller that aborts its own request gets the AbortError back unchanged.
     if (e?.name === 'AbortError' && options.signal?.aborted) throw e;
+    if (!write) noteRead(0);
     const timedOut = e?.name === 'TimeoutError';
     const late = `The controller did not answer within ${Math.round(timeout / 1000)} seconds.`;
     const message = write ? `${timedOut ? late : 'The connection to the controller ended without an answer.'} ${UNKNOWN_OUTCOME}`
@@ -108,6 +122,7 @@ export async function api(path, options = {}) {
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     noteStatus(path, res.status);
+    if (!write) noteRead(res.status, res.headers.get('Retry-After'));
     const technical = `${path} answered HTTP ${res.status}`;
     // A proxy gave up on the controller. An error of the controller itself has a reason in its body.
     if (write && [502, 504, 524].includes(res.status) && !body?.error && !body?.message)
@@ -135,7 +150,7 @@ export async function readAll(paths) {
 export async function probe(path) {
   try {
     const res = await fetch(API + path, {signal: AbortSignal.timeout(8000)});
-    if (!res.ok) noteStatus(path, res.status);
+    if (!res.ok) { noteStatus(path, res.status); noteRead(res.status, res.headers.get('Retry-After')); }
     if (!res.ok) return {ok: false, status: res.status, data: null, error: httpMessage(res.status, await res.json().catch(() => ({})), res.statusText)};
     return {ok: true, status: res.status, data: await res.json().catch(() => null), error: ''};
   } catch (err) {

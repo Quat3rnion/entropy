@@ -26,23 +26,26 @@ const slowWrites = t => t.page.addInitScript(() => {
 const SCH = (P, over = {}) => ({id: 'sch-long', card_id: '', project_id: P, profile_id: 'general', target: {type: 'prompt', text: 'Summarise the board'}, kind: {type: 'interval', seconds: 3600}, enabled: true, next_at: ago(-60), last_at: null, ...over});
 
 module.exports = suite('safe-actions', [
-  {name: 'reclaim shows its scope and the runs that it marks, never a healthy run, and stays off while other projects match', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], noWaitRows: true, fn: async t => {
+  {name: 'reclaim shows and sends its scope and the runs that it marks, never a healthy run', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], noWaitRows: true, fn: async t => {
     const [a, b] = t.data.cards; if (!b) throw new Skip('needs two cards');
     const posts = [], runs = [RUN('run-fresh', a.id, 2), RUN('run-silent', b.id, 24, 1), RUN('run-other', 'card-of-another-project', 30)];
     await fake(t.page).route(['GET /api/runs'], r => json(r, runs));
-    await fake(t.page).route(['POST /api/runs/reclaim'], r => { posts.push(r.request().postDataJSON()); return json(r, {reclaimed: ['card-of-another-project'], blocked: [b.id], failed_runs: 2}); });
+    await fake(t.page).route(['POST /api/runs/reclaim'], r => { posts.push(r.request().postDataJSON()); return json(r, posts.at(-1).project_id ? {reclaimed: [], blocked: [b.id], failed_runs: 1} : {reclaimed: ['card-of-another-project'], blocked: [b.id], failed_runs: 2}); });
     await t.open({view: 'sessions'}); await t.page.locator('#st-runs').click();
     const rc = t.page.locator('section[aria-labelledby=rc-h]'), go = rc.getByRole('button', {name: 'Reclaim', exact: true});
     await rc.locator('[data-reclaim-run]').first().waitFor();
     assert.equal(await rc.getByLabel('Stale after (seconds)').inputValue(), '600');
     assert.deepEqual(await rc.locator('[data-reclaim-run]').evaluateAll(es => es.map(e => e.dataset.reclaimRun)), ['run-silent']);
     assert.match(await rc.locator('[data-reclaim-affected]').innerText(), /1 run matches now[\s\S]*marks each one as failed and stops its guarded commands[\s\S]*will be blocked/);
-    assert.match(await rc.locator('[data-reclaim-elsewhere]').innerText(), /every project/);
-    assert.ok(await go.isDisabled(), 'Reclaim would also mark a run that the list does not show');
+    assert.doesNotMatch(await rc.innerText(), /every project|outside this list/);
+    assert.ok(!(await go.isDisabled()), 'a run of another project keeps Reclaim off');
     await rc.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`reclaim-project-${t.vpName}.png`);
     await rc.getByLabel('Stale after (seconds)').press('Enter'); assert.deepEqual(posts, [], 'Enter in a field sent the request');
+    // In the project scope the request names the project, so the controller leaves the runs of other projects alone.
+    await go.click(); await rc.getByRole('button', {name: 'Confirm reclaim'}).click(); await rc.locator('[data-reclaimed]').waitFor();
+    assert.deepEqual(posts.splice(0), [{timeout_secs: 600, failure_limit: 2, project_id: t.data.projectId}]);
     await t.page.locator('section[aria-labelledby=rn-h] select').selectOption('all');
-    assert.equal(await rc.locator('[data-reclaim-run]').count(), 2); assert.equal(await rc.locator('[data-reclaim-elsewhere]').count(), 0);
+    assert.equal(await rc.locator('[data-reclaim-run]').count(), 2); assert.match(await rc.innerText(), /not in this project/);
     await rc.scrollIntoViewIfNeeded(); await t.shot(`reclaim-all-${t.vpName}.png`);
     // A run that starts to match after the operator read the list stops the request.
     runs[0].last_heartbeat = ago(11);
@@ -51,7 +54,7 @@ module.exports = suite('safe-actions', [
     if (await rc.locator('[data-reclaim-note]').count()) assert.deepEqual(posts, []);
     runs[0].last_heartbeat = ago(1); await t.page.waitForTimeout(3500);
     if (!posts.length) { await go.click(); await rc.getByRole('button', {name: 'Confirm reclaim'}).click(); }
-    await rc.locator('[data-reclaimed]').waitFor();
+    await rc.locator('[data-reclaimed]').filter({hasText: 'Marked 2'}).waitFor();
     assert.deepEqual(posts, [{timeout_secs: 600, failure_limit: 2}]);
     assert.equal(await rc.locator('[data-reclaimed]').innerText(), 'Marked 2 stale runs as failed. 1 card keeps its status until you release it. Blocked 1 card at the failure limit.');
   }},
@@ -205,6 +208,16 @@ module.exports = suite('safe-actions', [
     assert.match(await editor.locator('[data-recorded-checks]').innerText(), /Entropy records regression and base for a verified candidate\. A published pull request adds[\s\S]*Other names stay not_run and block completion/);
     const warn = editor.locator('[data-uncounted-checks]'); assert.match(await warn.innerText(), /does not record unit-tests/); assert.doesNotMatch(await warn.innerText(), /regression/);
     await editor.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`contract-${t.vpName}.png`);
+  }},
+  {name: 'the contract editor offers regression and base before the card has a check', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], fn: async t => {
+    const card = t.data.cards.find(c => c.status === 'ready') ?? t.data.cards[0];
+    await fake(t.page).route({op: 'GET /api/cards/{card}/events', params: {card: card.id}}, r => json(r, []));
+    await fake(t.page).route({op: 'GET /api/checks/{card}', params: {card: card.id}}, r => json(r, []));
+    await t.open(); await t.openDrawer(card.title); await t.inspect('Workflow');
+    const names = t.combo('Required checks'); await names.scrollIntoViewIfNeeded(); await t.page.waitForTimeout(200); await names.click();
+    const options = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts();
+    assert.deepEqual(options.map(o => o.split('\n')[0].trim()), ['regression', 'base']); assert.ok(options.every(o => /Entropy records it/.test(o)), options.join(' | '));
+    await noOverflow(t); await t.shot(`contract-options-${t.vpName}.png`);
   }},
   ...[true, false].map(blocked => ({name: `a rendered page ${blocked ? 'says that it needs a browser where the app blocks inline scripts' : 'has no such note in a browser'}`, viewports: blocked ? ['desktop', 'mobile'] : ['desktop'], needs: ['project', 'cards'], allowErrors: true, allowResourceErrors: true, fn: async t => {
     if (blocked) await t.page.route(u => u.pathname === '/', async r => { const res = await r.fetch(); return r.fulfill({response: res, headers: {...res.headers(), 'content-security-policy': "script-src 'self'"}}); });
