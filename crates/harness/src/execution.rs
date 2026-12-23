@@ -602,7 +602,7 @@ impl<'a> ManagedProcess<'a> {
             .map_err(|e| ClaimError::Io(format!("resolve workspace: {e}")))?;
         let mut files = Vec::new();
         for path in &self.allowed {
-            if !before.contains_key(path.as_str()) {
+            if !before.contains_key(path) {
                 return Err(ClaimError::Io(format!(
                     "bubblewrap: {path} is not a regular workspace file in the snapshot"
                 )));
@@ -639,7 +639,7 @@ impl<'a> ManagedProcess<'a> {
     fn reconcile(
         &self,
         actual_root: &Path,
-        path: &str,
+        path: &Path,
         before: Option<&snapshot::FileState>,
         after: Option<&snapshot::FileState>,
         quarantine: &mut snapshot::Quarantine,
@@ -648,12 +648,19 @@ impl<'a> ManagedProcess<'a> {
     ) -> Result<(), AttributionError> {
         let shared = self.isolation != Isolation::IsolatedWorktree;
         let root = &self.ws.root;
-        let claimed = after.is_some() && self.allowed.iter().any(|allowed| allowed == path);
+        let name = path.to_string_lossy();
+        let claimed = after.is_some()
+            && self
+                .allowed
+                .iter()
+                .any(|allowed| Path::new(allowed) == path);
         // Move the current content away before the rewind, so that a change
         // made after the second snapshot is kept too.
         let held = match before {
             Some(original) if shared => {
-                let held = quarantine.take(root, path, true)?;
+                let held = quarantine
+                    .take(root, path)
+                    .map_err(|error| quarantine.keep(path, original, error))?;
                 quarantine.restore(root, path, original)?;
                 held
             }
@@ -663,7 +670,7 @@ impl<'a> ManagedProcess<'a> {
         let content = if claimed
             && std::fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_file())
         {
-            Some(std::fs::read(&source).map_err(|e| ClaimError::Io(format!("read {path}: {e}")))?)
+            Some(std::fs::read(&source).map_err(|e| ClaimError::Io(format!("read {name}: {e}")))?)
         } else {
             None
         };
@@ -671,7 +678,7 @@ impl<'a> ManagedProcess<'a> {
         let content = content.filter(|bytes| {
             after.is_some_and(|state| state.matches(bytes))
                 && !self.secret_env.values().any(|value| {
-                    path.contains(value)
+                    name.contains(value)
                         || bytes
                             .windows(value.len())
                             .any(|chunk| chunk == value.as_bytes())
@@ -680,20 +687,20 @@ impl<'a> ManagedProcess<'a> {
         match content {
             Some(bytes) => {
                 let content = String::from_utf8(bytes)
-                    .map_err(|e| ClaimError::Io(format!("read {path}: {e}")))?;
+                    .map_err(|e| ClaimError::Io(format!("read {name}: {e}")))?;
                 self.ws
-                    .apply_command_output(self.card_id, path, self.owner, &content)?;
+                    .apply_command_output(self.card_id, &name, self.owner, &content)?;
                 if let Some(held) = held {
                     quarantine.discard(path, &held);
                 }
-                applied.push(path.to_owned());
+                applied.push(name.into_owned());
             }
             None => {
-                denied.push(path.to_owned());
+                denied.push(name.into_owned());
                 // In an isolated worktree the child's changes are dropped with
                 // the guard; the shared tree is never rewritten.
                 if shared && before.is_none() {
-                    quarantine.take(root, path, false)?;
+                    quarantine.take(root, path)?;
                 }
             }
         }
@@ -754,6 +761,11 @@ impl<'a> ManagedProcess<'a> {
         sandbox
             .seed_web_modules(actual_root)
             .map_err(ClaimError::Io)?;
+        // Only a command that can leave changes in the shared tree adds to the
+        // quarantine.
+        if self.isolation != Isolation::IsolatedWorktree && !self.sandbox.read_only {
+            snapshot::admit(self.sandbox.state_dir.as_deref())?;
+        }
         // An isolated worktree is never rewound, so it needs no originals.
         let state = self.sandbox.state_dir.as_deref();
         let before = if self.isolation == Isolation::IsolatedWorktree {
@@ -835,12 +847,42 @@ impl<'a> ManagedProcess<'a> {
         let exit_status = child.output.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&child.output.stdout);
         let stderr = String::from_utf8_lossy(&child.output.stderr);
-        let after = snapshot::take(actual_root, None, Some(&before))?;
+        let mut quarantine = snapshot::Quarantine::new(state);
+        let shared = self.isolation != Isolation::IsolatedWorktree;
+        let after = match std::fs::symlink_metadata(actual_root) {
+            // A removed root has no files left: all of them are restored.
+            Err(error) if shared && error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(actual_root)
+                    .map_err(|e| ClaimError::Io(format!("restore the workspace: {e}")))
+            }
+            Ok(meta) if shared && !meta.is_dir() => Err(ClaimError::Io(
+                "the command replaced the workspace directory".into(),
+            )),
+            _ => Ok(()),
+        }
+        .and_then(|()| snapshot::take(actual_root, None, Some(&before)));
+        let after = match after {
+            Ok(after) => after,
+            Err(error) if shared => {
+                let kept = before
+                    .files()
+                    .map(|(path, original)| {
+                        quarantine.keep(path, original, ClaimError::Io("not rewound".into()))
+                    })
+                    .last();
+                let kept = kept.map(|kept| format!(". {kept}")).unwrap_or_default();
+                return Err(ClaimError::Io(format!(
+                    "{error}. The earlier files are in {}{kept}",
+                    quarantine.dir().display()
+                ))
+                .into());
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         let mut applied = Vec::new();
         let mut denied = Vec::new();
         let mut failures = Vec::new();
-        let mut quarantine = snapshot::Quarantine::new(state);
         for path in snapshot::changes(&before, &after) {
             if let Err(error) = self.reconcile(
                 actual_root,
@@ -852,6 +894,14 @@ impl<'a> ManagedProcess<'a> {
                 &mut denied,
             ) {
                 failures.push(error);
+            }
+        }
+        if shared {
+            for path in snapshot::newly_linked(&before, &after) {
+                let original = before.get(&path).expect("a linked path existed");
+                if let Err(error) = quarantine.unshare(&self.ws.root, &path, original) {
+                    failures.push(error.into());
+                }
             }
         }
         applied.sort();
@@ -905,10 +955,11 @@ impl<'a> ManagedProcess<'a> {
         .unwrap_or_default();
         drop(guard);
         if let Some(reason) = child.interrupted {
-            if let Some(kept) = &kept {
-                eprintln!("{kept}");
-            }
-            return Err(ClaimError::Io(reason.into()).into());
+            let message = match &kept {
+                Some(kept) => format!("{reason}. {kept}"),
+                None => reason.into(),
+            };
+            return Err(ClaimError::Io(message).into());
         }
         let outcome = ProcessOutcome {
             isolation: self.isolation,
@@ -1145,3 +1196,6 @@ mod budget_tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod displaced_tests;

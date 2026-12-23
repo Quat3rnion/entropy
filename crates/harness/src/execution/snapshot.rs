@@ -65,6 +65,12 @@ const COPY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Quarantined content stays for this long.
 const QUARANTINE_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
+/// A command does not start above this size of the quarantine. The oldest runs
+/// are removed to make room, but a run younger than a day stays. There is no
+/// limit during a command: a limit must never stop a rewind.
+const TOTAL_LIMIT: u64 = 10 * 1024 * 1024 * 1024;
+const PROTECTED_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Remove the entries of `parent` that are older than `age`.
 fn prune(parent: &Path, age: Duration, keep: &str) {
     let limit = SystemTime::now() - age;
@@ -132,6 +138,88 @@ pub(super) struct FileState {
     stamp: Option<Stamp>,
     /// When the content was read.
     read: SystemTime,
+    /// The number of names of the file.
+    links: u64,
+}
+
+#[cfg(unix)]
+fn links(meta: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::nlink(meta)
+}
+
+/// The device and the inode of a file.
+type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+/// Not used: no file reports more than one name there.
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> FileId {
+    (0, 0)
+}
+
+/// Windows std cannot report the link count.
+#[cfg(not(unix))]
+fn links(_meta: &std::fs::Metadata) -> u64 {
+    1
+}
+
+/// Give the owner access to a directory again, so that the command's changes
+/// below it can be seen and rewound. A directory from before the command gets
+/// its earlier mode.
+#[cfg(unix)]
+fn open_directory(path: &Path, before: Option<&std::fs::Permissions>) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let mode = meta.permissions().mode();
+    if !meta.is_dir() || mode & 0o700 == 0o700 {
+        return;
+    }
+    let wanted = before.map_or(mode | 0o700, PermissionsExt::mode);
+    if wanted != mode {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(wanted));
+    }
+}
+
+#[cfg(not(unix))]
+fn open_directory(_path: &Path, _before: Option<&std::fs::Permissions>) {}
+
+/// The hash of a file after the command. A file that the command made
+/// unreadable gets its earlier mode, or owner access when it is new.
+fn digest_after(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    before: Option<&FileState>,
+) -> std::io::Result<([u8; 32], u64)> {
+    match digest(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mode = match before.and_then(|state| state.original.as_ref()) {
+                Some((_, mode)) => mode.clone(),
+                None => owner_access(meta.permissions()),
+            };
+            std::fs::set_permissions(path, mode)?;
+            digest(path)
+        }
+        result => result,
+    }
+}
+
+#[cfg(unix)]
+fn owner_access(mut permissions: std::fs::Permissions) -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(permissions.mode() | 0o600);
+    permissions
+}
+
+#[cfg(not(unix))]
+fn owner_access(permissions: std::fs::Permissions) -> std::fs::Permissions {
+    permissions
 }
 
 impl FileState {
@@ -179,17 +267,22 @@ fn digest(path: &Path) -> std::io::Result<([u8; 32], u64)> {
 
 #[derive(Debug)]
 pub(super) struct Snapshot {
-    files: HashMap<String, FileState>,
+    files: HashMap<PathBuf, FileState>,
+    directories: HashMap<PathBuf, std::fs::Permissions>,
     _store: Option<Originals>,
 }
 
 impl Snapshot {
-    pub(super) fn get(&self, path: &str) -> Option<&FileState> {
-        self.files.get(path)
+    pub(super) fn get(&self, path: impl AsRef<Path>) -> Option<&FileState> {
+        self.files.get(path.as_ref())
     }
 
-    pub(super) fn contains_key(&self, path: &str) -> bool {
-        self.files.contains_key(path)
+    pub(super) fn contains_key(&self, path: impl AsRef<Path>) -> bool {
+        self.files.contains_key(path.as_ref())
+    }
+
+    pub(super) fn files(&self) -> impl Iterator<Item = (&PathBuf, &FileState)> {
+        self.files.iter()
     }
 }
 
@@ -251,13 +344,32 @@ pub(super) fn before(
 ///
 /// Files that Git ignores are included: the worker controls the ignore rules,
 /// and ignored files have owners too.
+///
+/// Without `originals` and with `previous`, this is the snapshot after a
+/// command. It does not fail for one entry: an entry that stays unreadable is
+/// recorded as changed, so that all other paths are still rewound.
 pub(super) fn take(
     root: &Path,
     originals: Option<(Originals, Budget)>,
     previous: Option<&Snapshot>,
 ) -> Result<Snapshot, ClaimError> {
     let mut files = HashMap::new();
+    let mut modes = HashMap::new();
     let mut directories = vec![root.to_path_buf()];
+    let after = originals.is_none() && previous.is_some();
+    let relative = |path: &Path| {
+        path.strip_prefix(root)
+            .expect("snapshot path under root")
+            .to_path_buf()
+    };
+    let unreadable = || FileState {
+        hash: [0; 32],
+        len: u64::MAX,
+        original: None,
+        stamp: None,
+        read: SystemTime::now(),
+        links: 1,
+    };
     let (mut bytes, mut entries) = (0u64, 0usize);
     let over = |what: String| {
         ClaimError::Io(format!(
@@ -266,15 +378,45 @@ pub(super) fn take(
         ))
     };
     while let Some(dir) = directories.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(|e| io("snapshot", &dir, e))? {
-            let entry = entry.map_err(|e| io("snapshot", &dir, e))?;
+        let here = relative(&dir);
+        if after {
+            open_directory(
+                &dir,
+                previous.and_then(|previous| previous.directories.get(&here)),
+            );
+        }
+        let listed = std::fs::symlink_metadata(&dir).and_then(|meta| {
+            let entries = std::fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
+            Ok((meta.permissions(), entries))
+        });
+        let listed = match listed {
+            Ok((mode, listed)) => {
+                modes.insert(here, mode);
+                listed
+            }
+            Err(error) if after && dir != root => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    files.insert(here, unreadable());
+                }
+                continue;
+            }
+            Err(error) => return Err(io("snapshot", &dir, error)),
+        };
+        for entry in listed {
             let name = entry.file_name();
             if name == ".git" || name == "target" {
                 continue;
             }
             entries += 1;
             let path = entry.path();
-            let file_type = entry.file_type().map_err(|e| io("snapshot", &path, e))?;
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) if after => {
+                    files.insert(relative(&path), unreadable());
+                    continue;
+                }
+                Err(error) => return Err(io("snapshot", &path, error)),
+            };
             if let Some((_, budget)) = &originals {
                 if entries > budget.entries {
                     return Err(over(format!("{} entries", budget.entries)));
@@ -289,16 +431,20 @@ pub(super) fn take(
             }
             // The stamp is taken before the read: a change during the read
             // makes the next comparison fail.
-            let metadata = entry.metadata().map_err(|e| io("snapshot", &path, e))?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if after => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        files.insert(relative(&path), unreadable());
+                    }
+                    continue;
+                }
+                Err(error) => return Err(io("snapshot", &path, error)),
+            };
             let stamp = stamp(&metadata);
-            let relative = path
-                .strip_prefix(root)
-                .expect("snapshot path under root")
-                .to_string_lossy()
-                .into_owned();
-            let known = previous
-                .and_then(|previous| previous.files.get(&relative))
-                .filter(|known| known.unchanged(stamp));
+            let relative = relative(&path);
+            let earlier = previous.and_then(|previous| previous.files.get(&relative));
+            let known = earlier.filter(|known| known.unchanged(stamp));
             let copy = match &originals {
                 Some((store, budget)) => {
                     bytes = bytes.saturating_add(metadata.len());
@@ -334,8 +480,21 @@ pub(super) fn take(
                     }
                     // Hash the copy: the rewind must match what was compared.
                     let source = original.as_ref().map_or(&path, |(copy, _)| copy);
-                    let (hash, len) = digest(source).map_err(|e| io("snapshot", &path, e))?;
-                    (hash, len, read)
+                    let hashed = if after {
+                        digest_after(source, &metadata, earlier)
+                    } else {
+                        digest(source)
+                    };
+                    match hashed {
+                        Ok((hash, len)) => (hash, len, read),
+                        Err(error) if after => {
+                            if error.kind() != std::io::ErrorKind::NotFound {
+                                files.insert(relative, unreadable());
+                            }
+                            continue;
+                        }
+                        Err(error) => return Err(io("snapshot", &path, error)),
+                    }
                 }
             };
             files.insert(
@@ -346,19 +505,21 @@ pub(super) fn take(
                     original,
                     stamp,
                     read,
+                    links: links(&metadata),
                 },
             );
         }
     }
     Ok(Snapshot {
         files,
+        directories: modes,
         _store: originals.map(|(store, _)| store),
     })
 }
 
 /// The paths that differ, with the paths that the command created first.
-pub(super) fn changes(before: &Snapshot, after: &Snapshot) -> Vec<String> {
-    let mut changed: Vec<&String> = after
+pub(super) fn changes(before: &Snapshot, after: &Snapshot) -> Vec<PathBuf> {
+    let mut changed: Vec<&PathBuf> = after
         .files
         .iter()
         .filter(|(path, state)| !before.get(path).is_some_and(|old| old.same(state)))
@@ -369,29 +530,83 @@ pub(super) fn changes(before: &Snapshot, after: &Snapshot) -> Vec<String> {
     changed.into_iter().cloned().collect()
 }
 
-/// Make sure that every existing parent of `root/path` is a real directory.
-/// With `create`, make the missing ones.
-fn real_parents(root: &Path, path: &str, create: bool) -> Result<bool, ClaimError> {
-    let mut current = root.to_path_buf();
-    let parent = Path::new(path).parent().unwrap_or(Path::new(""));
-    for component in parent.components() {
-        if !matches!(component, Component::Normal(_)) {
-            return Err(ClaimError::Io(format!("unsafe workspace path {path}")));
-        }
-        current.push(component);
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Err(ClaimError::Io(format!("{path}: a parent changed"))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if !create {
-                    return Ok(false);
-                }
-                std::fs::create_dir(&current).map_err(|e| io("create", &current, e))?;
+/// The unchanged files that got another name during the command.
+pub(super) fn newly_linked(before: &Snapshot, after: &Snapshot) -> Vec<PathBuf> {
+    after
+        .files
+        .iter()
+        .filter(|(path, state)| {
+            state.links > 1
+                && before
+                    .get(path)
+                    .is_some_and(|old| old.links == 1 && old.same(state))
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// The bytes of a file, or of all files below a directory. Links are not
+/// followed.
+fn size(path: &Path) -> u64 {
+    fn walk(path: &Path, seen: &mut std::collections::HashSet<FileId>) -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return 0;
+        };
+        if meta.is_file() {
+            // A file with several names uses its space one time.
+            if links(&meta) > 1 && !seen.insert(file_id(&meta)) {
+                return 0;
             }
-            Err(error) => return Err(io("inspect", &current, error)),
+            meta.len()
+        } else if meta.is_dir() {
+            std::fs::read_dir(path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| walk(&entry.path(), seen))
+                .fold(0, u64::saturating_add)
+        } else {
+            0
         }
     }
-    Ok(true)
+    walk(path, &mut Default::default())
+}
+
+/// Make room in the quarantine before a command starts, or refuse to start it.
+pub(super) fn admit(state: Option<&Path>) -> Result<(), ClaimError> {
+    let parent = base(state).join("command-quarantine");
+    if !std::fs::symlink_metadata(&parent).is_ok_and(|meta| meta.is_dir()) {
+        return Ok(());
+    }
+    let mut total = size(&parent);
+    if total <= TOTAL_LIMIT {
+        return Ok(());
+    }
+    let limit = SystemTime::now() - PROTECTED_AGE;
+    let mut old: Vec<_> = std::fs::read_dir(&parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+            (modified < limit).then(|| (modified, entry.path()))
+        })
+        .collect();
+    old.sort();
+    for (_, run) in old {
+        let freed = size(&run);
+        if super::remove_private_dir(&run).is_ok() {
+            total = total.saturating_sub(freed);
+        }
+        if total <= TOTAL_LIMIT {
+            return Ok(());
+        }
+    }
+    Err(ClaimError::Io(format!(
+        "The command did not start: the command quarantine {} holds more than {TOTAL_LIMIT} \
+         bytes, and its content is less than a day old. Remove files there, then try again.",
+        parent.display()
+    )))
 }
 
 /// Where the content that a command changed or created goes before the
@@ -400,6 +615,9 @@ pub(super) struct Quarantine {
     base: PathBuf,
     id: String,
     pub(super) kept: Vec<String>,
+    /// The copy of each file with more than one name. Its other names become
+    /// links to this copy, so many names of one file cannot fill the disk.
+    copies: HashMap<(FileId, u64, Option<SystemTime>), PathBuf>,
 }
 
 impl Quarantine {
@@ -408,6 +626,7 @@ impl Quarantine {
             base: base(state),
             id: Uuid::new_v4().to_string(),
             kept: Vec::new(),
+            copies: HashMap::new(),
         }
     }
 
@@ -415,28 +634,115 @@ impl Quarantine {
         self.base.join("command-quarantine").join(&self.id)
     }
 
-    fn slot(&self, area: &str, path: &str) -> Result<PathBuf, ClaimError> {
+    /// A new, unused path for `path` in the run directory of this command. It
+    /// never goes through a link that the command made.
+    fn slot(&self, area: &str, path: &Path) -> Result<PathBuf, ClaimError> {
         let parent = private(&self.base, "command-quarantine")?;
         let name = format!("{}{area}", self.id);
         if std::fs::symlink_metadata(parent.join(&name)).is_err() {
             prune(&parent, QUARANTINE_AGE, &self.id);
         }
-        let run = private(&parent, &name)?;
-        let slot = run.join(path);
-        let parent = slot.parent().expect("a slot has a parent");
-        std::fs::create_dir_all(parent).map_err(|e| io("create", parent, e))?;
+        let mut slot = private(&parent, &name)?;
+        let mut parts = path.components().peekable();
+        while let Some(part) = parts.next() {
+            let leaf = parts.peek().is_none();
+            let mut attempt = 1;
+            slot = loop {
+                let mut name = part.as_os_str().to_owned();
+                if attempt > 1 {
+                    name.push(format!("~{attempt}"));
+                }
+                let next = slot.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if !leaf && meta.is_dir() => break next,
+                    Ok(_) => attempt += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if !leaf {
+                            std::fs::create_dir(&next).map_err(|e| io("create", &next, e))?;
+                        }
+                        break next;
+                    }
+                    Err(error) => return Err(io("inspect", &next, error)),
+                }
+            };
+        }
+        Ok(slot)
+    }
+
+    /// Make sure that every parent of `root/path` is a real directory. Another
+    /// kind of entry in that place is moved away. With `create`, make the
+    /// missing directories.
+    fn parents(&mut self, root: &Path, path: &Path, create: bool) -> Result<bool, ClaimError> {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let mut relative = PathBuf::new();
+        if create {
+            std::fs::create_dir_all(root).map_err(|e| io("create", root, e))?;
+        }
+        for component in parent.components() {
+            if !matches!(component, Component::Normal(_)) {
+                return Err(ClaimError::Io(format!(
+                    "unsafe workspace path {}",
+                    path.display()
+                )));
+            }
+            relative.push(component);
+            let current = root.join(&relative);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.is_dir() => continue,
+                Ok(meta) => {
+                    self.displace(root, &relative, &meta)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io("inspect", &current, error)),
+            }
+            if !create {
+                return Ok(false);
+            }
+            std::fs::create_dir(&current).map_err(|e| io("create", &current, e))?;
+        }
+        Ok(true)
+    }
+
+    /// Move the entry at `root/path` into the quarantine. A file with another
+    /// name is copied, and only this name is removed: the other name does not
+    /// follow it into the quarantine.
+    fn displace(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        meta: &std::fs::Metadata,
+    ) -> Result<PathBuf, ClaimError> {
+        let source = root.join(path);
+        let failed = |error: &dyn std::fmt::Display| {
+            ClaimError::Io(format!("quarantine {}: {error}", path.display()))
+        };
+        let slot = self.slot("", path).map_err(|e| failed(&e))?;
+        if meta.is_file() && links(meta) > 1 {
+            let key = (file_id(meta), meta.len(), meta.modified().ok());
+            let copied = self
+                .copies
+                .get(&key)
+                .is_some_and(|copy| std::fs::hard_link(copy, &slot).is_ok());
+            if !copied {
+                std::fs::copy(&source, &slot).map_err(|e| {
+                    // A partial copy must not use space.
+                    let _ = std::fs::remove_file(&slot);
+                    failed(&e)
+                })?;
+                self.copies.insert(key, slot.clone());
+            }
+            std::fs::remove_file(&source).map_err(|e| failed(&e))?;
+        } else if std::fs::rename(&source, &slot).is_err() {
+            move_across(&source, &slot).map_err(|e| failed(&e))?;
+        }
+        self.kept.push(path.to_string_lossy().into_owned());
         Ok(slot)
     }
 
     /// Move whatever is at `root/path` now into the quarantine. `None` when
     /// nothing is there. On failure the entry stays where it was.
-    pub(super) fn take(
-        &mut self,
-        root: &Path,
-        path: &str,
-        rewind: bool,
-    ) -> Result<Option<PathBuf>, ClaimError> {
-        if !real_parents(root, path, false)? {
+    pub(super) fn take(&mut self, root: &Path, path: &Path) -> Result<Option<PathBuf>, ClaimError> {
+        if !self.parents(root, path, false)? {
             return Ok(None);
         }
         let source = root.join(path);
@@ -449,21 +755,7 @@ impl Quarantine {
         if meta.is_dir() && std::fs::remove_dir(&source).is_ok() {
             return Ok(None);
         }
-        // Another name of this file would keep the changed bytes.
-        if rewind && meta.is_file() && !super::regular_unaliased(&meta) {
-            return Err(ClaimError::Io(format!(
-                "cannot restore {path}: unsafe file"
-            )));
-        }
-        let slot = self
-            .slot("", path)
-            .map_err(|e| ClaimError::Io(format!("quarantine {path}: {e}")))?;
-        if std::fs::rename(&source, &slot).is_err() {
-            move_across(&source, &slot)
-                .map_err(|e| ClaimError::Io(format!("quarantine {path}: {e}")))?;
-        }
-        self.kept.push(path.to_owned());
-        Ok(Some(slot))
+        self.displace(root, path, &meta).map(Some)
     }
 
     /// Remove the directory of a run that kept nothing. It has files only
@@ -489,22 +781,83 @@ impl Quarantine {
     }
 
     /// Drop a held entry whose content is safe in the workspace again.
-    pub(super) fn discard(&mut self, path: &str, slot: &Path) {
+    pub(super) fn discard(&mut self, path: &Path, slot: &Path) {
         if std::fs::remove_file(slot).is_ok() {
-            self.kept.retain(|kept| kept != path);
+            let name = path.to_string_lossy();
+            self.kept.retain(|kept| *kept != name);
         }
+    }
+
+    /// Replace an unchanged file that got another name with a file that has
+    /// only its own name.
+    pub(super) fn unshare(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        state: &FileState,
+    ) -> Result<(), ClaimError> {
+        let shared = std::fs::symlink_metadata(root.join(path))
+            .is_ok_and(|meta| meta.is_file() && links(&meta) > 1);
+        if !shared {
+            return Ok(());
+        }
+        let held = self
+            .take(root, path)
+            .map_err(|error| self.keep(path, state, error))?;
+        self.restore(root, path, state)?;
+        if let Some(held) = held {
+            // Keep the content when it changed after the second snapshot.
+            if digest(&held).is_ok_and(|(hash, len)| hash == state.hash && len == state.len) {
+                self.discard(path, &held);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the pre-command bytes of a path that cannot be rewound, and name
+    /// the place in the error.
+    pub(super) fn keep(&self, path: &Path, state: &FileState, error: ClaimError) -> ClaimError {
+        let (copy, _) = state.original.as_ref().expect("a rewind has originals");
+        let saved = self
+            .slot("-before", path)
+            .and_then(|slot| {
+                std::fs::copy(copy, &slot)
+                    .map(|_| slot.clone())
+                    .map_err(|e| io("keep", &slot, e))
+            })
+            .or_else(|first| {
+                // The quarantine cannot be used. A rename needs no space.
+                let target = self
+                    .base
+                    .join(format!("command-recovery-{}", Uuid::new_v4()));
+                std::fs::rename(copy, &target)
+                    .map(|_| target.clone())
+                    .map_err(|e| format!("{first}; {}", io("keep", &target, e)))
+            });
+        let name = path.display();
+        ClaimError::Io(match saved {
+            Ok(slot) => format!(
+                "cannot restore {name}: {error}. The earlier content is in {}",
+                slot.display()
+            ),
+            Err(failed) => format!(
+                "cannot restore {name}: {error}; {failed}. The earlier content is in {} until the \
+                 next command",
+                copy.display()
+            ),
+        })
     }
 
     /// Put the pre-command file back. It never replaces an entry. When that
     /// is not possible, the pre-command bytes go to the quarantine too.
     pub(super) fn restore(
-        &self,
+        &mut self,
         root: &Path,
-        path: &str,
+        path: &Path,
         state: &FileState,
     ) -> Result<(), ClaimError> {
         let (copy, mode) = state.original.as_ref().expect("a rewind has originals");
-        let restored = real_parents(root, path, true).and_then(|_| {
+        let restored = self.parents(root, path, true).and_then(|_| {
             let target = root.join(path);
             let mut source = std::fs::File::open(copy).map_err(|e| io("read", copy, e))?;
             let mut file = std::fs::OpenOptions::new()
@@ -517,21 +870,29 @@ impl Quarantine {
                 .and_then(|_| file.set_permissions(mode.clone()))
                 .map_err(|e| io("restore", &target, e))
         });
-        restored.map_err(|error| {
-            let saved = self.slot("-before", path).and_then(|slot| {
-                std::fs::copy(copy, &slot)
-                    .map(|_| slot.clone())
-                    .map_err(|e| io("keep", &slot, e))
-            });
-            ClaimError::Io(match saved {
-                Ok(slot) => format!(
-                    "cannot restore {path}: {error}. The earlier content is in {}",
-                    slot.display()
-                ),
-                Err(failed) => format!("cannot restore {path}: {error}; {failed}"),
-            })
-        })
+        restored.map_err(|error| self.keep(path, state, error))
     }
+}
+
+/// Copy a file, a directory or a link.
+fn copy_entry(source: &Path, target: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(source)?;
+    if meta.is_dir() {
+        std::fs::create_dir(target)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_entry(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if meta.is_file() {
+        return std::fs::copy(source, target).map(|_| ());
+    }
+    #[cfg(unix)]
+    if meta.file_type().is_symlink() {
+        return std::os::unix::fs::symlink(std::fs::read_link(source)?, target);
+    }
+    Err(std::io::Error::other("unsupported file type"))
 }
 
 /// Move across file systems. The first rename detaches the entry from its
@@ -539,25 +900,10 @@ impl Quarantine {
 fn move_across(source: &Path, slot: &Path) -> std::io::Result<()> {
     let detached = source.with_file_name(format!(".entropy-quarantine-{}", Uuid::new_v4()));
     std::fs::rename(source, &detached)?;
-    let moved = (|| {
-        let meta = std::fs::symlink_metadata(&detached)?;
-        if meta.is_dir() {
-            // Only an empty directory can move this way.
-            std::fs::remove_dir(&detached)?;
-            std::fs::create_dir(slot)
-        } else if meta.is_file() {
-            std::fs::copy(&detached, slot)?;
-            std::fs::remove_file(&detached)
-        } else {
-            #[cfg(unix)]
-            if meta.file_type().is_symlink() {
-                std::os::unix::fs::symlink(std::fs::read_link(&detached)?, slot)?;
-                return std::fs::remove_file(&detached);
-            }
-            Err(std::io::Error::other("unsupported file type"))
-        }
-    })();
+    let moved = copy_entry(&detached, slot).and_then(|()| super::remove_private_dir(&detached));
     moved.map_err(|error| {
+        // A partial copy must not use space.
+        let _ = super::remove_private_dir(slot);
         if std::fs::symlink_metadata(source).is_err() && std::fs::rename(&detached, source).is_ok()
         {
             error

@@ -40,7 +40,7 @@ fn an_unchanged_file_is_linked_not_copied_again() {
 
     assert_eq!(inode(&first, "kept.txt"), inode(&second, "kept.txt"));
     assert_ne!(inode(&first, "edited.txt"), inode(&second, "edited.txt"));
-    assert_eq!(changes(&first, &second), ["edited.txt"]);
+    assert_eq!(changes(&first, &second), [PathBuf::from("edited.txt")]);
     drop(first);
     let (copy, _) = second.get("kept.txt").unwrap().original.as_ref().unwrap();
     assert_eq!(std::fs::read_to_string(copy).unwrap(), "kept");
@@ -58,7 +58,7 @@ fn a_same_size_edit_with_a_restored_time_is_detected() {
     drop(file);
 
     let after = take(&project.root, None, Some(&first)).unwrap();
-    assert_eq!(changes(&first, &after), ["edited.txt"]);
+    assert_eq!(changes(&first, &after), [PathBuf::from("edited.txt")]);
 }
 
 #[test]
@@ -78,6 +78,7 @@ fn the_cache_keeps_the_most_recently_used_roots() {
     let empty = || {
         Arc::new(Snapshot {
             files: Default::default(),
+            directories: Default::default(),
             _store: None,
         })
     };
@@ -92,4 +93,16 @@ fn the_cache_keeps_the_most_recently_used_roots() {
     assert!(cache.get(&root(0)).is_some());
     assert!(cache.get(&root(1)).is_none());
     assert_eq!(cache.0.len(), CACHED_ROOTS);
+}
+
+#[test]
+fn a_full_directory_moves_without_a_rename_to_its_slot() {
+    let dir = DisposableRepo::new("move-across");
+    dir.write("from/sub/file", "content");
+    let slot = dir.root.join("slot");
+
+    super::move_across(&dir.root.join("from"), &slot).unwrap();
+
+    assert!(!dir.root.join("from").exists());
+    assert_eq!(dir.read("slot/sub/file"), "content");
 }
