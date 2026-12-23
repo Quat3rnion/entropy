@@ -328,9 +328,62 @@ fn stamp(path: &Path, meta: &std::fs::Metadata) -> String {
     stamp
 }
 
+/// Marks the content digest after the metadata of an opaque file.
+const DIGEST: &str = " content ";
+
+/// Whether equal metadata of `path` means equal content.
+fn metadata_is_enough(path: &Path, meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        crate::execution::change_time_trusted(
+            path,
+            (meta.ctime(), meta.ctime_nsec()),
+            std::time::SystemTime::now(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, meta);
+        false
+    }
+}
+
+/// The digest of a file of any size. None when it cannot be read.
+fn digest(checkout: &Path, rel: &str) -> Option<String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut file = open_anchored(checkout, Path::new(rel)).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
 /// The state of one path, without following links. None for a missing path or
 /// a directory.
-fn observe(checkout: &Path, rel: &str, budget: &mut u64) -> Result<Option<Seen>, String> {
+fn observe(
+    checkout: &Path,
+    rel: &str,
+    budget: &mut u64,
+    previous: Option<&Seen>,
+) -> Result<Option<Seen>, String> {
     let path = checkout.join(rel);
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return Ok(None);
@@ -349,7 +402,14 @@ fn observe(checkout: &Path, rel: &str, budget: &mut u64) -> Result<Option<Seen>,
             }
         }
     }
-    Ok(Some(Seen::Opaque(stamp(&path, &meta))))
+    let mut seen = stamp(&path, &meta);
+    let with_digest = matches!(previous, Some(Seen::Opaque(old)) if old.contains(DIGEST));
+    if meta.is_file() && (with_digest || !metadata_is_enough(&path, &meta)) {
+        if let Some(digest) = digest(checkout, rel) {
+            seen = seen + DIGEST + &digest;
+        }
+    }
+    Ok(Some(Seen::Opaque(seen)))
 }
 
 fn too_much() -> String {
@@ -388,7 +448,7 @@ fn snapshot(checkout: &Path, sandbox: &crate::sandbox::Sandbox) -> Result<TurnSn
         }
         let (status, path) = entry.split_at(3);
         let mut record = |paths: &mut BTreeMap<String, Option<Seen>>, path: &str| {
-            let seen = observe(checkout, path, &mut budget)?;
+            let seen = observe(checkout, path, &mut budget, None)?;
             paths.insert(path.to_string(), seen);
             Ok::<_, String>(())
         };
@@ -585,7 +645,7 @@ fn attribute(
         paths.remove(&path);
         if let Some(Some(previous)) = before.paths.get(&path) {
             // Preexisting dirt: compare before attributing.
-            if observe(checkout, &path, &mut budget)?.as_ref() == Some(previous) {
+            if observe(checkout, &path, &mut budget, Some(previous))?.as_ref() == Some(previous) {
                 continue; // untouched
             }
             let Seen::Content(previous) = previous else {
@@ -650,5 +710,45 @@ mod tests {
             .expect("the snapshot blocked");
         assert_eq!(paths.unwrap(), 1);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_large_file_edit_with_the_same_times_is_attributed() {
+        use std::os::unix::fs::FileExt;
+        let root = crate::types::scratch_root().join(format!("acp-tick-{}", uuid::Uuid::new_v4()));
+        let checkout = root.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        let big = checkout.join("big.bin");
+        std::fs::write(&big, vec![b'a'; FILE_LIMIT as usize + 1]).unwrap();
+        let mut sandbox = crate::sandbox::Sandbox::default();
+        sandbox.settings.sandbox.mode = crate::sandbox::Mode::Off;
+        sandbox.assert_root(&checkout).unwrap();
+        let metadata = || stamp(&big, &std::fs::symlink_metadata(&big).unwrap());
+        let old = metadata();
+        let mut before = snapshot(&checkout, &sandbox).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&big)
+            .unwrap()
+            .write_at(b"b", 0)
+            .unwrap();
+        // As if both writes had the same times.
+        let Some(Some(Seen::Opaque(seen))) = before.paths.get_mut("big.bin") else {
+            panic!("a large file is not read as content");
+        };
+        *seen = seen.replace(&old, &metadata());
+        let after = snapshot(&checkout, &sandbox).unwrap();
+        let board = crate::board::Board::open(&root.join("board.db")).unwrap();
+        let project = board.create_project("tick").unwrap().id;
+        let card = board.create_card(&project, "tick", "", 0, &[]).unwrap();
+        let result = attribute(&checkout, &sandbox, &card, "agent", &before, &after);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(result.is_err(), "the edit was not seen");
     }
 }

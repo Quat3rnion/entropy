@@ -81,6 +81,24 @@ fn recall_score(entry: &MemoryEntry) -> f64 {
     0.35 * entry.salience + 0.25 * entry.confidence + 0.15 * recall + 0.25 * recency
 }
 
+/// The source ids, then the complete text of each source.
+fn merged_body(candidates: &[MemoryEntry], indices: &[usize]) -> String {
+    let ids: Vec<&str> = indices
+        .iter()
+        .map(|index| candidates[*index].id.as_str())
+        .collect();
+    let mut body = format!(
+        "Consolidated from {} memories.\nSource ids: {}\n",
+        indices.len(),
+        ids.join(", ")
+    );
+    for index in indices {
+        let source = &candidates[*index];
+        body.push_str(&format!("- {}: {}\n", source.title, source.body));
+    }
+    body
+}
+
 /// Run one bounded sweep. The store is the only source of entries; the
 /// consolidation body is a verbatim assembly of source text, never a model
 /// invention.
@@ -172,7 +190,19 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
 
     let mut proposals = Vec::new();
     for (theme_index, indices) in themes.iter().enumerate() {
-        let sources: Vec<&MemoryEntry> = indices.iter().map(|index| &candidates[*index]).collect();
+        // A source joins only when the complete text still fits. The others
+        // stay active, so that no text is lost.
+        let mut fitted: Vec<usize> = Vec::new();
+        for &index in indices {
+            fitted.push(index);
+            if merged_body(&candidates, &fitted).chars().count() > MAX_BODY_CHARS {
+                fitted.pop();
+            }
+        }
+        if fitted.len() < 2 {
+            continue;
+        }
+        let sources: Vec<&MemoryEntry> = fitted.iter().map(|index| &candidates[*index]).collect();
         let source_ids: Vec<String> = sources.iter().map(|entry| entry.id.clone()).collect();
         let already = store
             .list(&filter)
@@ -185,17 +215,8 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
         if already {
             continue;
         }
-        let mut body = format!(
-            "Consolidated from {} memories.\nSource ids: {}\n",
-            sources.len(),
-            source_ids.join(", ")
-        );
-        for source in &sources {
-            body.push_str(&format!("- {}: {}\n", source.title, source.body));
-        }
-        // The source ids lead the body, so the cut keeps them.
-        let body = prefix(&body, MAX_BODY_CHARS);
-        let label = token_sets[indices[0]]
+        let body = merged_body(&candidates, &fitted);
+        let label = token_sets[fitted[0]]
             .iter()
             .find(|token| {
                 themes.iter().enumerate().any(|(other, group)| {

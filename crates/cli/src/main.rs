@@ -587,7 +587,10 @@ fn main() {
                 Ok(project) => println!("{}", serde_json::to_string(&project).unwrap_or_default()),
                 Err(err) => {
                     eprintln!("error: {err}");
-                    std::process::exit(1);
+                    // The status of a command that an interrupt stopped.
+                    let stopped =
+                        matches!(err, harness::git_projects::GitProjectError::Interrupted(_));
+                    std::process::exit(if stopped { 130 } else { 1 });
                 }
             }
         }

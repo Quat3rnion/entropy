@@ -3,10 +3,11 @@
 use super::inference::{PreparedReview, ReviewError, NOT_CONNECTED};
 use super::protocol::ReviewInput;
 use crate::board::review::automation::{Admission, Preflight, StopReason};
-use crate::board::CardStatus;
+use crate::board::{BoardError, CardStatus};
 use crate::controller::Controller;
 use crate::sessions::SessionStatus;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,17 +17,38 @@ const SESSION_GOAL: &str = "Independent candidate review";
 const UNSENT_DELAY: Duration = Duration::from_secs(300);
 const UNSENT_DELAY_LIMIT: Duration = Duration::from_secs(3600);
 
-/// The unsent review requests of each attempt, and the wait after this one.
-fn unsent_delay(attempt: &str) -> Duration {
-    static TRIES: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
-    let mut tries = TRIES
+struct Unsent {
+    state: PathBuf,
+    card: String,
+    tries: u32,
+}
+
+/// The unsent review requests of each open attempt.
+fn tries() -> MutexGuard<'static, HashMap<String, Unsent>> {
+    static TRIES: OnceLock<Mutex<HashMap<String, Unsent>>> = OnceLock::new();
+    TRIES
         .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let tries = tries.entry(attempt.to_owned()).or_default();
-    let delay = UNSENT_DELAY.saturating_mul(1 << (*tries).min(4));
-    *tries = tries.saturating_add(1);
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Count one unsent request and give the wait before the next one.
+fn unsent_delay(state: &Path, card: &str, attempt: &str) -> Duration {
+    let mut tries = tries();
+    let unsent = tries.entry(attempt.to_owned()).or_insert_with(|| Unsent {
+        state: state.to_owned(),
+        card: card.to_owned(),
+        tries: 0,
+    });
+    let delay = UNSENT_DELAY.saturating_mul(1 << unsent.tries.min(4));
+    unsent.tries = unsent.tries.saturating_add(1);
     delay.min(UNSENT_DELAY_LIMIT)
+}
+
+/// Drop the retry state of an attempt that gets no further automatic review.
+fn forget(attempt: &str) {
+    tries().remove(attempt);
+    delayed().remove(attempt);
 }
 
 /// Attempts whose review request was not sent, with the next time to try.
@@ -164,6 +186,7 @@ impl Controller {
         if self.on_phone() && !self.phone_runs.accepts() {
             return Ok(());
         }
+        self.drop_closed_review_retries();
         for project in self.board.projects().map_err(display)? {
             let settings = self.board.project_settings(&project.id).map_err(display)?;
             if !settings.auto_triage || settings.auto_review_profile.is_none() {
@@ -194,12 +217,42 @@ impl Controller {
                         self.board
                             .stop_auto_review(&admission, reason)
                             .map_err(display)?;
+                        forget(&admission.attempt_id);
                     }
-                    Preflight::AlreadyRecorded | Preflight::Ineligible => {}
+                    Preflight::AlreadyRecorded => {
+                        // A running automatic review can still release its
+                        // claim. Its count must stay.
+                        let running = self
+                            .recovering_reviews
+                            .lock()
+                            .map_err(display)?
+                            .contains(&project.id);
+                        if !running {
+                            forget(&admission.attempt_id);
+                        }
+                    }
+                    Preflight::Ineligible => {}
                 }
             }
         }
         Ok(())
+    }
+
+    /// An attempt whose card left Review, or is gone, is not tried again.
+    fn drop_closed_review_retries(&self) {
+        let open: Vec<(String, String)> = tries()
+            .iter()
+            .filter(|(_, unsent)| unsent.state == self.dir)
+            .map(|(attempt, unsent)| (attempt.clone(), unsent.card.clone()))
+            .collect();
+        for (attempt, card) in open {
+            match self.board.card(&card) {
+                Ok(card) if card.status == CardStatus::Review => {}
+                Ok(_) | Err(BoardError::NotFound(_)) => forget(&attempt),
+                // Not known: keep the count.
+                Err(_) => {}
+            }
+        }
     }
 
     fn review_verified_attempt(
@@ -350,6 +403,7 @@ impl Controller {
         };
         if let Err(error) = self.sessions.set_status(&session.id, status) {
             self.board.abandon_auto_review(claim).map_err(display)?;
+            forget(&admission.attempt_id);
             return Err(error.to_string());
         }
         if let (true, Err(error)) = (unsent, &result) {
@@ -358,12 +412,14 @@ impl Controller {
                 .release_unsent_review(&admission.card_id, &admission.attempt_id, &session.id)
                 .map_err(display)?
             {
-                let delay = unsent_delay(&admission.attempt_id);
+                let delay = unsent_delay(&self.dir, &admission.card_id, &admission.attempt_id);
                 delayed().insert(admission.attempt_id.clone(), Instant::now() + delay);
                 self.review_waits(admission, &error.to_string());
                 return Ok(true);
             }
         }
+        // This attempt gets no further automatic request.
+        forget(&admission.attempt_id);
         let Ok(verdict) = result else {
             self.board
                 .finish_failed_review(claim, &result.unwrap_err().to_string())
@@ -416,6 +472,7 @@ impl Controller {
         self.board
             .stop_auto_review(admission, reason)
             .map_err(display)?;
+        forget(&admission.attempt_id);
         Ok(())
     }
 }

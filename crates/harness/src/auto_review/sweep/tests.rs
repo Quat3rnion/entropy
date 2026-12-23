@@ -414,3 +414,23 @@ fn an_unsent_review_waits_longer_after_each_try() {
     assert!(waits[0] <= 300 && waits[1] > 500, "{waits:?}");
     assert!(waits[4] > 3500 && waits[5] <= 3600, "{waits:?}");
 }
+
+#[test]
+fn a_card_that_leaves_review_drops_its_retry_state() {
+    let (c, admission, reviewer, _, _repo) = verified_card();
+    drop(reviewer);
+    c.sweep_auto_review().unwrap();
+    assert!(delayed().contains_key(&admission.attempt_id));
+    // As if a person finished the card.
+    c.board
+        .conn_for_events()
+        .unwrap()
+        .execute(
+            "UPDATE cards SET status='done', payload=json_set(payload, '$.status', 'done') \
+             WHERE id=?1",
+            [&admission.card_id],
+        )
+        .unwrap();
+    c.sweep_auto_review().unwrap();
+    assert!(!delayed().contains_key(&admission.attempt_id));
+}

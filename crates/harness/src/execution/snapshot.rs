@@ -238,15 +238,22 @@ impl FileState {
     /// Whether a file with `stamp` still has the content that was read. A
     /// change in the two seconds before the read can keep the same times.
     fn unchanged(&self, stamp: Option<Stamp>) -> bool {
-        let settled = |stamp: Stamp| {
-            let (seconds, nanos) = stamp.changed;
-            u64::try_from(seconds).is_ok_and(|seconds| {
-                SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos as u32)
-                    <= self.read - Duration::from_secs(2)
-            })
-        };
-        stamp.is_some_and(|stamp| self.stamp == Some(stamp) && settled(stamp))
+        stamp.is_some_and(|stamp| self.stamp == Some(stamp) && settled(stamp.changed, self.read))
     }
+}
+
+/// Whether a file with this change time was still for long enough before
+/// `read` that a later write must change the time.
+fn settled((seconds, nanos): (i64, i64), read: SystemTime) -> bool {
+    u64::try_from(seconds).is_ok_and(|seconds| {
+        SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos as u32)
+            <= read - Duration::from_secs(2)
+    })
+}
+
+/// Whether equal metadata, read at `read`, can stand for equal content.
+pub(crate) fn change_time_trusted(path: &Path, changed: (i64, i64), read: SystemTime) -> bool {
+    settled(changed, read) && keeps_change_time(path)
 }
 
 /// Whether the kernel sets the change time of each write on the file system of

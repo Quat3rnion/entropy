@@ -56,6 +56,8 @@ pub enum GitProjectError {
     InvalidUrl(String),
     InvalidDirectory(String),
     Git(String),
+    /// The operator stopped a clone in a terminal. The text says what stays.
+    Interrupted(String),
 }
 
 /// One picker root and what the controller can do with it. `problem` is the
@@ -97,6 +99,7 @@ impl std::fmt::Display for GitProjectError {
             Self::InvalidUrl(msg) => write!(f, "invalid SSH URL: {msg}"),
             Self::InvalidDirectory(msg) => write!(f, "invalid directory: {msg}"),
             Self::Git(msg) => write!(f, "git failed: {msg}"),
+            Self::Interrupted(msg) => write!(f, "the clone was stopped. {msg}"),
         }
     }
 }
@@ -1818,12 +1821,115 @@ fn clone_project(
             "empty project name".to_string(),
         ));
     }
+    // Before the project exists, so that an interrupt cannot end the command
+    // between the creation and the cleanup.
+    let interrupt = terminal.then(interrupt::Watch::start);
+    let stopped = || interrupt.as_ref().is_some_and(interrupt::Watch::seen);
     let project = board
         .create_project(name)
         .map_err(|err| GitProjectError::Git(err.to_string()))?;
-    clone_into(board, &project.id, url, terminal).inspect_err(|_| {
-        let _ = board.delete_project(&project.id);
+    let mut left = None;
+    let cloned = if stopped() {
+        Err(GitProjectError::Git("git clone did not start".into()))
+    } else {
+        clone_into(board, &project.id, url, terminal, &mut left)
+    };
+    cloned.map_err(|error| {
+        let mut stays = Vec::new();
+        if let Some(directory) = left {
+            stays.push(format!("the directory {}", directory.display()));
+        }
+        if let Err(err) = board.delete_project(&project.id) {
+            stays.push(format!("the project {name} ({}): {err}", project.id));
+        }
+        let stays = (!stays.is_empty()).then(|| format!("Remove by hand: {}.", stays.join(", ")));
+        match (stopped(), stays) {
+            (true, stays) => GitProjectError::Interrupted(
+                stays.unwrap_or_else(|| "No project and no directory stay.".into()),
+            ),
+            (false, Some(stays)) => GitProjectError::Git(format!("{error}. {stays}")),
+            (false, None) => error,
+        }
     })
+}
+
+/// Ctrl+C in a terminal reaches this process, Git and SSH together. Git and
+/// SSH stop; this process notes it and removes what it created.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod interrupt {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SEEN: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn note(_: libc::c_int) {
+        SEEN.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) struct Watch {
+        action: Option<libc::sigaction>,
+        terminal: Option<(std::fs::File, libc::termios)>,
+    }
+
+    impl Watch {
+        pub(super) fn start() -> Self {
+            SEEN.store(false, Ordering::SeqCst);
+            let terminal = std::fs::File::open("/dev/tty").ok().and_then(|tty| {
+                // SAFETY: tcgetattr fills the structure for an open descriptor.
+                let mut modes: libc::termios = unsafe { std::mem::zeroed() };
+                let read = unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut modes) } == 0;
+                read.then_some((tty, modes))
+            });
+            // SAFETY: the handler only stores an atomic flag. A caught signal
+            // has its default action again in a child process. An ignored
+            // signal stays ignored.
+            let action = unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                let mut new: libc::sigaction = std::mem::zeroed();
+                new.sa_sigaction = note as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                new.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut new.sa_mask);
+                (libc::sigaction(libc::SIGINT, std::ptr::null(), &mut old) == 0
+                    && old.sa_sigaction != libc::SIG_IGN
+                    && libc::sigaction(libc::SIGINT, &new, std::ptr::null_mut()) == 0)
+                    .then_some(old)
+            };
+            Self { action, terminal }
+        }
+
+        pub(super) fn seen(&self) -> bool {
+            SEEN.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            // A prompt that was stopped can leave the echo off.
+            if let Some((tty, modes)) = self.terminal.as_ref().filter(|_| self.seen()) {
+                // SAFETY: the modes came from this terminal.
+                unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, modes) };
+            }
+            if let Some(action) = &self.action {
+                // SAFETY: this restores the action that was read before.
+                unsafe { libc::sigaction(libc::SIGINT, action, std::ptr::null_mut()) };
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+mod interrupt {
+    pub(super) struct Watch;
+
+    impl Watch {
+        pub(super) fn start() -> Self {
+            Self
+        }
+
+        pub(super) fn seen(&self) -> bool {
+            false
+        }
+    }
 }
 
 fn clone_into(
@@ -1831,6 +1937,7 @@ fn clone_into(
     id: &str,
     url: &str,
     terminal: bool,
+    left: &mut Option<PathBuf>,
 ) -> Result<Project, GitProjectError> {
     let failed = |err: &dyn std::fmt::Display| GitProjectError::Git(err.to_string());
     // The board database is in the state directory.
@@ -1862,7 +1969,9 @@ fn clone_into(
                 .map_err(|err| failed(&err))
         })
         .inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&root);
+            if std::fs::remove_dir_all(&root).is_err() && root.exists() {
+                *left = Some(root.clone());
+            }
         })
 }
 

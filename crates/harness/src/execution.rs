@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 mod snapshot;
+pub(crate) use snapshot::change_time_trusted;
 
 /// The most paths the quarantine notice names.
 const NOTICE_PATHS: usize = 50;

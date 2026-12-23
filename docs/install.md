@@ -346,7 +346,8 @@ controller to use shell, checks, browser, Docker or SSH tools.
 
 ## First start and project setup
 
-`entropy project-clone` in a terminal shows the SSH passphrase prompt. Without a
+`entropy project-clone` in a terminal shows the SSH passphrase prompt. On Linux,
+Ctrl+C stops the clone and removes the new project and its directory. Without a
 terminal, the clone cannot ask and it stops after 10 minutes. A CLI command
 that runs as root gives a new `scratch/` directory to the owner of the state
 directory. Other files that such a command creates stay owned by root, so run

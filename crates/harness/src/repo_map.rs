@@ -28,7 +28,7 @@ const MAX_FILES: usize = 8_000;
 const MAX_SOURCE: usize = 64 * 1024 * 1024;
 const MAX_TAGS: usize = 160_000;
 const MAX_CACHE: u64 = 48 * 1024 * 1024;
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 pub(crate) const RUN_WAIT: Duration = Duration::from_millis(250);
 pub(crate) const QUERY_WAIT: Duration = Duration::from_secs(2);
 const INDEX_TIME: Duration = Duration::from_secs(12);
@@ -543,6 +543,7 @@ fn refresh(root: &Path, cache: &Path) -> Result<Snapshot, String> {
             reused += 1;
             old.expect("matching cache entry")
         } else {
+            let read = std::time::SystemTime::now();
             let Some(text) = source(&file, meta.len() as usize) else {
                 continue;
             };
@@ -551,18 +552,18 @@ fn refresh(root: &Path, cache: &Path) -> Result<Snapshot, String> {
                 continue;
             }
             let hash = revision_of(text.as_bytes());
+            // A recent stamp is not kept, so the next refresh reads again.
+            let stamp = stamp_.filter(|stamp| {
+                crate::execution::change_time_trusted(&root.join(&path), stamp.changed, read)
+            });
             let tags = if let Some(old) = old.filter(|old| old.hash == hash && !old.tags.partial) {
-                stamps_changed = true;
+                stamps_changed |= old.stamp != stamp;
                 reused += 1;
                 old.tags
             } else {
                 tags(&path, &text, deadline)?
             };
-            IndexedFile {
-                hash,
-                tags,
-                stamp: stamp_,
-            }
+            IndexedFile { hash, tags, stamp }
         };
         partial |= entry.tags.partial;
         tag_count += entry.tags.defs.len() + entry.tags.refs.len();
@@ -1208,5 +1209,59 @@ mod tests {
         assert!(text.contains("app.rs:"), "{text}");
         assert!(!text.contains("parser.rs:"), "{text}");
         assert!(!text.contains("config.rs:"), "{text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stamp_of(path: &std::path::Path) -> serde_json::Value {
+        serde_json::to_value(super::stamp(&std::fs::metadata(path).unwrap())).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cache_file(state: &std::path::Path) -> std::path::PathBuf {
+        std::fs::read_dir(state.join("repo-maps"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_edit_in_the_same_timestamp_tick_is_read_again() {
+        let (repo, state) = fixture("repo-map-tick");
+        let sandbox = Sandbox {
+            state_dir: Some(state.clone()),
+            ..Default::default()
+        };
+        let root = repo.root.canonicalize().unwrap();
+        let map = || {
+            rendered_text(get(
+                &root,
+                sandbox.clone(),
+                Focus::default(),
+                budget(Some(2048), None),
+                WAIT,
+            ))
+        };
+        std::fs::write(root.join("app.rs"), "pub fn before_edit() {}\n").unwrap();
+        assert!(map().contains("before_edit"));
+        std::fs::write(root.join("app.rs"), "pub fn after_edits() {}\n").unwrap();
+        // As if both writes had the same times: a recorded stamp is current.
+        let cache = cache_file(&state);
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        let entry = &mut saved["files"]["app.rs"]["stamp"];
+        if !entry.is_null() {
+            *entry = stamp_of(&root.join("app.rs"));
+        }
+        std::fs::write(&cache, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(map().contains("after_edits"));
+        // A file that did not change for a while keeps its cache entry.
+        std::thread::sleep(Duration::from_millis(2_100));
+        map();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        assert!(!saved["files"]["app.rs"]["stamp"].is_null());
     }
 }
