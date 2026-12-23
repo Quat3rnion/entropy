@@ -149,6 +149,50 @@ module.exports = suite('m725', [
     assert.match(await t.page.locator('.drawer, aside').filter({hasText: 'Stalled seed card'}).first().innerText(), /ready/);
     await noOverflow(t); await t.shot(`m725-release-done-${t.vpName}.png`);
   }},
+  ...['blocked', 'paused', 'canceled'].map(status => ({name: `m725 release: a ${status} card with an unproven worker end explains the stop, releases once and keeps its status`, viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const p = t.data.projectId, at = '2026-11-28T23:25:47Z', reason = 'the worker did not confirm that it ended';
+    const card = {id: 'card-m725-st', project_id: p, title: 'Stopped seed card', body: '', status, priority: 1, dependencies: [], created_at: at};
+    const posts = []; let stalled = [{card_id: card.id, title: card.title, attempt_id: 'attempt-st', last_seen: at, reason, stopped: true}];
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards: [card], decisions: []}), {url: /\/api\/board\?/});
+    fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: new RegExp(`/api/projects/${p}/cards(\\?.*)?$`)});
+    fake(t.page).route(['GET /api/projects/{project}/stalled'], r => json(r, stalled));
+    fake(t.page).route(['GET /api/runs'], r => json(r, []));
+    fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'POST /api/cards/{card}/release', 'GET /api/cards/{card}/run-stream', 'GET /api/cards/{card}/transcript', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty;
+      const u = r.request().url();
+      if (r.request().method() === 'POST' && u.endsWith('/release')) { posts.push(u); stalled = []; return json(r, card); }
+      if (u.endsWith('/attempts')) return json(r, [{id: 'attempt-st', card_id: card.id, reserved_at: at, finished_at: posts.length ? at : null}]);
+      if (/\/(events|patch)$/.test(u)) return json(r, []);
+      return json(r, u.endsWith('card-m725-st') ? card : u.endsWith('/best-of') ? null : {});
+    }, {url: /\/api\/cards\/card-m725-st(\/[a-z-]+)?$/});
+    fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m725-st$/});
+    await t.open({view: 'board'});
+    const row = t.page.locator('tr', {hasText: card.title}), mark = row.locator('[data-stalled]');
+    await mark.getByText('release needed', {exact: true}).waitFor();
+    const about = row.getByRole('button', {name: 'About why this card needs a release'}), text = await (await popOf(t, about)).textContent();
+    assert.ok(text.includes(reason)); assert.doesNotMatch(text, /running card|capacity slot|back to ready/);
+    await row.locator('.cell-title').click();
+    const note = t.page.locator('[data-stopped-card]'); await note.waitFor();
+    const said = (await note.innerText()).replace(/\s+/g, ' ');
+    assert.ok(said.includes('This card stopped, but the controller cannot prove that its worker ended. Make sure that the worker ended, then release the card. The card keeps its status.'), said);
+    assert.ok(said.includes(reason)); assert.doesNotMatch(said, /capacity slot|to ready/);
+    assert.equal(await t.page.locator('[data-stalled-card], [data-orphan-card]').count(), 0);
+    const release = note.getByRole('button', {name: 'Release attempt', exact: true});
+    await release.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await noOverflow(t); await t.shot(`m725-stopped-${status}-${t.vpName}.png`);
+    await release.press('Enter'); assert.equal(posts.length, 0, 'the first press released the card');
+    await note.getByRole('button', {name: 'Confirm release'}).press('Enter');
+    await note.waitFor({state: 'detached'}); assert.equal(posts.length, 1);
+    await t.page.getByText(`Released "${card.title}". Its status is ${status}.`).first().waitFor();
+    assert.equal(await mark.count(), 0);
+  }})),
+  {name: 'm725 stopped card: the Kanban card says that a release is needed', viewports: ['desktop', 'mobile'], boardMode: 'kanban', needs: ['cards'], fn: async t => {
+    const card = t.data.cards.find(c => c.status !== 'running');
+    fake(t.page).route(['GET /api/projects/{project}/stalled'], r => json(r, [{card_id: card.id, title: card.title, attempt_id: 'attempt-st', last_seen: card.created_at, reason: 'the worker did not confirm that it ended', stopped: true}]));
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards: [card], decisions: []}), {url: /\/api\/board\?/});
+    await t.open({view: 'board'});
+    const k = t.page.locator(`.k-card[data-card="${card.id}"]`); await k.locator('[data-stalled]').getByText('release needed', {exact: true}).waitFor();
+    assert.match(await k.getAttribute('aria-label'), /, release needed,/); assert.doesNotMatch(await k.getAttribute('aria-label'), /stalled/);
+  }},
   {name: 'm725 live read-only: the live Chat route note agrees with the controller (routes and providers as read), and the strip marks orphans', viewports: ['desktop'], needs: ['project'], fn: async t => {
     const get = async p => (await t.page.request.get(BASE + 'api/' + p)).json();
     await chat(t); const routes = await get('model-routes'); const note = await t.page.locator('[data-chat-route-note]').textContent();

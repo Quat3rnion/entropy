@@ -73,7 +73,8 @@
     focusCard = '';
   }
   const presence = $derived(runPresence(card, ui.runs, d?.attempts));
-  const stall = $derived(card?.status === 'running' ? stallOf(card.id, ui.stalled) : null);
+  const listed = $derived(card ? stallOf(card.id, ui.stalled) : null);
+  const stall = $derived(listed?.stopped || card?.status === 'running' ? listed : null);
   const all = $derived(cards());
   const checks = $derived(d?.checks ? d.checks.map(c => ({...c, state: checkState(c)})) : null);
   const failed = $derived(checks?.filter(c => c.state === 'failed').length ?? 0);
@@ -163,7 +164,10 @@
     {#if d?.errors?.length}<div class="note bad cluster between" role="alert" data-detail-errors><p>Some card details could not be read: {d.errors.join(' | ')}</p>
       <button type="button" class="btn small" disabled={retrying} onclick={retryDetail}>{retrying ? 'Retrying...' : 'Retry'}</button></div>{/if}
     {#if card}
-        {#if stall && bestOfActive}<p class="note warn" role="status" data-stalled-card><b>Best-of attempt stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. It will not retry automatically.</p>
+        {#if stall?.stopped}<div class="note warn" role="status" data-stopped-card><p><b>This card stopped, but the controller cannot prove that its worker ended.</b> Make sure that the worker ended, then release the card. The card keeps its status.</p>
+          <p class="wrap-any">Reason: {redactText(stall.reason)}{#if stall.last_seen}; last seen {relTime(stall.last_seen, ui.now)}{/if}</p>
+          <div class="cluster"><ConfirmButton small danger={false} label="Release attempt" confirmLabel="Confirm release" disabled={cardBusy} onconfirm={() => releaseCard(card.id, card.title)} /></div></div>
+        {:else if stall && bestOfActive}<p class="note warn" role="status" data-stalled-card><b>Best-of attempt stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. It will not retry automatically.</p>
         {:else if stall}<div class="note warn" role="status" data-stalled-card><p><b>Stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. Nothing works on this card, and it still takes a capacity slot. The controller does not release it by itself.</p>
           <div class="cluster"><ConfirmButton small danger={false} label="Release to ready" confirmLabel="Confirm release" disabled={cardBusy} onconfirm={() => releaseCard(card.id, card.title)} /></div></div>
         {:else if ui.stalled === null && presence.state === 'orphan'}<p class="note warn" role="status" data-orphan-card><b>No worker reports on this card.</b> The controller reserved {#if presence.attempt}attempt <code>{shortId(presence.attempt.id)}</code> {relTime(presence.attempt.reserved_at, ui.now)}{:else}an attempt{/if}, but no open run exists, so nothing works on it. It still takes a capacity slot. {ui.stalledAbsent ? 'This controller has no stalled-card endpoint, so it cannot release the card; pause or cancel it to free the slot.' : 'The stalled-card list could not be read.'}</p>

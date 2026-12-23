@@ -2,8 +2,9 @@
   import {reviewHistory} from '../lib/auto-review.js';
   import {ui} from '../lib/store.svelte.js';
 
-  let {card, events} = $props();
-  const history = $derived(reviewHistory(events, card.id));
+  let {card, review, events} = $props();
+  const current = $derived(card.status === 'review' && ui.settings?.auto_review_profile ? review?.attempt_id : '');
+  const history = $derived(reviewHistory(events, card.id, current));
   const knownSession = r => card.project_id === ui.project && ui.sessions?.some(s => s.id === r.session && s.project === card.project_id && s.profile_id === r.profile);
   function openSession(r) { if (knownSession(r)) { ui.session = r.session; ui.view = 'sessions'; } }
 </script>

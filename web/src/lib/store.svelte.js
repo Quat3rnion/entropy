@@ -545,7 +545,7 @@ export const createCard = fields => submit(async () => {
 const selectedTitle = () => ui.detail?.card?.title ?? cards().find(c => c.id === ui.selected)?.title ?? shortId(ui.selected);
 const reload = () => Promise.all([refreshBoard(), refreshDetail(), refreshCardList()]);
 
-// Release a stalled running card back to ready (POST /api/cards/:id/release). Only the operator does this; nothing calls it on a timer.
+// Release the attempt of a listed card (POST /api/cards/:id/release). A stalled running card goes to ready; a stopped card keeps its status. Only the operator does this; nothing calls it on a timer.
 // The controller answers with the card, which replaces the board row at once; the board, detail and stalled list are then read again.
 export const releaseCard = (id, title = '') => submit(async () => {
   const card = await post(`/cards/${enc(id)}/release`);
@@ -553,7 +553,7 @@ export const releaseCard = (id, title = '') => submit(async () => {
   if (ui.detail?.card?.id === card?.id) ui.detail = {...ui.detail, card: {...ui.detail.card, ...card}};
   await Promise.all([reload(), refreshStalled(), refreshRuns()]);
   return card;
-}, c => `Released "${c?.title ?? title}". It is now ${c?.status ?? 'updated'}.`, title, {key: `card:${id}`, label: 'Releasing card'});
+}, c => `Released "${c?.title ?? title}". Its status is ${c?.status ?? 'unknown'}.`, title, {key: `card:${id}`, label: 'Releasing card'});
 
 export const cardAction = action => submit(async () => {
   const r = await post(`/cards/${enc(ui.selected)}/${action}`);

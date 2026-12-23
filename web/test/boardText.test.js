@@ -79,6 +79,7 @@ test('cardStateText: hold, owner and blockers are spoken; unknown owners are not
   assert.match(cardStateText(held, {owner: 'unknown'}), /, owner unknown$/);
   assert.doesNotMatch(cardStateText(held, {owner: 'loading'}), /owner/);
   assert.match(cardStateText(held, {stalled: true, unread: 3, moving: true}), /, stalled, .*3 unread forge events, moving$/);
+  assert.match(cardStateText({...held, status: 'paused'}, {stalled: true, stopped: true}), /status paused, release needed,/);
   assert.equal(blockerText([]), '');
   assert.equal(blockerText(['A', 'B']), 'waits on 2 open dependencies: A, B');
   assert.equal(blockerText(['A', 'B', 'C', 'D', 'E']), 'waits on 5 open dependencies: A, B, C and 2 more');
@@ -128,4 +129,11 @@ test('eventSummary: the local branch after a merge, with a redacted and bounded 
   assert.ok(long.length <= 'Local branch left as it was: '.length + 240 && long.endsWith('…'));
   assert.doesNotMatch(long, /ghp_/);
   assert.match(base('base_kept', {}), /^\{"branch":"main"/, 'a missing reason is not invented');
+});
+
+test('eventSummary: an automatic review request that was not sent, with a reason only when one is recorded', () => {
+  const unsent = extra => eventSummary({kind: 'auto_review.unsent', detail: JSON.stringify({attempt_id: 'attempt-1', reviewer_session: 'ses-1', ...extra})});
+  assert.equal(unsent(), 'Automatic review request not sent');
+  assert.equal(unsent({reason: 'No connection. token=sk-abcdefghijklmnop'}), 'Automatic review request not sent: No connection. token=[redacted]');
+  assert.equal(eventLabel({kind: 'auto_review.unsent', detail: '{}'}), undefined);
 });

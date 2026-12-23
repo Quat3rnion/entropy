@@ -46,7 +46,7 @@
   // 2.06: the titles of the open dependencies, so the card can say what it waits on, not only how many.
   const blockers = c => c.dependencies.filter(d => !closesDependency(byId.get(d)?.status)).map(d => byId.get(d)?.title ?? `card ${shortId(d)}`);
   const openDeps = c => blockers(c).length;
-  const label = c => cardStateText(c, {owner: metaCell(ui.metaState, ui.meta, c.id, 'owner'), blockers: blockers(c), stalled: !!stallOf(c.id, ui.stalled), unread: c.forge_unread, moving: !!ui.moving[c.id]});
+  const label = c => cardStateText(c, {stopped: stallOf(c.id, ui.stalled)?.stopped === true, owner: metaCell(ui.metaState, ui.meta, c.id, 'owner'), blockers: blockers(c), stalled: !!stallOf(c.id, ui.stalled), unread: c.forge_unread, moving: !!ui.moving[c.id]});
   // The card in hand: dragged with the pointer or picked up with the keyboard. Columns show the likely result before the drop.
   const held = $derived(drag ?? (grab ? cards.find(c => c.id === grab.id) ?? null : null));
 

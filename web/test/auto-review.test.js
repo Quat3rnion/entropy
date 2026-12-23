@@ -50,3 +50,35 @@ test('an unreadable follow-up is reported and keeps the last readable one', () =
   assert.equal(history.unreadable, true);
   assert.deepEqual(history.rows[0].followup, stopped);
 });
+
+const claimed = (session, attempt_id = P) => event('auto_review.claimed', {attempt_id, candidate_revision: 'a'.repeat(40), reviewer_profile: 'audit', reviewer_session: session});
+const unsent = (session, extra = {}, attempt_id = P) => event('auto_review.unsent', {attempt_id, reviewer_session: session, ...extra});
+const current = (...events) => reviewHistory(events.flat(), 'card', P);
+
+test('a claim whose request was not sent is one honest row', () => {
+  const {rows, unreadable} = current(claimed('ses-1'), unsent('ses-1', {reason: 'No connection. API_TOKEN=test-fixture-token'}));
+  assert.equal(unreadable, false);
+  assert.deepEqual(rows.map(r => [r.label, r.session, r.reason]), [['Not sent. Automatic review tries again', 'ses-1', 'No connection. API_TOKEN=[redacted]']]);
+  assert.doesNotMatch(rows[0].detail, /unknown/);
+  assert.equal(current(claimed('ses-1'), unsent('ses-1')).rows[0].reason, '');
+  // Automatic review cannot claim an attempt that is not in review.
+  assert.deepEqual(read(claimed('ses-1'), unsent('ses-1')).rows.map(r => r.label), ['Not sent']);
+});
+
+test('repeated unsent requests of one attempt show the latest state only', () => {
+  const twice = [claimed('ses-1'), unsent('ses-1'), claimed('ses-2'), unsent('ses-2')];
+  assert.deepEqual(current(...twice).rows.map(r => r.session), ['ses-2']);
+  const third = current(...twice, claimed('ses-3')).rows;
+  assert.deepEqual(third.map(r => [r.label, r.session]), [['Claim recorded', 'ses-3']]);
+  const manual = {...claimed('ses-3'), kind: 'manual_review.claimed'};
+  assert.deepEqual(current(...twice, manual).rows.map(r => r.session), ['ses-3']);
+  assert.deepEqual(current(...twice, claimed('ses-9', 'attempt-2')).rows.map(r => r.attempt), ['attempt-2', P]);
+});
+
+test('an unsent event changes only its own open claim', () => {
+  assert.match(current(claimed('ses-1')).rows[0].detail, /activity is unknown/);
+  assert.equal(current(claimed('ses-1'), unsent('ses-2')).rows[0].label, 'Claim recorded');
+  assert.equal(current(finished(), unsent(`ses-${P}`)).rows[0].label, 'Rework pending');
+  assert.deepEqual(current(unsent('ses-1')), {rows: [], unreadable: false});
+  assert.equal(current(claimed('ses-1'), event('auto_review.unsent', '{}')).unreadable, true);
+});

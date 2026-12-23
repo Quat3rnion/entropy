@@ -105,7 +105,7 @@
   {#key ui.auth.principal?.id}
     <RunReview {card} {review} {publicationOwns} {events} />
   {/key}
-  <CardAutoReview {card} {events} />
+  <CardAutoReview {card} {review} {events} />
 
   <section class="stack tight" aria-label="Move">
     <div class="cluster"><h3>Move to a section</h3><InfoNote topic="moving to a section">Same as dragging the card on the Kanban board. The controller enforces the workflow and answers with the status it applied.</InfoNote></div>

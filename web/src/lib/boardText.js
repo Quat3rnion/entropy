@@ -41,6 +41,11 @@ const RETRY_CAUSE = {checks_failed: 'checks failed', turn_limit: 'turn limit'};
 const LOCAL_BRANCH = {fast_forwarded: 'Local branch moved to the merged commit', already_current: 'Local branch was already at the merged commit'};
 const BASE_REASON = {'publish.base_kept': 'Local branch left as it was', 'publish.base_fetch_failed': 'Merged branch could not be fetched'};
 const REASON_MAX = 240;
+// Redact first: a cut token would no longer match the redaction rules.
+function shortReason(value) {
+  const reason = redactText(value).replace(/\s+/g, ' ').trim();
+  return reason.length > REASON_MAX ? `${reason.slice(0, REASON_MAX - 1)}…` : reason;
+}
 const own = (map, key) => (typeof key === 'string' && Object.hasOwn(map, key) ? map[key] : undefined);
 function controllerEvent(kind, v) {
   if (!v || typeof v !== 'object') return undefined;
@@ -49,11 +54,10 @@ function controllerEvent(kind, v) {
     return cause && count(v.retry) && count(v.limit) ? `Automatic retry ${v.retry} (attempt limit ${v.limit}): ${cause}` : undefined;
   }
   if (kind === 'publish.base_updated') return own(LOCAL_BRANCH, v.local_branch);
+  const why = typeof v.reason === 'string' && v.reason.trim() ? shortReason(v.reason) : '';
+  if (kind === 'auto_review.unsent') return v.attempt_id ? `Automatic review request not sent${why ? `: ${why}` : ''}` : undefined;
   const label = own(BASE_REASON, kind);
-  if (!label || typeof v.reason !== 'string' || !v.reason.trim()) return undefined;
-  // Redact first: a cut token would no longer match the redaction rules.
-  const reason = redactText(v.reason).replace(/\s+/g, ' ').trim();
-  return `${label}: ${reason.length > REASON_MAX ? `${reason.slice(0, REASON_MAX - 1)}…` : reason}`;
+  return label && why ? `${label}: ${why}` : undefined;
 }
 
 /** The plain label of a controller event, or undefined. The card history shows a label in full and cuts other summaries. */
@@ -116,9 +120,9 @@ function ownerPhrase(owner) {
 }
 
 // 2.06: the accessible name of a kanban card. Hold, owner and blockers are words, so the state does not depend on color.
-export function cardStateText(card, {owner = '', blockers = [], stalled = false, unread = 0, moving = false} = {}) {
+export function cardStateText(card, {owner = '', blockers = [], stalled = false, stopped = false, unread = 0, moving = false} = {}) {
   const parts = [card.title, `status ${card.status}`];
-  if (stalled) parts.push('stalled');
+  if (stalled) parts.push(stopped ? 'release needed' : 'stalled');
   parts.push(`priority ${card.priority}`);
   if (card.auto_dispatch_hold && card.status === 'ready') parts.push('on hold: automatic dispatch skips it');
   const who = ownerPhrase(owner);

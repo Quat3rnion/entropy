@@ -113,6 +113,7 @@ module.exports = suite('auto-retry', [
       ['publish.base_updated', {...base, tip: 'a'.repeat(40), local_branch: 'fast_forwarded'}],
       ['publish.base_kept', {...base, reason: 'A card run is using the enrolled checkout.', new_cards_start_from: 'main'}],
       ['publish.base_fetch_failed', {...base, reason: 'remote refused token=sk-abcdefghijklmnop'}],
+      ['auto_review.unsent', {attempt_id: 'attempt-1', reviewer_session: 'ses-review-1'}],
       ['card.unblocked', 'ready'],
       ['auto_retry.unblocked', retry],
       ['auto_retry.unblocked', {...retry, retry_class: 'turn_limit', retry: 2}],
@@ -124,8 +125,9 @@ module.exports = suite('auto-retry', [
     const drawer = t.page.getByRole('complementary', {name: 'Card inspector'});
     // Only the last group is open.
     await drawer.locator('details.disclosure > summary', {hasText: 'Publication'}).click();
+    await drawer.locator('details.disclosure > summary', {hasText: /^Review/}).click();
     for (const text of ['Automatic retry 1 (attempt limit 3): checks failed', 'Automatic retry 2 (attempt limit 3): turn limit', 'Local branch moved to the merged commit',
-      'Local branch left as it was: A card run is using the enrolled checkout.', 'Merged branch could not be fetched: remote refused token=[redacted]'])
+      'Local branch left as it was: A card run is using the enrolled checkout.', 'Merged branch could not be fetched: remote refused token=[redacted]', 'Automatic review request not sent'])
     {
       const label = drawer.getByText(text, {exact: true});
       await label.waitFor({timeout: 3000});

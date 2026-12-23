@@ -705,7 +705,8 @@ export function runPresence(card, runs, attempts) {
 }
 
 // Stalled running cards (GET /api/projects/:id/stalled, M7.25): the controller lists running cards whose open attempt has no recent
-// heartbeat, with `reason` and `last_seen`. null when the list is not loaded or the card is not listed.
+// heartbeat, with `reason` and `last_seen`. A row with `stopped: true` is a paused, canceled or blocked card whose attempt is still open,
+// because the controller cannot prove that its worker ended. null when the list is not loaded or the card is not listed.
 export function stallOf(cardId, rows) {
   return Array.isArray(rows) ? rows.find(r => r?.card_id === cardId) ?? null : null;
 }

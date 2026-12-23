@@ -166,6 +166,34 @@ module.exports = suite('card-auto-review', [
       assert.deepEqual(run.calls, [{attempt_id: claim.attempt_id, candidate_revision: revision, publish_policy: 'auto_merge'}]);
     },
   })),
+  {name: 'Run review is available after an automatic review request was not sent', needs: ['cards'], viewports: ['desktop','mobile'], fn: async t => {
+    const second = {...claim, reviewer_session: 'ses-review-3'};
+    const unsent = ({attempt_id, reviewer_session}) => event('unsent', {attempt_id, reviewer_session});
+    const rows = [event('claimed', claim)];
+    const run = {calls: [], respond: r => json(r, {status: 'needs_operator', message: 'Review finished.'})};
+    const records = await open(t, rows, run);
+    const start = t.page.getByRole('button', {name: 'Run review', exact: true});
+    await records.getByText('Claim recorded', {exact: true}).waitFor();
+    assert.equal(await start.count(), 0, 'an open claim keeps Run review off');
+    rows.push(unsent(claim), event('claimed', second), unsent(second));
+    await start.waitFor({timeout: 12000});
+    assert.ok(await start.isEnabled());
+    const row = records.locator('details');
+    assert.equal(await row.count(), 1);
+    await row.locator('summary').getByText('Not sent. Automatic review tries again', {exact: true}).waitFor();
+    await row.locator('summary').press('Enter');
+    await row.getByText(second.reviewer_session, {exact: true}).waitFor();
+    assert.doesNotMatch(await records.innerText(), /unknown|Claim recorded/i);
+    assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await start.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await t.shot(`review-unsent-${t.vpName}.png`);
+    await start.press('Enter');
+    const panel = t.page.getByRole('region', {name: 'Run adversarial review'});
+    assert.doesNotMatch(await panel.innerText(), /billed|Previous review/i);
+    await panel.getByRole('button', {name: 'Confirm and apply verdict'}).press('Enter');
+    await panel.getByText('Review finished.', {exact: true}).waitFor();
+    assert.deepEqual(run.calls, [{attempt_id: claim.attempt_id, candidate_revision: revision, publish_policy: 'auto_merge'}]);
+  }},
   {name: 'operator review receipt shows the verdict and prevents a duplicate request', needs: ['cards'], fn: async t => {
     const run = {calls: []};
     const panel = await open(t, [{...finished('needs_operator', approval), kind: 'manual_review.finished'}], run);
