@@ -1133,6 +1133,33 @@ impl Controller {
                 }
             }
         }
+        self.report_stopped_cards()
+    }
+
+    /// A card that left Running can still have an open attempt, for example
+    /// when the controller stopped before the worker ended. Report each one,
+    /// so that the operator can release it. Nothing closes here.
+    fn report_stopped_cards(&self) -> Result<(), String> {
+        let err = |e: crate::board::BoardError| e.to_string();
+        for (card, attempt) in self.board.open_attempts().map_err(err)? {
+            // Recipes and best-of runs keep their own recovery rules.
+            if card.status == CardStatus::Running
+                || card.recipe.is_some()
+                || self.board.best_of_active(&card.id).map_err(err)?
+                || self
+                    .board
+                    .best_of_known(&card.id, &attempt.id)
+                    .map_err(err)?
+            {
+                continue;
+            }
+            if let Err(error) = self.report_left_open(
+                &attempt,
+                "The controller cannot prove that its worker stopped after a restart",
+            ) {
+                eprintln!("Could not report the attempt of card {}: {error}", card.id);
+            }
+        }
         Ok(())
     }
 

@@ -762,9 +762,10 @@ impl<'a> ManagedProcess<'a> {
             .seed_web_modules(actual_root)
             .map_err(ClaimError::Io)?;
         // Only a command that can leave changes in the shared tree adds to the
-        // quarantine.
+        // quarantine. Name the project before the command can change `.git`.
+        let project = snapshot::project_tag(&self.ws.root);
         if self.isolation != Isolation::IsolatedWorktree && !self.sandbox.read_only {
-            snapshot::admit(self.sandbox.state_dir.as_deref())?;
+            snapshot::admit(self.sandbox.state_dir.as_deref(), &project)?;
         }
         // An isolated worktree is never rewound, so it needs no originals.
         let state = self.sandbox.state_dir.as_deref();
@@ -847,7 +848,7 @@ impl<'a> ManagedProcess<'a> {
         let exit_status = child.output.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&child.output.stdout);
         let stderr = String::from_utf8_lossy(&child.output.stderr);
-        let mut quarantine = snapshot::Quarantine::new(state);
+        let mut quarantine = snapshot::Quarantine::new(state, &project);
         let shared = self.isolation != Isolation::IsolatedWorktree;
         let after = match std::fs::symlink_metadata(actual_root) {
             // A removed root has no files left: all of them are restored.

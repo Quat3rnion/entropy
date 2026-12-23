@@ -163,3 +163,42 @@ fn an_edit_between_two_commands_is_what_the_second_restores() {
     assert_eq!(project.read("notes.md"), "operator");
     assert_eq!(project.read("other.md"), "other");
 }
+
+/// A run of another project with one sparse file.
+fn other_run(state: &Path, name: &str, gib: u64) {
+    let run = state.join("command-quarantine").join(name);
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::File::create(run.join("data"))
+        .unwrap()
+        .set_len(gib * 1024 * 1024 * 1024)
+        .unwrap();
+}
+
+#[test]
+fn a_full_quarantine_of_one_project_does_not_stop_another() {
+    let project = DisposableRepo::new("quarantine-other-project");
+    let (_keep, state) = state_dir("quarantine-other-state");
+    other_run(&state, "0000000000000000-recent", 11);
+    let outcome = run(&project, &state, "true");
+    assert_eq!(outcome.exit_status, 0);
+}
+
+#[test]
+fn a_command_does_not_start_above_the_total_quarantine_limit() {
+    let project = DisposableRepo::new("quarantine-total-project");
+    let (_keep, state) = state_dir("quarantine-total-state");
+    for name in [
+        "0000000000000000-a",
+        "1111111111111111-b",
+        "old-without-project",
+    ] {
+        other_run(&state, name, 14);
+    }
+    let ws = Workspace::new(project.root.clone());
+    let error = ManagedProcess::new(&ws, "card", "owner")
+        .with_sandbox(sandbox(&state))
+        .run("sh", &["-c", "echo ran > ran"])
+        .expect_err("over the total limit");
+    assert!(error.to_string().contains("all projects"), "{error}");
+    assert!(!project.path("ran").exists());
+}

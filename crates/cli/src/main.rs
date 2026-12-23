@@ -577,7 +577,13 @@ fn main() {
         }
         Cmd::ProjectClone { dir, name, git_url } => {
             let controller = open(&dir, 1);
-            match harness::git_projects::clone(&controller.board, &name, &git_url) {
+            use std::io::IsTerminal;
+            let clone = if std::io::stdin().is_terminal() {
+                harness::git_projects::clone_in_terminal
+            } else {
+                harness::git_projects::clone
+            };
+            match clone(&controller.board, &name, &git_url) {
                 Ok(project) => println!("{}", serde_json::to_string(&project).unwrap_or_default()),
                 Err(err) => {
                     eprintln!("error: {err}");

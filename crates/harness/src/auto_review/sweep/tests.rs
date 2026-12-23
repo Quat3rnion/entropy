@@ -365,3 +365,49 @@ fn an_unsent_review_request_leaves_the_attempt_for_a_later_pass() {
     let sessions = c.sessions.list(None).unwrap();
     assert_eq!(sessions.iter().filter(|s| s.is_auto_review()).count(), 1);
 }
+
+#[test]
+fn a_review_with_changed_definitions_tells_the_operator() {
+    let (c, admission, reviewer, _, _repo) = verified_card();
+    let mut definition = c
+        .agents
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|definition| definition.name == "independent")
+        .unwrap();
+    definition.system_prompt = "Changed after the worker run.".into();
+    c.agents.upsert(&definition).unwrap();
+    c.sweep_auto_review().unwrap();
+    c.sweep_auto_review().unwrap();
+    assert!(reviewer.try_recv().unwrap().is_none());
+    let waits = c
+        .notifications
+        .list(false)
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.body.starts_with("Automatic review of a card waits"))
+        .count();
+    assert_eq!(waits, 1);
+    assert_eq!(
+        c.board.card(&admission.card_id).unwrap().status,
+        CardStatus::Review
+    );
+}
+
+#[test]
+fn an_unsent_review_waits_longer_after_each_try() {
+    let (c, admission, reviewer, _, _repo) = verified_card();
+    drop(reviewer);
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        c.sweep_auto_review().unwrap();
+        let mut delayed = delayed();
+        let until = delayed.get_mut(&admission.attempt_id).unwrap();
+        waits.push(until.saturating_duration_since(Instant::now()).as_secs());
+        // As if the wait passed.
+        *until = Instant::now();
+    }
+    assert!(waits[0] <= 300 && waits[1] > 500, "{waits:?}");
+    assert!(waits[4] > 3500 && waits[5] <= 3600, "{waits:?}");
+}

@@ -36,7 +36,6 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// A causal chain of peer wakes stops after this many hops.
 pub const MAX_PEER_HOPS: i64 = 4;
@@ -150,7 +149,7 @@ pub(crate) struct Outbox {
 impl Outbox {
     pub(crate) fn open(dir: &Path) -> Result<Self, String> {
         let conn = Connection::open(dir.join("messaging.db")).map_err(db)?;
-        conn.busy_timeout(Duration::from_secs(5)).map_err(db)?;
+        crate::messaging::configure(&conn)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS message_outbox (
                  message_id INTEGER NOT NULL,

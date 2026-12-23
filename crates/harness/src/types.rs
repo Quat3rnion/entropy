@@ -122,7 +122,7 @@ pub(crate) fn prepare_scratch_root(state: &Path, set_default: bool) -> Result<()
             .map_err(|err| format!("Cannot resolve the state directory: {err}"))?
             .join("scratch"),
     };
-    usable_directory(&root, own).map_err(|err| {
+    usable_directory(&root, own.then_some(state)).map_err(|err| {
         format!(
             "Cannot use the scratch directory {}: {err}. Make it writable, or set TMPDIR.",
             root.display()
@@ -144,11 +144,13 @@ pub(crate) fn prepare_scratch_root(state: &Path, set_default: bool) -> Result<()
     Ok(())
 }
 
-fn usable_directory(root: &Path, private: bool) -> std::io::Result<()> {
-    if private {
+/// `state` is the state directory of a scratch root that the controller owns.
+fn usable_directory(root: &Path, state: Option<&Path>) -> std::io::Result<()> {
+    if let Some(state) = state {
         match crate::owner_only::create_dir(root, false) {
             Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
-            _ => {}
+            Err(_) => {}
+            Ok(()) => give_to_owner(root, state)?,
         }
         #[cfg(unix)]
         {
@@ -161,6 +163,24 @@ fn usable_directory(root: &Path, private: bool) -> std::io::Result<()> {
     let probe = root.join(format!(".probe-{}", uuid::Uuid::new_v4()));
     std::fs::File::create_new(&probe)?;
     std::fs::remove_file(probe)
+}
+
+/// A command that runs as root on the state of another user gives a directory
+/// that it created to that user, so that the service can write it.
+#[cfg(unix)]
+fn give_to_owner(created: &Path, state: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{lchown, MetadataExt};
+    let owner = std::fs::metadata(state)?;
+    if std::fs::symlink_metadata(created)?.uid() == 0 && owner.uid() != 0 {
+        // Never follow a link that the owner of the state could put there.
+        lchown(created, Some(owner.uid()), Some(owner.gid()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn give_to_owner(_created: &Path, _state: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Whether an environment variable name says that its value is a secret.
@@ -184,4 +204,24 @@ pub fn file_revision(root: &Path, rel: &str) -> Result<Revision, ClaimError> {
     let bytes =
         std::fs::read(root.join(rel)).map_err(|e| ClaimError::Io(format!("read {rel}: {e}")))?;
     Ok(revision_of(&bytes))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    /// Run with `unshare --user --map-root-user --map-auto`, without `TMPDIR`.
+    #[test]
+    #[ignore = "needs root"]
+    fn root_gives_a_new_scratch_directory_to_the_owner_of_the_state() {
+        let base = std::env::var_os("ENTROPY_ROOT_TEST_DIR")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let state = base.join(format!("root-scratch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&state).unwrap();
+        std::os::unix::fs::chown(&state, Some(1), Some(1)).unwrap();
+        super::prepare_scratch_root(&state, false).unwrap();
+        let scratch = std::fs::metadata(state.join("scratch")).unwrap();
+        std::fs::remove_dir_all(&state).unwrap();
+        assert_eq!((scratch.uid(), scratch.gid()), (1, 1));
+    }
 }

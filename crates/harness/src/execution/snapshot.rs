@@ -65,10 +65,13 @@ const COPY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Quarantined content stays for this long.
 const QUARANTINE_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// A command does not start above this size of the quarantine. The oldest runs
-/// are removed to make room, but a run younger than a day stays. There is no
-/// limit during a command: a limit must never stop a rewind.
-const TOTAL_LIMIT: u64 = 10 * 1024 * 1024 * 1024;
+/// A command does not start when the quarantine of its project is above this
+/// size, or the quarantine of all projects is above the total. The total leaves
+/// room for four full projects and protects the disk of the state directory.
+/// The oldest runs are removed to make room, but a run younger than a day
+/// stays. There is no limit during a command: a limit must never stop a rewind.
+const PROJECT_LIMIT: u64 = 10 * 1024 * 1024 * 1024;
+const TOTAL_LIMIT: u64 = 4 * PROJECT_LIMIT;
 const PROTECTED_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Remove the entries of `parent` that are older than `age`.
@@ -246,6 +249,42 @@ impl FileState {
     }
 }
 
+/// Whether the kernel sets the change time of each write on the file system of
+/// `path`. FUSE, FAT and network file systems can keep or invent it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn keeps_change_time(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    // ext, XFS, Btrfs, tmpfs, ramfs, overlayfs, F2FS, ZFS and bcachefs.
+    const LOCAL: [u32; 9] = [
+        0xEF53,
+        0x5846_5342,
+        0x9123_683E,
+        0x0102_1994,
+        0x8584_58F6,
+        0x794C_7630,
+        0xF2F5_2010,
+        0x2FC1_2FC1,
+        0xCA45_1A4E,
+    ];
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: the path ends with NUL, and statfs fills the structure.
+    let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+    let done = unsafe { libc::statfs(path.as_ptr(), &mut found) } == 0;
+    done && LOCAL.contains(&(found.f_type as u32))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn keeps_change_time(_path: &Path) -> bool {
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    static OTHER_FILE_SYSTEM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn digest(path: &Path) -> std::io::Result<([u8; 32], u64)> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -356,6 +395,8 @@ pub(super) fn take(
     let mut files = HashMap::new();
     let mut modes = HashMap::new();
     let mut directories = vec![root.to_path_buf()];
+    // Asked once for each device below the root.
+    let mut change_times = HashMap::new();
     let after = originals.is_none() && previous.is_some();
     let relative = |path: &Path| {
         path.strip_prefix(root)
@@ -444,7 +485,14 @@ pub(super) fn take(
             let stamp = stamp(&metadata);
             let relative = relative(&path);
             let earlier = previous.and_then(|previous| previous.files.get(&relative));
-            let known = earlier.filter(|known| known.unchanged(stamp));
+            let trusted = stamp.is_some_and(|stamp| {
+                *change_times
+                    .entry(stamp.device)
+                    .or_insert_with(|| keeps_change_time(&path))
+            });
+            #[cfg(test)]
+            let trusted = trusted && !OTHER_FILE_SYSTEM.get();
+            let known = earlier.filter(|known| trusted && known.unchanged(stamp));
             let copy = match &originals {
                 Some((store, budget)) => {
                     bytes = bytes.saturating_add(metadata.len());
@@ -572,39 +620,88 @@ fn size(path: &Path) -> u64 {
     walk(path, &mut Default::default())
 }
 
+/// The Git directory that all checkouts of the workspace's repository share,
+/// or the workspace itself.
+fn repository(root: &Path) -> PathBuf {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // A workspace file must not make the read block or grow.
+    let line = |path: &Path| {
+        let small = std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() < 4096);
+        small.then(|| std::fs::read_to_string(path).ok()).flatten()
+    };
+    for dir in root.ancestors() {
+        let git = dir.join(".git");
+        if std::fs::symlink_metadata(&git).is_err() {
+            continue;
+        }
+        // In a linked worktree, `.git` names a directory, and `commondir`
+        // there names the shared one.
+        let shared = line(&git)
+            .and_then(|text| Some(dir.join(text.strip_prefix("gitdir:")?.trim())))
+            .map(|linked| match line(&linked.join("commondir")) {
+                Some(common) => linked.join(common.trim()),
+                None => linked,
+            })
+            .unwrap_or(git);
+        return shared.canonicalize().unwrap_or(shared);
+    }
+    root
+}
+
+/// The name part that marks the quarantine runs of one project.
+pub(super) fn project_tag(root: &Path) -> String {
+    let repository = repository(root);
+    crate::types::revision_of(repository.as_os_str().as_encoded_bytes())[..16].into()
+}
+
 /// Make room in the quarantine before a command starts, or refuse to start it.
-pub(super) fn admit(state: Option<&Path>) -> Result<(), ClaimError> {
+/// A run without a project in its name counts only for the total.
+pub(super) fn admit(state: Option<&Path>, project: &str) -> Result<(), ClaimError> {
     let parent = base(state).join("command-quarantine");
     if !std::fs::symlink_metadata(&parent).is_ok_and(|meta| meta.is_dir()) {
         return Ok(());
     }
-    let mut total = size(&parent);
-    if total <= TOTAL_LIMIT {
-        return Ok(());
-    }
-    let limit = SystemTime::now() - PROTECTED_AGE;
-    let mut old: Vec<_> = std::fs::read_dir(&parent)
+    let own_name = format!("{project}-");
+    let mut runs: Vec<_> = std::fs::read_dir(&parent)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| {
-            let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
-            (modified < limit).then(|| (modified, entry.path()))
+        .map(|entry| {
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or_else(|_| SystemTime::now());
+            let own = entry.file_name().to_string_lossy().starts_with(&own_name);
+            (modified, own, size(&entry.path()), entry.path())
         })
         .collect();
-    old.sort();
-    for (_, run) in old {
-        let freed = size(&run);
-        if super::remove_private_dir(&run).is_ok() {
-            total = total.saturating_sub(freed);
-        }
-        if total <= TOTAL_LIMIT {
-            return Ok(());
+    let sum = |own_only: bool| {
+        runs.iter()
+            .filter(|run| run.1 || !own_only)
+            .fold(0, |sum: u64, run| sum.saturating_add(run.2))
+    };
+    let (mut total, mut own) = (sum(false), sum(true));
+    let limit = SystemTime::now() - PROTECTED_AGE;
+    runs.sort();
+    for (modified, is_own, bytes, run) in runs {
+        let needed = total > TOTAL_LIMIT || (is_own && own > PROJECT_LIMIT);
+        if needed && modified < limit && super::remove_private_dir(&run).is_ok() {
+            total = total.saturating_sub(bytes);
+            if is_own {
+                own = own.saturating_sub(bytes);
+            }
         }
     }
+    let (content, maximum) = if own > PROJECT_LIMIT {
+        ("content of this project", PROJECT_LIMIT)
+    } else if total > TOTAL_LIMIT {
+        ("content of all projects", TOTAL_LIMIT)
+    } else {
+        return Ok(());
+    };
     Err(ClaimError::Io(format!(
-        "The command did not start: the command quarantine {} holds more than {TOTAL_LIMIT} \
-         bytes, and its content is less than a day old. Remove files there, then try again.",
+        "The command did not start: the command quarantine {} holds more than {maximum} bytes of \
+         {content}, and that content is less than a day old. Remove files there, then try again.",
         parent.display()
     )))
 }
@@ -621,10 +718,10 @@ pub(super) struct Quarantine {
 }
 
 impl Quarantine {
-    pub(super) fn new(state: Option<&Path>) -> Self {
+    pub(super) fn new(state: Option<&Path>, project: &str) -> Self {
         Self {
             base: base(state),
-            id: Uuid::new_v4().to_string(),
+            id: format!("{project}-{}", Uuid::new_v4()),
             kept: Vec::new(),
             copies: HashMap::new(),
         }

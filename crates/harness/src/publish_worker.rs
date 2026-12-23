@@ -336,6 +336,24 @@ impl Controller {
         self.board
             .save_publication(id, &row, disposition)
             .map_err(|e| e.to_string())?;
+        // A draft has no failure limit, so say once that it cannot be read.
+        if row.state == State::DraftOpen
+            && failures < MAX_TEMPORARY_FAILURES
+            && row.failures >= MAX_TEMPORARY_FAILURES
+        {
+            let reason = row.reason.as_deref().unwrap_or_default();
+            self.notifications.append(
+                crate::notifications::NotificationKind::Warning,
+                "Draft publication cannot be read",
+                &format!(
+                    "Entropy cannot read the draft of \"{}\" and will continue to try. Check the draft and the forge access. Last error: {}",
+                    card.title,
+                    crate::traces::TraceStore::redact(reason)
+                ),
+                Some(&card.id),
+                None,
+            )?;
+        }
         // The merge is durable now. This runs once: the row is no longer due.
         if row.state == State::Merged {
             if let (Some(dest), Some(commit)) = (&row.dest, &row.merge_commit) {

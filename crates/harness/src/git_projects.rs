@@ -1797,6 +1797,21 @@ pub fn locate_recording_origin(
 /// Clone an SSH remote into the controller state directory and bind it to a
 /// new project. A failure leaves no project and no checkout.
 pub fn clone(board: &Board, name: &str, url: &str) -> Result<Project, GitProjectError> {
+    clone_project(board, name, url, false)
+}
+
+/// Like [`clone`], for a command in a terminal: SSH can ask for a passphrase
+/// there, and the operator can stop the clone.
+pub fn clone_in_terminal(board: &Board, name: &str, url: &str) -> Result<Project, GitProjectError> {
+    clone_project(board, name, url, true)
+}
+
+fn clone_project(
+    board: &Board,
+    name: &str,
+    url: &str,
+    terminal: bool,
+) -> Result<Project, GitProjectError> {
     validate_ssh_url(url)?;
     if name.trim().is_empty() {
         return Err(GitProjectError::InvalidDirectory(
@@ -1806,12 +1821,17 @@ pub fn clone(board: &Board, name: &str, url: &str) -> Result<Project, GitProject
     let project = board
         .create_project(name)
         .map_err(|err| GitProjectError::Git(err.to_string()))?;
-    clone_into(board, &project.id, url).inspect_err(|_| {
+    clone_into(board, &project.id, url, terminal).inspect_err(|_| {
         let _ = board.delete_project(&project.id);
     })
 }
 
-fn clone_into(board: &Board, id: &str, url: &str) -> Result<Project, GitProjectError> {
+fn clone_into(
+    board: &Board,
+    id: &str,
+    url: &str,
+    terminal: bool,
+) -> Result<Project, GitProjectError> {
     let failed = |err: &dyn std::fmt::Display| GitProjectError::Git(err.to_string());
     // The board database is in the state directory.
     let database = board
@@ -1829,7 +1849,7 @@ fn clone_into(board: &Board, id: &str, url: &str) -> Result<Project, GitProjectE
         _ => {}
     }
     let root = projects.join(id);
-    clone_checkout(&root, url)
+    clone_checkout(&root, url, terminal)
         .and_then(|()| {
             let branch = default_branch(&root);
             board
@@ -1849,11 +1869,22 @@ fn clone_into(board: &Board, id: &str, url: &str) -> Result<Project, GitProjectE
 /// The HTTP request waits for the clone, so it has a time limit.
 const CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-fn clone_checkout(root: &Path, url: &str) -> Result<(), GitProjectError> {
+fn clone_checkout(root: &Path, url: &str, terminal: bool) -> Result<(), GitProjectError> {
     let mut command = std::process::Command::new("git");
     command
         .args(["clone", "--quiet", "--depth", "1", url])
         .arg(root);
+    if terminal {
+        // The same process group and terminal, so that a prompt can read.
+        let status = command
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|err| GitProjectError::Git(format!("git clone: {err}")))?;
+        return status
+            .success()
+            .then_some(())
+            .ok_or_else(|| GitProjectError::Git("git clone did not succeed".into()));
+    }
     let out = crate::experiments::process::bounded_output(command, 64 * 1024, CLONE_TIMEOUT)
         .map_err(|err| GitProjectError::Git(format!("git clone: {err}")))?;
     if !out.status.success() {

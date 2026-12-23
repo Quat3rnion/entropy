@@ -11,8 +11,23 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const SESSION_GOAL: &str = "Independent candidate review";
-/// The wait after a review request that did not reach the reviewer.
+/// The wait after a review request that did not reach the reviewer. It doubles
+/// with each further try of the attempt, up to the limit.
 const UNSENT_DELAY: Duration = Duration::from_secs(300);
+const UNSENT_DELAY_LIMIT: Duration = Duration::from_secs(3600);
+
+/// The unsent review requests of each attempt, and the wait after this one.
+fn unsent_delay(attempt: &str) -> Duration {
+    static TRIES: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+    let mut tries = TRIES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tries = tries.entry(attempt.to_owned()).or_default();
+    let delay = UNSENT_DELAY.saturating_mul(1 << (*tries).min(4));
+    *tries = tries.saturating_add(1);
+    delay.min(UNSENT_DELAY_LIMIT)
+}
 
 /// Attempts whose review request was not sent, with the next time to try.
 fn delayed() -> MutexGuard<'static, HashMap<String, Instant>> {
@@ -204,6 +219,18 @@ impl Controller {
                 .ok())
         })?;
         let Some(bindings) = bindings else {
+            // The guard also gives nothing when the definitions changed. Stay
+            // silent only when the admission itself moved on.
+            let current = self
+                .board
+                .autonomous_review_admission(&admission.card_id)
+                .map_err(display)?;
+            if current.as_ref() == Some(admission) {
+                self.review_waits(
+                    admission,
+                    "The reviewer or implementer settings changed after the run, or are not available.",
+                );
+            }
             return Ok(false);
         };
         let Some((profile, agent, fingerprint)) = bindings else {
@@ -327,7 +354,8 @@ impl Controller {
                 .release_unsent_review(&admission.card_id, &admission.attempt_id, &session.id)
                 .map_err(display)?
             {
-                delayed().insert(admission.attempt_id.clone(), Instant::now() + UNSENT_DELAY);
+                let delay = unsent_delay(&admission.attempt_id);
+                delayed().insert(admission.attempt_id.clone(), Instant::now() + delay);
                 self.review_waits(admission, &error.to_string());
                 return Ok(true);
             }

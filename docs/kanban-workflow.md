@@ -54,6 +54,16 @@ If the evidence is incomplete or unsafe to send, the result is unknown, or
 the limit is reached, the card stays open for the operator. The controller
 does not retry an unknown review.
 
+If the reviewer or implementer definition, profile or route changes after the
+run, the card stays in Review and you receive one notification. If the review
+request cannot reach the reviewer, the controller tries again after 5 minutes.
+The wait doubles after each try, up to 1 hour. A restart starts again at 5
+minutes.
+
+A draft pull request or merge request has no failure limit. If Entropy cannot
+read it about 30 times in sequence, you receive one warning, and Entropy
+continues to try.
+
 Reviewer sign-off does not replace a publication policy or a required forge
 check. For a patch-only project, an approved candidate can go directly to
 Done. For a forge-backed project, the existing publication workflow still
@@ -309,8 +319,16 @@ A background sweep that panics does not stop. You receive the notification
 interval.
 
 Recovery at start runs only when no other controller or CLI process has the
-state directory open. If one does, the controller prints one line that names
-`controller.lock`. Restart the controller after the other process exits.
+state directory open. The controller waits up to 5 seconds for it. If the
+process stays, the controller starts without recovery. It prints one line that
+names `controller.lock`, and you receive the notification "Startup recovery was
+skipped". Stop the other process, then restart the controller.
+
+A card that is not Running can have an open attempt, for example when you
+canceled the card and the controller stopped before the worker ended. At each
+start, the controller reports such an attempt one time with "Stopped card keeps
+an open attempt". It closes nothing. Make sure that the worker ended, then
+release the card. Recipe cards and best-of runs keep their own rules.
 
 ## Review and completion
 

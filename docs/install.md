@@ -12,7 +12,8 @@ PREFIX=/opt/entropy ENTROPY_STATE_DIR=/var/lib/entropy ./scripts/install.sh
 
 The script builds release binaries, installs `entropy`, `entropy-server` and
 `entropy-experiment-worker`, builds and installs the panel, creates the state directory, and writes a
-systemd unit. If the unit exists, the script keeps it. Put your settings, for
+systemd unit. If the unit exists, the script keeps it. If the kept unit starts
+a program outside `$PREFIX`, the script tells you what to change. Put your settings, for
 example `ENTROPY_REQUIRE_AUTH=1`, in `/etc/entropy/entropy.env`, one
 `NAME=value` on each line. The unit reads this file, and the script does not
 change it. A unit from release 0.4.2 or earlier does not read the file: add
@@ -345,6 +346,12 @@ controller to use shell, checks, browser, Docker or SSH tools.
 
 ## First start and project setup
 
+`entropy project-clone` in a terminal shows the SSH passphrase prompt. Without a
+terminal, the clone cannot ask and it stops after 10 minutes. A CLI command
+that runs as root gives a new `scratch/` directory to the owner of the state
+directory. Other files that such a command creates stay owned by root, so run
+CLI commands as the service account.
+
 The controller keeps worktrees and other scratch files in `scratch/` in the
 state directory, and cloned projects in `projects/`. `TMPDIR` replaces the
 `scratch/` directory. Do not set it to another directory in the state
@@ -368,10 +375,17 @@ These items can contain project data and secrets. The backup scripts include
 `command-quarantine/` and `command-recovery-*`, but not `command-originals/`.
 
 Before a command that can write the shared workspace starts, the controller
-checks the size of `command-quarantine/`. Above 10 GiB, it removes the oldest
-entries that are older than 24 hours. If the folder is still above 10 GiB, the
-command does not start and the error names the folder. There is no size limit
-while a command runs.
+checks the size of `command-quarantine/`. One project (one Git repository) has
+a limit of 10 GiB. All projects together have a limit of 40 GiB, which
+protects the disk when many projects are full. Above a limit, the controller
+removes the oldest entries that are older than 24 hours. If a limit is still
+exceeded, the command does not start and the error names the folder. Entries
+from an earlier release count only for the total. There is no size limit while
+a command runs, and a limit never stops the restore of a file.
+
+On FUSE, FAT, NTFS and network file systems (for example sshfs and exFAT), the
+controller cannot trust the file change time. There it reads each workspace
+file again before each command, which is slower.
 
 A restored file that had more than one hard link before the command becomes a
 separate file.
@@ -635,6 +649,8 @@ Chat and triage keep their existing retry policies.
 - Stop: `systemctl stop entropy`.
 - Roll back a release by reinstalling the previous binaries into `$PREFIX/bin`
   and restarting. State files are not rewritten by a binary rollback.
+- The message store `messaging.db` uses a write-ahead log. Release 0.5.0 opens
+  it without a change.
 - v0.4.2 and earlier cannot run a project in `projects/` or a card worktree in
   `scratch/` of the state directory. After a rollback to such a version, move
   the clone out of the state directory and import it again, or restore the

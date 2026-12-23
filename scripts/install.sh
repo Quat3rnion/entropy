@@ -93,6 +93,16 @@ fi
 write_unit() {
   if [ -e "$1" ]; then
     echo "service unit kept: $1"
+    local start
+    start="$(sed -n 's/^ExecStart=//p' "$1" | tail -n 1)"
+    case "$start " in
+      " " | "$PREFIX/bin/entropy-server "*) ;;
+      *)
+        echo "Note: the kept unit starts another program: $start"
+        echo "This install is in $PREFIX. To use it, set ExecStart=$PREFIX/bin/entropy-server in $1,"
+        echo "then run: systemctl daemon-reload && systemctl restart entropy"
+        ;;
+    esac
     return
   fi
   cat > "$1" <<UNIT

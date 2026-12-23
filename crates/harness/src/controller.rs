@@ -579,6 +579,15 @@ impl Controller {
             }
             controller.pricing.refresh_if_stale();
         }
+        if !quiet && !alone {
+            let _ = controller.notifications.append(
+                crate::notifications::NotificationKind::Warning,
+                "Startup recovery was skipped",
+                "Another process holds the state directory. Stopped work stays as it is. Stop that process, then restart the controller.",
+                None,
+                None,
+            );
+        }
         if alone {
             controller.state_lock.unlock().map_err(|e| e.to_string())?;
             controller
@@ -4462,11 +4471,16 @@ fn lock_state(dir: &Path, recover: bool) -> Result<(std::fs::File, bool), String
         .open(&path)
         .map_err(|e| e.to_string())?;
     if recover {
-        // A short retry covers a descriptor that a forking thread still holds.
-        for _ in 0..5 {
+        // The retry covers a command that ends soon, and a descriptor that a
+        // forking thread still holds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
             match file.try_lock() {
                 Ok(()) => return Ok((file, true)),
                 Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),

@@ -856,3 +856,31 @@ fn live_controller_publication() {
         }
     }
 }
+
+#[test]
+fn a_draft_that_cannot_be_read_sends_one_warning() {
+    let (f, forge) = Fixture::mocked(ForgeKind::GitHub);
+    let (card, _) = f.approve("draft_pr", "src/lib.rs", "= 7", "= 8");
+    f.step(1);
+    forge.remote.lock().unwrap().check = CheckState::Success;
+    f.step(10);
+    f.step(100);
+    assert_eq!(f.publication(&card)["state"], "draft_open");
+    forge.remote.lock().unwrap().status_outages = 1000;
+    for pass in 1..60 {
+        f.step(100 + pass * 600);
+    }
+    assert_eq!(f.publication(&card)["state"], "draft_open");
+    let warnings = f
+        .api
+        .controller
+        .notifications
+        .list(false)
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.title == "Draft publication cannot be read")
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].card_id.as_deref(), Some(card.as_str()));
+    assert!(warnings[0].body.contains("502"), "{}", warnings[0].body);
+}

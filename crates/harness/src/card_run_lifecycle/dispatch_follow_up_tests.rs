@@ -1805,3 +1805,30 @@ fn an_auto_retry_toggle_keeps_a_pending_review_admission_ready() {
         assert!(ready(), "on: {on}");
     }
 }
+
+#[test]
+fn a_stopped_card_without_a_report_gets_the_release_path_at_start() {
+    let f = Fixture::new();
+    let card = ready_card(&f.c, &f.project, "Stranded");
+    f.c.tick_external(&f.project).unwrap();
+    // As a controller that stopped before the worker ended leaves it.
+    f.c.board.cancel(&card).unwrap();
+    assert!(f
+        .c
+        .stalled_cards(&f.project, chrono::Duration::hours(1))
+        .unwrap()
+        .is_empty());
+    let c = reopen(reopen(f.c));
+    let listed = c
+        .stalled_cards(&f.project, chrono::Duration::hours(1))
+        .unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["card_id"], card.as_str());
+    assert_eq!(listed[0]["stopped"], true);
+    assert_eq!(notes(&c, &card, "Stopped card keeps an open attempt"), 1);
+    // Nothing closes without the operator.
+    assert!(c.board.attempts(&card).unwrap()[0].finished_at.is_none());
+    let released = c.release_card(&card).unwrap();
+    assert_eq!(released.status, CardStatus::Canceled);
+    assert!(c.board.attempts(&card).unwrap()[0].finished_at.is_some());
+}

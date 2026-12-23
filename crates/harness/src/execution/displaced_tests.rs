@@ -58,7 +58,11 @@ impl Fixture {
 
     /// An earlier quarantine run with one sparse file.
     fn old_run(&self, name: &str, size: u64, age_hours: u64) -> PathBuf {
-        let run = self.state.join("command-quarantine").join(name);
+        let project = super::snapshot::project_tag(&self.project.root);
+        let run = self
+            .state
+            .join("command-quarantine")
+            .join(format!("{project}-{name}"));
         std::fs::create_dir_all(&run).unwrap();
         std::fs::File::create(run.join("data"))
             .unwrap()

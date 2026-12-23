@@ -57,6 +57,21 @@ cmp -s "$unit" "$scratch/unit.before" && grep -q 'service unit kept' "$scratch/u
   exit 1
 }
 
+# A kept unit that starts another prefix gets a hint, and stays as it is.
+if grep -q 'starts another' "$scratch/upgrade"; then
+  echo 'Expected no hint for a unit of the same prefix.' >&2
+  exit 1
+fi
+ENTROPY_SKIP_SYSTEM=1 PREFIX="$scratch/moved" ENTROPY_STATE_DIR="$scratch/state" \
+  ENTROPY_UNIT_FILE="$unit" bash "$tree/scripts/install.sh" > "$scratch/moved.log"
+cmp -s "$unit" "$scratch/unit.before" &&
+  grep -q "starts another .*$scratch/prefix/bin/entropy-server" "$scratch/moved.log" &&
+  grep -qF "ExecStart=$scratch/moved/bin/entropy-server" "$scratch/moved.log" || {
+  echo 'Expected a hint about the unit that starts another prefix.' >&2
+  cat "$scratch/moved.log" >&2
+  exit 1
+}
+
 # A tree without a panel fails instead of installing silently without one.
 rm -rf "$tree/web/dist"
 if run_lane > "$scratch/reject" 2>&1; then

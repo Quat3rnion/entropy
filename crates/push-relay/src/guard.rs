@@ -7,7 +7,7 @@
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -128,6 +128,17 @@ fn request_line(line: &str) -> Option<(&str, &str)> {
     valid.then_some((method, target))
 }
 
+/// An address as a proxy writes it: with or without a port or brackets.
+fn address(value: &str) -> Option<IpAddr> {
+    let bare = value
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(value);
+    bare.parse()
+        .ok()
+        .or_else(|| value.parse::<SocketAddr>().ok().map(|a| a.ip()))
+}
+
 /// Parse a head without its final empty line.
 fn parse_head(head: &[u8], max_body: usize) -> Result<Head, Refusal> {
     let head = std::str::from_utf8(head).map_err(|_| BAD_REQUEST)?;
@@ -153,7 +164,7 @@ fn parse_head(head: &[u8], max_body: usize) -> Result<Head, Refusal> {
             length = Some(value.parse().unwrap_or(usize::MAX));
         } else if name.eq_ignore_ascii_case("x-forwarded-for") {
             let last = value.rsplit(',').next().unwrap_or(value);
-            forwarded = last.trim_matches([' ', '\t']).parse().ok();
+            forwarded = address(last.trim_matches([' ', '\t']));
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(("411 Length Required", "length_required"));
         } else if name.eq_ignore_ascii_case("expect") {
@@ -279,4 +290,26 @@ fn forward(
     client.write_all(&answer[..status_end])?;
     client.write_all(b"Connection: close\r\n")?;
     client.write_all(&answer[status_end..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forwarded_address_can_have_a_port() {
+        for (value, address) in [
+            ("198.51.100.7", "198.51.100.7"),
+            ("10.0.0.1, 198.51.100.7:52114", "198.51.100.7"),
+            ("[2001:db8::1]:443", "2001:db8::1"),
+            ("[2001:db8::1]", "2001:db8::1"),
+            ("2001:db8::1", "2001:db8::1"),
+        ] {
+            let head = format!("GET / HTTP/1.1\r\nX-Forwarded-For: {value}");
+            let Ok(head) = parse_head(head.as_bytes(), 0) else {
+                panic!("{value} was refused");
+            };
+            assert_eq!(head.forwarded, address.parse().ok(), "{value}");
+        }
+    }
 }

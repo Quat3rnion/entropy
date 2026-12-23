@@ -282,6 +282,13 @@ impl ListedMessage {
     }
 }
 
+/// Settings of each connection to the message store. A writer waits for a
+/// slow commit of another connection.
+pub(crate) fn configure(conn: &Connection) -> Result<(), String> {
+    conn.busy_timeout(Duration::from_secs(30)).map_err(db)?;
+    conn.pragma_update(None, "journal_mode", "WAL").map_err(db)
+}
+
 impl Messaging {
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db
@@ -312,7 +319,7 @@ impl Messaging {
     }
 
     fn init(conn: Connection, transfers: Option<PathBuf>) -> Result<Self, String> {
-        conn.busy_timeout(Duration::from_secs(5)).map_err(db)?;
+        configure(&conn)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS m4_workers (
                 project TEXT NOT NULL, name TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,
