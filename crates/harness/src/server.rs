@@ -2163,7 +2163,11 @@ impl Api {
         });
         for request in server.incoming_requests() {
             let api = Arc::clone(self);
-            std::thread::spawn(move || api.respond(request));
+            // Without a free thread, the request is dropped: the client gets
+            // an error, and the controller continues.
+            if let Err(err) = std::thread::Builder::new().spawn(move || api.respond(request)) {
+                eprintln!("a request was refused, no thread is available: {err}");
+            }
         }
         Ok(())
     }

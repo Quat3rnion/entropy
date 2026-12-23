@@ -21,10 +21,12 @@ impl Controller {
         Ok(())
     }
 
+    /// The key is not the project alone: the dispatch sweep has its own message
+    /// for it, and two messages under one key repeat for ever.
     fn report_triage_error(&self, project: &str, error: &str) {
         eprintln!("Automatic triage in project {project} failed: {error}");
         self.notify_project_once(
-            project,
+            &format!("triage:{project}"),
             &format!("Automatic triage in this project failed: {error}"),
         );
     }
@@ -71,7 +73,7 @@ impl Controller {
                 if released.map_err(|err| err.to_string())? {
                     if *error != PlanError::Busy {
                         self.notify_project_once(
-                            project_id,
+                            &format!("triage:{project_id}"),
                             &format!("Automatic triage in this project waits: {error}"),
                         );
                     }
@@ -548,6 +550,40 @@ mod tests {
             .iter()
             .filter(|e| e.kind == "auto_triage.failed")
             .count()
+    }
+
+    #[test]
+    fn triage_and_dispatch_each_tell_the_operator_once_why_they_wait() {
+        // No model is configured, so no request can start.
+        let c = Controller::open_fixture(&Controller::scratch("auto-triage-notes"), 1).unwrap();
+        let project = c.board.create_project("Intake").unwrap().id;
+        c.board
+            .set_project_settings(
+                &project,
+                &ProjectSettings {
+                    auto_triage: true,
+                    auto_dispatch: true,
+                    offline: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        c.board
+            .create_triage_card(&project, "Show total", "Show the count", 0)
+            .unwrap();
+        let c = std::sync::Arc::new(c);
+        for _ in 0..3 {
+            c.sweep_auto_triage().unwrap();
+            c.sweep_auto_work().unwrap();
+        }
+        let notes = c.notifications.list(false).unwrap();
+        for start in [
+            "Automatic triage in this project waits",
+            "Automatic dispatch skipped this project",
+        ] {
+            let found = notes.iter().filter(|n| n.body.starts_with(start)).count();
+            assert_eq!(found, 1, "{notes:?}");
+        }
     }
 
     #[test]

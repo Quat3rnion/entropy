@@ -312,6 +312,8 @@ impl Controller {
     /// Running cards with no live worker: the open attempt has no worker run,
     /// or the run's last heartbeat is older than `timeout`. This is a report
     /// only; the operator decides with `release_card`. Nothing is replayed.
+    /// A stopped card with an attempt that the controller left open is in the
+    /// list too, with `stopped`: it cannot run again before its release.
     pub fn stalled_cards(
         &self,
         project_id: &str,
@@ -350,11 +352,39 @@ impl Controller {
                 }
             }
         }
+        for (card, open) in self.board.open_attempts().map_err(|e| e.to_string())? {
+            if card.project_id == project_id && self.left_open(&card, &open)? {
+                out.push(json!({
+                    "card_id": card.id,
+                    "title": card.title,
+                    "attempt_id": open.id,
+                    "last_seen": open.reserved_at.to_rfc3339(),
+                    "reason": "the controller cannot prove that the stopped run ended",
+                    "stopped": true,
+                }));
+            }
+        }
         Ok(out)
     }
 
+    /// Whether this is the open attempt of a card that the operator stopped,
+    /// and the controller reported that it cannot close the attempt.
+    fn left_open(
+        &self,
+        card: &crate::board::Card,
+        attempt: &crate::board::Attempt,
+    ) -> Result<bool, String> {
+        Ok(card.status != CardStatus::Running
+            && attempt.finished_at.is_none()
+            && self
+                .board
+                .unresolved_attempt_reported(&card.id, &attempt.id)
+                .map_err(|e| e.to_string())?)
+    }
+
     /// Operator release of a running card: finish its open attempt and return
-    /// it to Ready so it frees its capacity slot. Refused unless running.
+    /// it to Ready so it frees its capacity slot. For a stopped card, close the
+    /// attempt that the controller left open and keep the status of the card.
     pub fn release_card(&self, card_id: &str) -> Result<crate::board::Card, String> {
         if self
             .board
@@ -364,13 +394,34 @@ impl Controller {
             return Err("Best-of attempts cannot be released to the single-run queue.".into());
         }
         let card = self.board.card(card_id).map_err(|e| e.to_string())?;
-        if card.status != CardStatus::Running {
-            return Err(format!(
-                "only a running card can be released; this card is {:?}",
-                card.status
-            ));
-        }
         let attempts = self.board.attempts(card_id).map_err(|e| e.to_string())?;
+        if card.status != CardStatus::Running {
+            let mut released = false;
+            for attempt in &attempts {
+                if self.left_open(&card, attempt)? {
+                    let session = self
+                        .board
+                        .run_session(&attempt.id)
+                        .map_err(|e| e.to_string())?;
+                    super::execute::dispatched_error(
+                        self,
+                        card_id,
+                        &attempt.id,
+                        session.as_deref(),
+                        "released by the operator".into(),
+                    )?;
+                    released = true;
+                }
+            }
+            if !released {
+                return Err(format!(
+                    "only a running card can be released; this card is {:?}",
+                    card.status
+                ));
+            }
+            self.resources.end_card(card_id)?;
+            return self.board.card(card_id).map_err(|e| e.to_string());
+        }
         for attempt in attempts.iter().filter(|a| a.finished_at.is_none()) {
             // Requeue and hold in one transaction: the sweep must not start
             // the card between the two writes.
@@ -906,7 +957,7 @@ impl Controller {
             (
                 "Stopped card keeps an open attempt",
                 format!(
-                    "\"{}\" stopped. {why}, so the attempt stays open and the card cannot run again. Inspect it.",
+                    "\"{}\" stopped. {why}, so the attempt stays open and the card cannot run again. Inspect it, then release the card.",
                     card.title
                 ),
             )

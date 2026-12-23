@@ -604,10 +604,29 @@ fn a_paused_unconfined_run_with_a_live_process_stays_open() {
     let f = fixture("settle-paused-live");
     f.sandbox_off();
     let card = f.card();
-    let _worker = Worker::in_directory(&f._repo.root);
+    let worker = Worker::in_directory(&f._repo.root);
     let _ = run_card(&f.c, &card, &paused_run(&f.c, &card));
     assert_eq!(f.open(&card).len(), 1, "a process can still write");
     assert_eq!(f.notes(&card, "Stopped card keeps an open attempt"), 1);
+
+    // The operator inspects the card and closes the attempt.
+    drop(worker);
+    let listed =
+        f.c.stalled_cards(&f.project, chrono::Duration::minutes(10))
+            .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["card_id"], card.as_str());
+    assert_eq!(listed[0]["stopped"], true);
+    operator(&f.c, &card, "release");
+    assert!(f.open(&card).is_empty());
+    assert_eq!(f.c.board.card(&card).unwrap().status, CardStatus::Paused);
+    assert!(
+        f.c.release_card(&card).is_err(),
+        "nothing is left to release"
+    );
+    operator(&f.c, &card, "resume");
+    let _ = run_card(&f.c, &card, &scripted(&f.c, |_| {}));
+    assert_eq!(f.c.board.attempts(&card).unwrap().len(), 2);
 }
 
 #[test]

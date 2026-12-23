@@ -41,8 +41,8 @@ The controller also checks where a request comes from. See
 | PATCH, DELETE | `/api/cards/:id/review/comments/:cid` | Set `resolved` to `true` or `false`. Only the author can edit `body` or delete the comment. |
 | POST | `/api/cards/:id/review/{request-changes,approve}` | Request changes with `{summary}`, or approve with `{note?}`. |
 | POST | `/api/cards/:id/auto-run` | Reserve, run and verify a card. Body `{max_attempts?}` (default 3, maximum 10). Returns the outcome and final card state. |
-| GET | `/api/projects/:id/stalled?minutes=` | Running cards without recent worker activity. Default age: 10 minutes; range: 0 to 1440. Returns rows with `card_id`, `title`, `attempt_id`, `last_seen` and `reason`. |
-| POST | `/api/cards/:id/release` | Finish the open attempt and free the slot of a Running card. Returns the card to Ready; does not start a new attempt. |
+| GET | `/api/projects/:id/stalled?minutes=` | Running cards without recent worker activity, and stopped cards with an attempt that the controller could not close (`stopped: true`). Default age: 10 minutes; range: 0 to 1440. Returns rows with `card_id`, `title`, `attempt_id`, `last_seen` and `reason`. |
+| POST | `/api/cards/:id/release` | Finish the open attempt and free the slot of a Running card. Returns the card to Ready; does not start a new attempt. For a stopped card, it closes the attempt that the controller left open and keeps the card status. |
 | POST | `/api/tick` | Start eligible cards and reconcile intents. To reserve work without starting controller agents, set `external_worker` to `true`. |
 | GET | `/api/board` | Full board state. |
 | GET, PUT, PATCH | `/api/projects/:id/settings` | Get or update project settings. Writes require the admin role when sign-in is on. See [Project formatter settings](#project-formatter-settings). |
