@@ -25,6 +25,12 @@
 //! capabilities expire, challenges are single use, and bindings that the
 //! transport reports as unregistered are pruned. Tokens and endpoints are
 //! encrypted with the external relay key, never kept in the clear.
+//!
+//! The source of a request is its peer address. Behind a reverse proxy every
+//! peer is the proxy, so set `ENTROPY_RELAY_TRUSTED_PROXY` to the IP address
+//! of the proxy (several addresses are separated by commas). The relay then
+//! takes the source from the last `X-Forwarded-For` address, which the proxy
+//! must add. Wake requests have a budget separate from all other requests.
 
 use std::collections::BTreeMap;
 

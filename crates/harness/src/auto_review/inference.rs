@@ -26,6 +26,10 @@ const MAX_GUIDANCE_BYTES: usize = 8 * 1024;
 const MAX_REVIEW_BYTES: usize = 64 * 1024;
 const MAX_PROVIDER_SECRET_BYTES: usize = 16 * 1024;
 
+/// The reviewer model was not reached, so the review can be tried later.
+pub(super) const NOT_CONNECTED: &str =
+    "Could not connect to the reviewer model. No request was sent.";
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum ReviewError {
     Busy,
@@ -420,9 +424,7 @@ impl AdmittedReview<'_> {
             Ok(reply) => reply,
             Err(error @ (ModelOnlyRequestError::NotSent | ModelOnlyRequestError::RetryDenied)) => {
                 return Err(match error {
-                    ModelOnlyRequestError::NotSent => ReviewError::Unavailable(
-                        "Could not connect to the reviewer model. No request was sent.",
-                    ),
+                    ModelOnlyRequestError::NotSent => ReviewError::Unavailable(NOT_CONNECTED),
                     _ => ReviewError::Stale,
                 });
             }

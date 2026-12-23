@@ -1119,3 +1119,103 @@ fn a_disconnect_during_the_lease_wait_releases_the_queue_place() {
     assert_eq!(proof["outcome"], "canceled", "{proof}");
     assert_eq!(proof["gpu_seconds"], 0, "{proof}");
 }
+
+#[test]
+fn a_disconnect_during_a_run_releases_the_leases_and_keeps_the_proof() {
+    let pid = std::process::id();
+    let base = Controller::scratch("fleet-lost");
+    private_dir(&base.join("worker").join("verifiers"));
+    let worker_root = base.join("worker");
+    let started = base.join("verifier-started");
+    let queue_log = base.join("queue-calls");
+    let proxy_path = base.join("proxy.sock");
+    let c = Controller::open_fixture(&Controller::scratch("fleelo"), 1).expect("controller");
+    let dir = c.dir.clone();
+    let queue = dir.join("logging-queue");
+    write_exec(
+        &queue,
+        &format!(
+            r#"#!/bin/sh
+echo "$1" >> {}
+case "$1" in
+  acquire|wait) echo '{{"status":"granted","ticket":{{"id":"t","state":"granted"}}}}' ;;
+esac
+exit 0
+"#,
+            queue_log.display()
+        ),
+    );
+    fleet::configure(
+        &c,
+        &json!({"queue_bin": queue.display().to_string(), "reconcile_probe_seconds": 5}),
+    )
+    .expect("configure");
+    let worker = format!("lost-out-{pid}");
+    let token = "lost-token-0123456789abcdef";
+    let verifier = "lost-verifier";
+    let path = worker_root.join("verifiers").join(verifier);
+    write_exec(
+        &path,
+        &format!(
+            "#!/bin/sh\necho run > {}\nexec sleep 60\n",
+            started.display()
+        ),
+    );
+    let digest = fleet::artifacts::sha256_hex(&std::fs::read(&path).expect("read verifier"));
+    fleet::register_worker(
+        &c,
+        &json!({"id": worker, "kind": "outbound", "token": token,
+            "verifiers": {verifier: digest}}),
+    )
+    .expect("register worker");
+    let _inbound = fleet::serve_inbound(&c).expect("inbound listener");
+    let listener_path = dir.join("experiments").join("fleet").join("inbound.sock");
+    let attempt = format!("lost-attempt-{pid}");
+    let job = job_json(&worker, verifier, &attempt);
+    let gate = dir
+        .join("experiments/fleet/attempts")
+        .join(&attempt)
+        .join("bundle/JOB.json");
+    let proxy = start_proxy(&proxy_path, &listener_path, &gate);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_entropy-experiment-worker"))
+        .args(["--transport", "outbound", "--endpoint"])
+        .arg(format!("unix:{}", proxy_path.display()))
+        .args(["--worker-id", &worker, "--root"])
+        .arg(&worker_root)
+        .arg("--queue")
+        .arg(&queue)
+        .args(["--heartbeat", "5"])
+        .env(fleet::worker::TOKEN_ENV, token)
+        .spawn()
+        .expect("spawn worker");
+    let watcher = {
+        let mut proxy = proxy.clone();
+        let started = started.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3000 {
+                if started.is_file() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            proxy.kill();
+        })
+    };
+    let dispatched = fleet::dispatch(&c, &job, &mut || Ok(()));
+    let _ = watcher.join();
+    child.wait().expect("wait worker");
+    assert!(dispatched.is_err(), "{dispatched:?}");
+
+    let calls = std::fs::read_to_string(&queue_log).expect("queue calls");
+    assert_eq!(
+        calls.lines().filter(|line| *line == "release").count(),
+        2,
+        "both leases are released: {calls}"
+    );
+    let proof: Value = serde_json::from_str(
+        &std::fs::read_to_string(worker_root.join(&attempt).join("state.json")).expect("state"),
+    )
+    .expect("state json");
+    assert_eq!(proof["phase"], json!("terminal"), "{proof}");
+    let _ = std::fs::remove_dir_all(&base);
+}

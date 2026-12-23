@@ -75,6 +75,9 @@ pub struct RelayConfig {
     /// endpoints (enroll, complete, revoke) servable during a wake flood.
     /// Overflowing wakes are shed as retryable, never queued or replayed.
     pub max_concurrent_wake_sends: usize,
+    /// Reverse proxies whose `X-Forwarded-For` header names the client. For
+    /// every other peer, the source is the peer address.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
 }
 
 impl Default for RelayConfig {
@@ -87,6 +90,7 @@ impl Default for RelayConfig {
             max_body_bytes: 8_192,
             rate_limit_state_cap: RATE_STATE_CAP,
             max_concurrent_wake_sends: 3,
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -966,6 +970,10 @@ impl RelayHttp {
         )
     }
 
+    pub(crate) fn trusted_proxies(&self) -> &[std::net::IpAddr] {
+        &self.config.trusted_proxies
+    }
+
     pub(crate) fn max_body_bytes(&self) -> usize {
         self.config.max_body_bytes
     }
@@ -987,7 +995,12 @@ impl RelayHttp {
         source: &str,
     ) -> std::io::Result<()> {
         let now = now_secs();
-        if let Err(retry_after) = self.rate.allow(source, now.max(0) as u64) {
+        // Wakes have their own budget: other traffic cannot use it up.
+        let key = match request.url().split('?').next() {
+            Some("/v1/wake") => format!("wake {source}"),
+            _ => source.to_string(),
+        };
+        if let Err(retry_after) = self.rate.allow(&key, now.max(0) as u64) {
             return respond_json(
                 request,
                 429,

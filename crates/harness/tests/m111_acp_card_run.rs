@@ -31,6 +31,8 @@ for line in sys.stdin:
   reply(i,{'configOptions':[selector]})
  elif method=='session/prompt':
   if SCENARIO in ('model','reject'): pathlib.Path('prompt-model.txt').write_text(selector['currentValue'])
+  if SCENARIO=='slow':
+   import time; time.sleep(4)
   try:
    pathlib.Path('agent-made.txt').write_text('created by the scripted card agent\n')
    if SCENARIO=='symlink': pathlib.Path('escaped').symlink_to('/etc/hostname')
@@ -507,4 +509,32 @@ fn acp_card_run_request_parsing_at_the_api_boundary() {
     drop(admin);
     drop(fx.controller);
     std::fs::remove_dir_all(&fx.state).unwrap();
+}
+
+#[test]
+fn acp_card_turn_is_not_cut_off_by_the_default_command_hold() {
+    let fx = fixture("slow", "slow");
+    let owner = fx
+        .controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let api = harness::server::Api::new(fx.controller.clone());
+    // A turn belongs to the card budget, not to the hold of one command.
+    let (status, body) = api.handle_with_auth(
+        "PUT",
+        "/api/resources/settings",
+        &json!({"quiet_enabled":true,"build_commands":["cargo"],"default_hold_seconds":1,
+            "max_hold_seconds":7200,"max_wait_seconds":600,"backfill_seconds":0})
+        .to_string(),
+        Some(&owner.token),
+    );
+    assert_eq!(status, 200, "{body}");
+    let card_id = card(&fx, "slow work");
+    let outcome = fx
+        .controller
+        .auto_run_card_with(&card_id, 3, Some(target(&fx, None)))
+        .unwrap();
+    assert_eq!(outcome.status, "review", "{outcome:?}");
 }

@@ -536,7 +536,16 @@ impl Workstation {
         if unknown {
             return Err(RESTORE_UNKNOWN.into());
         }
-        fs::remove_dir_all(stage).map_err(error)?;
+        if let Err(err) = remove_tree(&stage) {
+            // The result is settled. Move the old tree away so that it does
+            // not look like an unfinished restore.
+            let aside = self.dir.join(format!("discarded-{}", uuid::Uuid::new_v4()));
+            eprintln!(
+                "Could not remove an old workstation tree ({err}). It is kept at {}.",
+                aside.display()
+            );
+            fs::rename(&stage, aside).map_err(error)?;
+        }
         result
     }
 
@@ -865,7 +874,7 @@ fn replace_dir(
     let result = init(&staging).and_then(|()| {
         renameat_with(CWD, &staging, CWD, parent.join(name), RenameFlags::EXCHANGE).map_err(error)
     });
-    let _ = fs::remove_dir_all(staging);
+    let _ = remove_tree(&staging);
     result
 }
 
@@ -1017,9 +1026,29 @@ impl Drop for Run {
 }
 
 pub(crate) fn remove_run_dir(dir: &Path) {
-    // overlayfs sets its private work directory mode to 000.
-    let _ = fs::set_permissions(dir.join("work/work"), fs::Permissions::from_mode(0o700));
-    let _ = fs::remove_dir_all(dir);
+    let _ = remove_tree(dir);
+}
+
+/// Remove a tree that no process uses any more. Tools such as `go` leave
+/// read-only directories, and overlayfs sets its work directory to mode 000.
+fn remove_tree(dir: &Path) -> io::Result<()> {
+    fn open_up(dir: &Path) -> io::Result<()> {
+        let mode = dir.symlink_metadata()?.permissions().mode();
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            // A link reports its own type and is not followed.
+            if entry.file_type()?.is_dir() {
+                open_up(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    if dir.symlink_metadata()?.is_dir() {
+        // A failure shows in the removal.
+        let _ = open_up(dir);
+    }
+    fs::remove_dir_all(dir)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

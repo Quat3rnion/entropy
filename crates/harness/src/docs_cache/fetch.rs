@@ -200,7 +200,9 @@ impl Crawl {
                 continue;
             }
             // Skipped pages cost a request, so they count too.
-            if self.result.pages_fetched + self.result.pages_skipped >= self.limits.max_pages {
+            let requested =
+                self.result.pages_fetched + self.result.pages_unchanged + self.result.pages_skipped;
+            if requested >= self.limits.max_pages {
                 self.result.stopped = Some("stopped at max_pages".to_string());
                 break;
             }
@@ -285,6 +287,10 @@ impl Crawl {
                 ctx.store
                     .set_page_check(stored.id, CheckState::NotModified, Utc::now())
                     .map_err(|err| err.to_string())?;
+                // The stored body still names the pages below this one.
+                for link in extract_links(&stored.body, url) {
+                    self.enqueue(link, depth + 1);
+                }
             }
             ctx.effects
                 .complete(&key, "not-modified")

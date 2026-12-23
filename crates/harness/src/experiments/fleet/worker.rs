@@ -926,7 +926,10 @@ fn execute(
         ("gpu", "gpu", GPU_WAIT_CAP),
         ("build", "build-quiet", BUILD_WAIT_CAP),
     ];
-    let mut held: Vec<lease::Ticket> = vec![];
+    let mut held = Held {
+        queue: queue.as_ref(),
+        tickets: vec![],
+    };
     for (resource, label, wait_cap) in leases_to_take {
         let Some(queue) = &queue else {
             break;
@@ -943,7 +946,7 @@ fn execute(
             Ok(ticket) => {
                 // Held before the report, so that a failed send releases it.
                 let id = ticket.ticket.clone();
-                held.push(lease::Ticket {
+                held.tickets.push(lease::Ticket {
                     resource: label.into(),
                     ticket: ticket.ticket,
                 });
@@ -969,7 +972,7 @@ fn execute(
                         message: format!("the {label} lease failed: {err}"),
                     },
                 );
-                release_held(Some(queue), writer, &mut held, attempt);
+                release_held(Some(queue), writer, &mut held.tickets, attempt);
                 return Ok(EXIT_INTERNAL);
             }
         }
@@ -977,7 +980,7 @@ fn execute(
 
     // START inside the lease, immediately before dispatch.
     if stop() {
-        release_held(queue.as_ref(), writer, &mut held, attempt);
+        release_held(queue.as_ref(), writer, &mut held.tickets, attempt);
         let canceled = flags.canceled.load(Ordering::SeqCst);
         if !canceled && !flags.disconnected.load(Ordering::SeqCst) {
             let _ = send(
@@ -1061,7 +1064,7 @@ fn execute(
     }
     // The wait for a lease can be long: look at the file again before it runs.
     if let Err(message) = bind_verifier(&verifiers, verifier, digest) {
-        release_held(queue.as_ref(), writer, &mut held, attempt);
+        release_held(queue.as_ref(), writer, &mut held.tickets, attempt);
         let _ = send(
             writer,
             &Msg::Fault {
@@ -1190,19 +1193,21 @@ fn execute(
     let end = epoch();
     // Snapshot the control state right after the job ended: the handoff
     // must not depend on a race with the controller closing the channel.
-    let disconnected = flags.disconnected.load(Ordering::SeqCst);
+    let mut disconnected = flags.disconnected.load(Ordering::SeqCst);
     let canceled = flags.canceled.load(Ordering::SeqCst);
     let timed_out = flags.timed_out.load(Ordering::SeqCst) || (deadline > 0 && end > deadline);
     state.end_epoch = Some(end);
     state.updated_at = end;
     state.save(&options.root)?;
-    send(
+    // A lost controller must not stop the lease release or the terminal proof.
+    disconnected |= send(
         writer,
         &Msg::End {
             attempt: attempt.into(),
             epoch: end,
         },
-    )?;
+    )
+    .is_err();
 
     // Outcome classification: timeout and cancel win over the exit code.
     let exit_code = match &status {
@@ -1215,7 +1220,7 @@ fn execute(
                     message: format!("verifier wait failed: {err}"),
                 },
             );
-            release_held(queue.as_ref(), writer, &mut held, attempt);
+            release_held(queue.as_ref(), writer, &mut held.tickets, attempt);
             return Ok(EXIT_INTERNAL);
         }
     };
@@ -1227,13 +1232,14 @@ fn execute(
 
     // Release the leases in reverse order before the handoff; record them.
     let lease_records: Vec<LeaseRef> = held
+        .tickets
         .iter()
         .map(|t| LeaseRef {
             resource: t.resource.clone(),
             ticket: t.ticket.clone(),
         })
         .collect();
-    release_held(queue.as_ref(), writer, &mut held, attempt);
+    release_held(queue.as_ref(), writer, &mut held.tickets, attempt);
 
     // Classify the outcome from what actually happened: the measurement's
     // truth is recorded even when the handoff cannot be delivered.
@@ -1441,6 +1447,23 @@ fn status_signal(status: &std::process::ExitStatus) -> i32 {
 #[cfg(not(unix))]
 fn status_signal(_status: &std::process::ExitStatus) -> i32 {
     1
+}
+
+/// The lease tickets of one run. A ticket that is still held when the run ends,
+/// on any path, is released.
+struct Held<'a> {
+    queue: Option<&'a QueueLease>,
+    tickets: Vec<lease::Ticket>,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        while let Some(ticket) = self.tickets.pop() {
+            if let Some(queue) = self.queue {
+                let _ = queue.release(&ticket);
+            }
+        }
+    }
 }
 
 fn release_held(

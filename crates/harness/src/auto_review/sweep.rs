@@ -1,14 +1,27 @@
 //! Review one verified autonomous attempt per pass.
 
-use super::inference::{PreparedReview, ReviewError};
+use super::inference::{PreparedReview, ReviewError, NOT_CONNECTED};
 use super::protocol::ReviewInput;
 use crate::board::review::automation::{Admission, Preflight, StopReason};
 use crate::board::CardStatus;
 use crate::controller::Controller;
 use crate::sessions::SessionStatus;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 const SESSION_GOAL: &str = "Independent candidate review";
+/// The wait after a review request that did not reach the reviewer.
+const UNSENT_DELAY: Duration = Duration::from_secs(300);
+
+/// Attempts whose review request was not sent, with the next time to try.
+fn delayed() -> MutexGuard<'static, HashMap<String, Instant>> {
+    static DELAYED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    DELAYED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// One recovering review per project, independent of the provider permit.
 struct BackgroundReviewGuard {
@@ -175,6 +188,12 @@ impl Controller {
         admission: &Admission,
         input: &ReviewInput,
     ) -> Result<bool, String> {
+        if delayed()
+            .get(&admission.attempt_id)
+            .is_some_and(|until| Instant::now() < *until)
+        {
+            return Ok(false);
+        }
         let bindings = self.with_current_autonomous_review_worker(admission, || {
             let settings = self
                 .board
@@ -184,8 +203,11 @@ impl Controller {
                 .bound_auto_review_identity(&admission.project_id, &settings)
                 .ok())
         })?;
-        let Some((profile, agent, fingerprint)) = bindings.flatten() else {
-            self.stop_unavailable_review(admission, StopReason::ReviewerUnavailable)?;
+        let Some(bindings) = bindings else {
+            return Ok(false);
+        };
+        let Some((profile, agent, fingerprint)) = bindings else {
+            self.review_waits(admission, "The configured reviewer could not be loaded.");
             return Ok(false);
         };
         if fingerprint != admission.reviewer.fingerprint {
@@ -194,13 +216,14 @@ impl Controller {
         }
         let prepared = match PreparedReview::prepare(self, admission, &profile, &agent, input) {
             Ok(prepared) => prepared,
-            Err(ReviewError::Busy) => return Ok(false),
+            Err(ReviewError::Busy | ReviewError::Stale) => return Ok(false),
+            Err(ReviewError::SensitiveEvidence) => {
+                self.stop_unavailable_review(admission, StopReason::SensitiveEvidence)?;
+                return Ok(false);
+            }
+            // Nothing was sent. A later pass or Run review can do the review.
             Err(error) => {
-                let reason = match error {
-                    ReviewError::SensitiveEvidence => StopReason::SensitiveEvidence,
-                    _ => StopReason::ReviewerUnavailable,
-                };
-                self.stop_unavailable_review(admission, reason)?;
+                self.review_waits(admission, &error.to_string());
                 return Ok(false);
             }
         };
@@ -275,10 +298,17 @@ impl Controller {
                 .auto_review_claim_is_current(&claim)
                 .map_err(display)
         });
+        let mut unsent = false;
         let result = match current {
-            Ok(Some(true)) => prepared
-                .admit(self, &claim, &session)
-                .and_then(|request| request.run()),
+            Ok(Some(true)) => match prepared.admit(self, &claim, &session) {
+                Ok(request) => request.run().inspect_err(|error| {
+                    unsent = *error == ReviewError::Unavailable(NOT_CONNECTED);
+                }),
+                Err(error) => {
+                    unsent = true;
+                    Err(error)
+                }
+            },
             _ => Err(ReviewError::Stale),
         };
         let status = match &result {
@@ -290,6 +320,17 @@ impl Controller {
         if let Err(error) = self.sessions.set_status(&session.id, status) {
             self.board.abandon_auto_review(claim).map_err(display)?;
             return Err(error.to_string());
+        }
+        if let (true, Err(error)) = (unsent, &result) {
+            if self
+                .board
+                .release_unsent_review(&admission.card_id, &admission.attempt_id, &session.id)
+                .map_err(display)?
+            {
+                delayed().insert(admission.attempt_id.clone(), Instant::now() + UNSENT_DELAY);
+                self.review_waits(admission, &error.to_string());
+                return Ok(true);
+            }
         }
         let Ok(verdict) = result else {
             self.board
@@ -317,6 +358,13 @@ impl Controller {
             self.board.abandon_auto_review(claim).map_err(display)?;
         }
         applied.map(|_| true)
+    }
+
+    fn review_waits(&self, admission: &Admission, cause: &str) {
+        self.notify_project_once(
+            &format!("review:{}", admission.card_id),
+            &format!("Automatic review of a card waits: {cause} You can also select Run review."),
+        );
     }
 
     fn stop_unavailable_review(

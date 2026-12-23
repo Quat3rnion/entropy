@@ -660,8 +660,8 @@ fn already_recorded(db: &Connection, attempt: &str) -> Result<bool, BoardError> 
     .map_err(board_io)
 }
 
-// A sensitive-evidence stop occurred before any model request. Only an
-// explicit review may recheck it. Only a terminal, verdict-free failure
+// A stop for sensitive evidence or an unavailable reviewer occurred before
+// any model request. Only an explicit review may recheck it. Only a terminal, verdict-free failure
 // can be replaced, and only by naming that exact session.
 fn review_consumed(
     db: &Connection,
@@ -696,7 +696,7 @@ fn review_consumed(
          OR (EXISTS(SELECT 1 FROM auto_review_stops WHERE attempt_id=?1)
              AND NOT EXISTS(SELECT 1 FROM events WHERE card_id=?2 AND kind='auto_review.stopped'
                 AND json_extract(detail,'$.attempt_id')=?1 AND json_extract(detail,'$.candidate_revision')=?3
-                AND json_extract(detail,'$.reason_code')='sensitive_evidence'))",
+                AND json_extract(detail,'$.reason_code') IN ('sensitive_evidence','reviewer_unavailable')))",
         params![admission.attempt_id, admission.card_id, admission.candidate_revision],
         |row| row.get(0),
     ).map_err(board_io)

@@ -211,7 +211,8 @@ impl AcpAgentRegistry {
 pub struct AcpTimeouts {
     /// `initialize` and `session/new` must complete within this.
     pub initialize: Duration,
-    /// The whole `session/prompt` turn must complete within this. Keep the
+    /// The whole `session/prompt` turn must complete within this. Card runs
+    /// and chat turns derive it from their time budget (`turn_limits`). Keep the
     /// approval timeout below this so a pending approval cannot outlive the
     /// turn it belongs to.
     pub prompt: Duration,
@@ -228,6 +229,37 @@ impl Default for AcpTimeouts {
             approval: Duration::from_secs(45),
         }
     }
+}
+
+/// The time limit of one prompt turn and the hold of its build slot, in
+/// seconds. `budget` is the time left of the card or chat time budget. Without
+/// a time budget, the longest hold of the resource settings applies (default
+/// two hours). That hold also caps a longer budget.
+pub(crate) fn turn_limits(
+    resources: &crate::resource_guard::Store,
+    budget: Option<Duration>,
+) -> Result<(AcpTimeouts, u64), String> {
+    let snapshot = serde_json::to_value(resources.snapshot()?).map_err(|e| e.to_string())?;
+    let max = snapshot["settings"]["max_hold_seconds"]
+        .as_u64()
+        .ok_or("The resource settings have no longest hold.")?;
+    Ok(limits_within(max, budget))
+}
+
+fn limits_within(max: u64, budget: Option<Duration>) -> (AcpTimeouts, u64) {
+    // The margin lets the budget watchdog report its own reason first.
+    let prompt = budget
+        .map_or(Duration::from_secs(max), |left| {
+            left.saturating_add(Duration::from_secs(5))
+        })
+        .min(Duration::from_secs(max));
+    // The hold also covers the agent start before the prompt.
+    let hold = prompt.as_secs().saturating_add(120).min(max);
+    let timeouts = AcpTimeouts {
+        prompt,
+        ..Default::default()
+    };
+    (timeouts, hold)
 }
 
 /// Git state of the checkout attributed to one turn.
@@ -521,9 +553,14 @@ impl crate::controller::Controller {
         let cancel = crate::subagents::Cancellation::new(&self.sessions, &id);
         // External harnesses can launch heavy tools without telling us which command runs.
         // Reserve a build slot for the entire process instead of guessing from the launcher.
+        let minutes = sandbox.settings.max_minutes.filter(|minutes| *minutes > 0);
+        let (timeouts, hold) = turn_limits(
+            &self.resources,
+            minutes.map(|minutes| Duration::from_secs(u64::from(minutes) * 60)),
+        )?;
         sandbox.resources = Some(
             crate::resource_guard::Scope::new(self.resources.clone(), &id, Some(&id), None)
-                .explicit("build", false, None)
+                .explicit("build", false, Some(hold))
                 .cancellation(Some(&cancel)),
         );
         active.insert(root.clone());
@@ -543,7 +580,7 @@ impl crate::controller::Controller {
                 &root,
                 &input.prompt,
                 input.model_id.clone(),
-                &AcpTimeouts::default(),
+                &timeouts,
                 None,
                 Some(BoundTurn {
                     session,
@@ -2194,4 +2231,20 @@ fn changed_files(status: &str) -> Vec<String> {
         }
     }
     files.into_iter().collect()
+}
+
+#[cfg(test)]
+mod turn_limit_tests {
+    use super::*;
+
+    #[test]
+    fn the_prompt_limit_follows_the_budget_and_the_longest_hold() {
+        let limits = |budget: Option<u64>| {
+            let (timeouts, hold) = limits_within(7200, budget.map(Duration::from_secs));
+            (timeouts.prompt.as_secs(), hold)
+        };
+        assert_eq!(limits(None), (7200, 7200));
+        assert_eq!(limits(Some(1800)), (1805, 1925));
+        assert_eq!(limits(Some(86_400)), (7200, 7200));
+    }
 }

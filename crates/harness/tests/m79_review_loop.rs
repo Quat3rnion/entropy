@@ -450,3 +450,40 @@ fn auto_rework_goes_ready_and_only_consecutive_run_failures_trip_the_breaker() {
     let failure = controller.auto_run_card(&f.card, 2).unwrap();
     assert_eq!(failure.status, "failed", "{failure:?}");
 }
+
+#[test]
+fn contract_checks_show_the_results_of_the_current_candidate() {
+    let f = Fixture::new();
+    let checks = || {
+        let (status, body) = f.api.handle("GET", &format!("/api/checks/{}", f.card), "");
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Vec<Value>>(&body).unwrap()
+    };
+    let verify = |rows: &[Value], revision: &Value| {
+        let row = rows.iter().find(|row| row["name"] == "regression");
+        let row = row.unwrap_or_else(|| panic!("no regression result: {rows:?}"));
+        assert_eq!(row["passed"], true);
+        assert!(
+            rows.iter().all(|row| &row["revision"] == revision),
+            "{rows:?}"
+        );
+    };
+    f.run(7, 70);
+    let first = f.review()["checks"]["candidate_revision"].clone();
+    verify(&checks(), &first);
+    let (status, body) = f.request(
+        "POST",
+        "request-changes",
+        json!({"summary":"Use 71."}),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    f.api.controller.board.promote_ready(&f.project).unwrap();
+    f.run(70, 71);
+    let second = f.review()["checks"]["candidate_revision"].clone();
+    assert_ne!(first, second);
+    verify(&checks(), &second);
+    let (status, body) = f.request("POST", "approve", json!({}), None);
+    assert_eq!(status, 200, "{body}");
+    verify(&checks(), &second);
+}

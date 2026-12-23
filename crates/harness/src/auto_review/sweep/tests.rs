@@ -322,3 +322,46 @@ fn respond(server: &Server, message: Value) -> Value {
         .unwrap();
     serde_json::from_str(&body).unwrap()
 }
+
+#[test]
+fn a_paused_reviewer_waits_and_reviews_after_resume() {
+    let (c, admission, reviewer, provider, _repo) = verified_card();
+    c.gate.set_limit(&provider, Some(0)).unwrap();
+    c.sweep_auto_review().unwrap();
+    assert!(matches!(
+        c.board.preflight_auto_review(&admission).unwrap(),
+        Preflight::Ready(_)
+    ));
+
+    c.gate.set_limit(&provider, Some(1)).unwrap();
+    std::thread::scope(|scope| {
+        let model = scope.spawn(|| {
+            respond(
+                &reviewer,
+                json!({"role":"assistant","content":
+                    r#"{"decision":"approve","rationale":"Verified.","findings":[]}"#}),
+            )
+        });
+        c.sweep_auto_review().unwrap();
+        model.join().unwrap();
+    });
+    assert_eq!(
+        c.board.card(&admission.card_id).unwrap().status,
+        CardStatus::Done
+    );
+}
+
+#[test]
+fn an_unsent_review_request_leaves_the_attempt_for_a_later_pass() {
+    let (c, admission, reviewer, _, _repo) = verified_card();
+    drop(reviewer);
+    c.sweep_auto_review().unwrap();
+    assert!(matches!(
+        c.board.preflight_auto_review(&admission).unwrap(),
+        Preflight::Ready(_)
+    ));
+    // The next pass does not try again at once.
+    c.sweep_auto_review().unwrap();
+    let sessions = c.sessions.list(None).unwrap();
+    assert_eq!(sessions.iter().filter(|s| s.is_auto_review()).count(), 1);
+}

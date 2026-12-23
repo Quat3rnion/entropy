@@ -43,7 +43,14 @@ fn main() -> Result<(), String> {
     };
     let database = required_path("ENTROPY_RELAY_DB")?;
     let store = Store::open(&database, &key).map_err(|_| "Cannot open relay database.")?;
-    let relay = RelayHttp::with_transports(store, fcm, push, RelayConfig::default());
+    let mut config = RelayConfig::default();
+    if let Some(list) = env::var_os("ENTROPY_RELAY_TRUSTED_PROXY") {
+        config.trusted_proxies = list
+            .to_str()
+            .and_then(|list| list.split(',').map(|ip| ip.trim().parse().ok()).collect())
+            .ok_or("Set ENTROPY_RELAY_TRUSTED_PROXY to IP addresses, separated by commas.")?;
+    }
+    let relay = RelayHttp::with_transports(store, fcm, push, config);
     serve(address, relay, database)
 }
 

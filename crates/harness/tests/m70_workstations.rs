@@ -569,3 +569,44 @@ fn parallel_card_runs_merge_disjoint_installs_and_preserve_the_first_conflicting
         "{rows}"
     );
 }
+
+#[test]
+fn restore_and_reset_remove_trees_with_read_only_directories() {
+    use serde_json::{json, Value};
+    let f = fixture::TerminalFixture::new();
+    assert!(f
+        .shell("mkdir -p \"$HOME/ro/inner\" && echo kept > \"$HOME/ro/inner/file\" && chmod -R a-w \"$HOME/ro\"")
+        .starts_with("exit 0 "));
+    let api = harness::server::Api::new(f.controller.clone());
+    let project = f.ctx.services.project.as_deref().unwrap();
+    let route = format!("/api/workstations/{project}/worker");
+    let owner = f
+        .controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let call =
+        |path: &str, body: &str| api.handle_with_auth("POST", path, body, Some(&owner.token));
+    let (status, body) = call(&format!("{route}/snapshot"), "{}");
+    assert_eq!(status, 200, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"].clone();
+    let request = json!({"id":id,"request_id":uuid::Uuid::new_v4()}).to_string();
+    let (status, body) = call(&format!("{route}/snapshots/restore"), &request);
+    assert_eq!(status, 200, "{body}");
+    assert!(f.shell("cat \"$HOME/ro/inner/file\"").contains("\nkept\n"));
+    let (status, body) = call(&format!("{route}/reset"), r#"{"part":"home"}"#);
+    assert_eq!(status, 200, "{body}");
+    let station = std::fs::read_dir(f.controller.dir.join("workstations").join(project))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let left: Vec<_> = std::fs::read_dir(station)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("reset-") || name.starts_with("restore-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

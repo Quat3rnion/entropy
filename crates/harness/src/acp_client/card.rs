@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{AcpAgentRecord, AcpTimeouts, TurnOutcome};
+use super::{AcpAgentRecord, TurnOutcome};
 use crate::attribution::Delta;
 use crate::board::Card;
 use crate::chat_model::ChatEvent;
@@ -183,6 +183,10 @@ pub(crate) fn run_acp_phase(
     sandbox.assert_root(checkout)?;
     sandbox.acp_home_session = Some(session.id.clone());
     let before = snapshot(checkout, &sandbox)?;
+    let (timeouts, hold) = super::turn_limits(
+        &controller.resources,
+        deadline.map(|d| d.at.saturating_duration_since(std::time::Instant::now())),
+    )?;
     sandbox.resources = Some(
         crate::resource_guard::Scope::new(
             controller.resources.clone(),
@@ -190,7 +194,7 @@ pub(crate) fn run_acp_phase(
             Some(&session.id),
             Some(&card.id),
         )
-        .explicit("build", false, None)
+        .explicit("build", false, Some(hold))
         .cancellation(Some(&cancel)),
     );
 
@@ -259,7 +263,7 @@ pub(crate) fn run_acp_phase(
             sandbox,
             prompt,
             target.model_id.as_deref(),
-            &AcpTimeouts::default(),
+            &timeouts,
             Some(&mut sink),
         )
     })();

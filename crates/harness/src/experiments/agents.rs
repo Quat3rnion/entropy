@@ -302,6 +302,23 @@ pub(super) fn approve(
     Ok(spec)
 }
 
+/// The process that drives a task holds a lock on this file until the task is
+/// settled, so a restart, a kill or a panic frees it.
+fn driver_path(conn: &Connection, id: &str) -> Option<std::path::PathBuf> {
+    let dir = Path::new(conn.path()?).parent()?;
+    Some(dir.join("experiment-agents").join(format!("{id}.lock")))
+}
+
+fn driver_gone(conn: &Connection, id: &str) -> bool {
+    let Some(path) = driver_path(conn, id) else {
+        return false;
+    };
+    match std::fs::File::open(path) {
+        Ok(file) => file.try_lock().is_ok(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 pub(super) fn list(conn: &Connection, card: &str) -> Result<Vec<Value>, String> {
     let mut stmt=conn.prepare("SELECT spec,state,charge,turns,heartbeat,cancel,result FROM experiment_agents WHERE card=?1 ORDER BY rowid").map_err(db)?;
     let mut rows = stmt.query([card]).map_err(db)?;
@@ -311,7 +328,9 @@ pub(super) fn list(conn: &Connection, card: &str) -> Result<Vec<Value>, String> 
             serde_json::from_str(&row.get::<_, String>(0).map_err(db)?).map_err(db)?;
         let state: String = row.get(1).map_err(db)?;
         let heartbeat: i64 = row.get(4).map_err(db)?;
-        task["state"] = json!(if state == "running" && heartbeat < now() - 60 {
+        let id = task["id"].as_str().map(str::to_owned);
+        let lost = heartbeat < now() - 60 || id.is_some_and(|id| driver_gone(conn, &id));
+        task["state"] = json!(if state == "running" && lost {
             "unknown"
         } else {
             &state
@@ -442,9 +461,9 @@ pub(super) fn reconcile(
     let n = conn
         .execute(
             "UPDATE experiment_agents SET state='failed',cancel=1,result=?3
-        WHERE id=?1 AND card=?2 AND (state='unknown' OR (state='running' AND heartbeat<?4-60
-        AND json_extract(spec,'$.limits.deadline')<?4))",
-            params![id, card, detail.to_string(), now()],
+        WHERE id=?1 AND card=?2 AND (state='unknown' OR (state='running' AND (?5 OR
+        (heartbeat<?4-60 AND json_extract(spec,'$.limits.deadline')<?4))))",
+            params![id, card, detail.to_string(), now(), driver_gone(conn, id)],
         )
         .map_err(db)?;
     if n != 1 {
@@ -512,5 +531,36 @@ mod tests {
         assert!(reserve(&db, &second).is_err());
         reserve(&db, &last).unwrap();
         assert!(reserve(&db, &first).is_err());
+    }
+
+    #[test]
+    fn a_task_with_no_driver_can_be_reconciled_at_once() {
+        let dir =
+            crate::types::scratch_root().join(format!("agent-driver-{}", uuid::Uuid::new_v4()));
+        let locks = dir.join("experiment-agents");
+        std::fs::create_dir_all(&locks).unwrap();
+        let db = Connection::open(dir.join("board.db")).unwrap();
+        runs::schema(&db).unwrap();
+        for id in ["a", "b"] {
+            let spec = json!({"id":id,"limits":{"deadline":now() + 1000}}).to_string();
+            db.execute("INSERT INTO experiment_agents(id,card,variant,actor,worker,spec,state,charge,heartbeat)
+                VALUES(?1,'card',?1,'user','worker',?2,'running',5,?3)", params![id, spec, now()]).unwrap();
+        }
+        // "b" still has a driver; the driver of "a" is gone.
+        let live = std::fs::File::create(locks.join("b.lock")).unwrap();
+        live.try_lock().unwrap();
+        let owner = Principal {
+            id: "operator".into(),
+            name: "operator".into(),
+            role: Role::Owner,
+        };
+        let note = |id| json!({"id":id,"evidence":"Provider reports terminal failure."});
+        assert_eq!(list(&db, "card").unwrap()[0]["state"], "unknown");
+        assert_eq!(list(&db, "card").unwrap()[1]["state"], "running");
+        assert!(reconcile(&db, "card", &owner, &note("b")).is_err());
+        reconcile(&db, "card", &owner, &note("a")).unwrap();
+        drop(live);
+        reconcile(&db, "card", &owner, &note("b")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

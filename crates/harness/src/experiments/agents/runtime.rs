@@ -240,6 +240,25 @@ mod tests {
     }
 }
 
+/// A started task and the lock that shows that this process drives it.
+pub(in crate::experiments) struct Admitted {
+    task: Task,
+    driver: Option<(std::fs::File, std::path::PathBuf)>,
+}
+
+fn hold_driver(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(std::fs::File, std::path::PathBuf)>, String> {
+    let Some(path) = driver_path(conn, id) else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(path.parent().ok_or(DENIED)?).map_err(db)?;
+    let file = std::fs::File::create(&path).map_err(db)?;
+    file.try_lock().map_err(db)?;
+    Ok(Some((file, path)))
+}
+
 pub(in crate::experiments) fn admit(
     c: &Controller,
     conn: &Connection,
@@ -247,7 +266,7 @@ pub(in crate::experiments) fn admit(
     project: &str,
     exp: &Experiment,
     req: &Value,
-) -> Result<Task, String> {
+) -> Result<Admitted, String> {
     let card = field(req, "card")?;
     let id = field(req, "id")?;
     let raw:String=conn.query_row("SELECT spec FROM experiment_agents WHERE id=?1 AND card=?2 AND actor=?3 AND state='approved'",
@@ -269,6 +288,7 @@ pub(in crate::experiments) fn admit(
         return Err("Stale agent approval.".into());
     }
     task.provider(c, conn, actor)?;
+    let driver = hold_driver(conn, &task.id)?;
     reserve(conn, &task)?;
     audit(
         conn,
@@ -277,7 +297,7 @@ pub(in crate::experiments) fn admit(
         "agent_start",
         json!({"task":id,"provider":task.limits.provider,"model":task.contract["model"]}),
     )?;
-    Ok(task)
+    Ok(Admitted { task, driver })
 }
 
 struct Session<'a> {
@@ -751,17 +771,25 @@ pub(in crate::experiments) fn execute(
     token: &str,
     actor: &Principal,
     exp: &Experiment,
-    task: Task,
+    admitted: Admitted,
 ) -> Result<Value, String> {
+    let Admitted { task, driver } = admitted;
     let mut spent = 0;
     let mut uncertain = false;
-    let result = Session {
+    let session = Session {
         c,
         token,
         actor,
         task: &task,
-    }
-    .drive(exp, &mut spent, &mut uncertain);
+    };
+    // After a panic, what was sent is not known.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.drive(exp, &mut spent, &mut uncertain)
+    }))
+    .unwrap_or_else(|_| {
+        uncertain = true;
+        Err("The agent task stopped unexpectedly.".into())
+    });
     let mut conn = c.board.conn_for_events().map_err(db)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -811,5 +839,8 @@ pub(in crate::experiments) fn execute(
         json!({"task":task.id,"state":state,"charge":charge}),
     )?;
     tx.commit().map_err(db)?;
+    if let Some((_lock, path)) = driver {
+        let _ = std::fs::remove_file(path);
+    }
     Ok(response)
 }

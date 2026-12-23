@@ -58,6 +58,7 @@ pub fn serve(listener: TcpListener, relay: Arc<RelayHttp>, socket_dir: &Path) ->
         });
     }
     let max_body = relay.max_body_bytes();
+    let trusted: Arc<[IpAddr]> = relay.trusted_proxies().into();
     let open = Arc::new(AtomicUsize::new(0));
     for client in listener.incoming() {
         let Ok(client) = client else {
@@ -71,10 +72,11 @@ pub fn serve(listener: TcpListener, relay: Arc<RelayHttp>, socket_dir: &Path) ->
         }
         let slot = Slot(Arc::clone(&open));
         let socket = socket.clone();
+        let trusted = Arc::clone(&trusted);
         // A failed spawn drops the closure, which closes the connection.
         let _ = std::thread::Builder::new().spawn(move || {
             let _slot = slot;
-            let _ = forward(client, &socket, max_body);
+            let _ = forward(client, &socket, max_body, &trusted);
         });
     }
     Ok(())
@@ -104,6 +106,8 @@ struct Head {
     target: String,
     length: usize,
     expects_continue: bool,
+    /// The last `X-Forwarded-For` address: the one that the nearest proxy added.
+    forwarded: Option<IpAddr>,
 }
 
 /// A refusal: the status line text and the error code.
@@ -131,6 +135,7 @@ fn parse_head(head: &[u8], max_body: usize) -> Result<Head, Refusal> {
     let (method, target) = lines.next().and_then(request_line).ok_or(BAD_REQUEST)?;
     let mut length = None;
     let mut expects_continue = false;
+    let mut forwarded = None;
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(BAD_REQUEST)?;
         if name.is_empty()
@@ -146,6 +151,9 @@ fn parse_head(head: &[u8], max_body: usize) -> Result<Head, Refusal> {
             }
             // A number too large for the type is also too large for the relay.
             length = Some(value.parse().unwrap_or(usize::MAX));
+        } else if name.eq_ignore_ascii_case("x-forwarded-for") {
+            let last = value.rsplit(',').next().unwrap_or(value);
+            forwarded = last.trim_matches([' ', '\t']).parse().ok();
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(("411 Length Required", "length_required"));
         } else if name.eq_ignore_ascii_case("expect") {
@@ -164,6 +172,7 @@ fn parse_head(head: &[u8], max_body: usize) -> Result<Head, Refusal> {
         target: target.to_string(),
         length,
         expects_continue,
+        forwarded,
     })
 }
 
@@ -207,9 +216,14 @@ fn refuse(mut client: TcpStream, (status, code): Refusal, target: &str) -> io::R
     Ok(())
 }
 
-fn forward(mut client: TcpStream, socket: &Path, max_body: usize) -> io::Result<()> {
+fn forward(
+    mut client: TcpStream,
+    socket: &Path,
+    max_body: usize,
+    trusted: &[IpAddr],
+) -> io::Result<()> {
     client.set_write_timeout(Some(CLIENT_DEADLINE))?;
-    let source: IpAddr = client.peer_addr()?.ip();
+    let peer: IpAddr = client.peer_addr()?.ip();
     let deadline = Instant::now() + CLIENT_DEADLINE;
     let mut input = Vec::new();
     let end = loop {
@@ -242,6 +256,10 @@ fn forward(mut client: TcpStream, socket: &Path, max_body: usize) -> io::Result<
     }
     body.truncate(head.length);
 
+    let source = match head.forwarded {
+        Some(client) if trusted.contains(&peer) => client,
+        _ => peer,
+    };
     let mut relay = UnixStream::connect(socket)?;
     relay.set_read_timeout(Some(RELAY_DEADLINE))?;
     relay.set_write_timeout(Some(RELAY_DEADLINE))?;

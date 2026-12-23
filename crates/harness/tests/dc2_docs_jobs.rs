@@ -963,3 +963,38 @@ fn a_restarted_controller_resumes_queued_and_running_jobs() {
     let job = controller.docs.job(&job.id).unwrap().unwrap();
     assert_eq!(job.state, JobState::Queued);
 }
+
+#[test]
+fn a_refresh_follows_the_links_of_an_unchanged_page() {
+    let controller = controller_for("dc2-refresh-links");
+    let page = |etag: &str, body: &str| PageSpec {
+        etag: Some(etag.to_string()),
+        ..PageSpec::text(body)
+    };
+    let mut pages = HashMap::new();
+    pages.insert("/".to_string(), page("r1", "See [a](/a.md).\n"));
+    pages.insert("/a.md".to_string(), page("a1", "First revision of a.\n"));
+    let site = TestSite::start(pages);
+    let library = controller
+        .docs
+        .add_library("linked-site", SourceKind::Website, &site.url("/"))
+        .unwrap();
+    controller
+        .docs
+        .create_job(JobKind::Fetch, library.id, None)
+        .unwrap();
+    run_jobs(&controller, &config(&site)).unwrap();
+    site.replace("/a.md", page("a2", "Second revision of a.\n"));
+    controller
+        .docs
+        .create_job(JobKind::Refresh, library.id, None)
+        .unwrap();
+    run_jobs(&controller, &config(&site)).unwrap();
+    let stored = controller
+        .docs
+        .page("linked-site", "current", &site.url("/a.md"))
+        .unwrap()
+        .expect("page stored");
+    assert!(stored.body.contains("Second revision"), "{}", stored.body);
+    site.stop();
+}

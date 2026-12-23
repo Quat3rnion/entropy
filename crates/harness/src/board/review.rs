@@ -1,6 +1,7 @@
 //! Attempt-scoped review snapshots, comments and decisions.
 
 use super::{best_of, board_io, publication, Board, BoardError, Card, CardStatus};
+use crate::journal::Check;
 use crate::policy::Policy;
 use crate::verifier::CandidatePatch;
 use chrono::{DateTime, Utc};
@@ -306,6 +307,101 @@ fn diff_for(db: &Connection, attempt: &str) -> Result<String, BoardError> {
 }
 
 impl Board {
+    /// Give the attempt back when its review request did not leave the
+    /// controller. Only the claim of this reviewer session with no result goes.
+    pub(crate) fn release_unsent_review(
+        &self,
+        card: &str,
+        attempt: &str,
+        session: &str,
+    ) -> Result<bool, BoardError> {
+        let mut db = self.lock()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let released = tx
+            .execute(
+                "DELETE FROM auto_review_claims
+                 WHERE attempt_id=?1 AND session_id=?2 AND result IS NULL",
+                [attempt, session],
+            )
+            .map_err(board_io)?
+            == 1;
+        if released {
+            let detail = json!({"attempt_id": attempt, "reviewer_session": session});
+            Self::event(&tx, card, "auto_review.unsent", &detail.to_string())?;
+        }
+        tx.commit().map_err(board_io)?;
+        Ok(released)
+    }
+
+    /// The check results for the contract view: what completion reads for the
+    /// candidate of the current attempt. A result of another candidate does not
+    /// count.
+    pub(crate) fn contract_checks(
+        &self,
+        card: &str,
+        mut recorded: Vec<Check>,
+    ) -> Result<Vec<Check>, BoardError> {
+        let db = self.lock()?;
+        let Some(attempt) = current_attempt(&db, card)? else {
+            return Ok(recorded);
+        };
+        let snapshot = snapshot_for_attempt(&db, Some(&attempt))?
+            .filter(|snapshot| !snapshot.revision.is_empty());
+        let Some(snapshot) = snapshot else {
+            return Ok(Vec::new());
+        };
+        recorded.retain(|check| check.revision == snapshot.revision);
+        let finished: Option<String> = db
+            .query_row(
+                "SELECT json_extract(payload, '$.finished_at') FROM attempts WHERE id=?1",
+                [&attempt],
+                |row| row.get(0),
+            )
+            .map_err(board_io)?;
+        let time = |at: Option<String>| -> DateTime<Utc> {
+            at.and_then(|at| at.parse().ok()).unwrap_or_default()
+        };
+        let row = |name: &str, passed: bool, recorded_at: DateTime<Utc>| Check {
+            card_id: card.into(),
+            name: name.into(),
+            passed,
+            revision: snapshot.revision.clone(),
+            recorded_at,
+        };
+        // Completion reads only these two names from a verification.
+        for name in ["regression", "base"] {
+            if let Some(state @ ("passed" | "failed")) = snapshot.checks[name].as_str() {
+                recorded.push(row(name, state == "passed", time(finished.clone())));
+            }
+        }
+        // A publication adds the forge checks that passed.
+        let handoff: Option<(String, String)> = db
+            .query_row(
+                "SELECT metadata_json, created_at FROM card_handoffs WHERE card_id=?1",
+                [card],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(board_io)?;
+        if let Some((metadata, at)) = handoff {
+            let metadata: Value = decode(&metadata)?;
+            let publication = &metadata["publication"];
+            if publication["attempt_id"] == attempt.as_str()
+                && publication["candidate_revision"] == snapshot.revision.as_str()
+            {
+                for name in metadata["checks_passed"].as_array().into_iter().flatten() {
+                    let Some(name) = name.as_str() else { continue };
+                    if !recorded.iter().any(|check| check.name == name) {
+                        recorded.push(row(name, true, time(Some(at.clone()))));
+                    }
+                }
+            }
+        }
+        Ok(recorded)
+    }
+
     pub(crate) fn has_forge_rework(&self, event: &str) -> Result<bool, BoardError> {
         self.lock()?
             .query_row(

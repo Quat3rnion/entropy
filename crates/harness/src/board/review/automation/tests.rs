@@ -681,7 +681,7 @@ fn a_verified_attempt_can_start_only_one_reviewer_even_after_reopen() {
 }
 
 #[test]
-fn only_sensitive_stops_allow_explicit_review_without_replaying_a_claim() {
+fn stops_before_a_request_allow_explicit_review_without_replaying_a_claim() {
     for reason in [
         StopReason::SensitiveEvidence,
         StopReason::ReviewerUnavailable,
@@ -691,26 +691,20 @@ fn only_sensitive_stops_allow_explicit_review_without_replaying_a_claim() {
         let mut manual = f.admission.clone();
         manual.manual = true;
         manual.implementer_session.clear();
-        let allowed = reason == StopReason::SensitiveEvidence;
-        assert_eq!(
-            matches!(
-                f.board.manual_review_preflight(&manual).unwrap(),
-                ManualPreflight::Ready(_)
-            ),
-            allowed
-        );
+        assert!(matches!(
+            f.board.manual_review_preflight(&manual).unwrap(),
+            ManualPreflight::Ready(_)
+        ));
         assert!(f
             .board
             .claim_auto_review(&f.admission, &f.session())
             .unwrap()
             .is_none());
-        assert_eq!(
-            f.board
-                .claim_auto_review(&manual, &f.session())
-                .unwrap()
-                .is_some(),
-            allowed
-        );
+        assert!(f
+            .board
+            .claim_auto_review(&manual, &f.session())
+            .unwrap()
+            .is_some());
         assert!(f
             .board
             .claim_auto_review(&manual, &f.session())

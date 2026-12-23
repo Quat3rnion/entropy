@@ -188,9 +188,20 @@ impl Api {
                 let card_id = &parts[2];
                 // A missing check is never reported as passed: absent rows
                 // produce an empty list, not a synthetic pass.
-                match self.controller.journal.recover(card_id) {
-                    Ok(state) => ok(json!(state.checks)),
-                    Err(err) => bad(&err.to_string()),
+                let checks = self
+                    .controller
+                    .journal
+                    .recover(card_id)
+                    .map_err(|err| err.to_string())
+                    .and_then(|state| {
+                        self.controller
+                            .board
+                            .contract_checks(card_id, state.checks)
+                            .map_err(|err| err.to_string())
+                    });
+                match checks {
+                    Ok(checks) => ok(json!(checks)),
+                    Err(err) => bad(&err),
                 }
             }
             GetStats => {
