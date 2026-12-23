@@ -189,8 +189,11 @@ def prove_security_fixes(deny, versions, rules):
         before = set()
         for ref in sorted({rule["reference"] for rule in active}):
             with tempfile.TemporaryDirectory(prefix="entropy-cooldown-") as scratch:
+                # An older commit does not have each of these paths.
+                paths = git("ls-tree", "--name-only", ref, "--", "Cargo.toml", "Cargo.lock", "crates",
+                            "clients/ts/src", "sdk", "third_party").splitlines()
                 archive = subprocess.Popen(
-                    ["git", "archive", ref, "Cargo.toml", "Cargo.lock", "crates", "clients/ts/src", "sdk", "third_party"],
+                    ["git", "archive", ref, *paths],
                     stdout=subprocess.PIPE,
                 )
                 with archive.stdout, tarfile.open(fileobj=archive.stdout, mode="r|") as source:
