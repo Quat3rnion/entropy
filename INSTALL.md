@@ -739,7 +739,8 @@ services.
 - `TMPDIR` replaces the `scratch/` directory. If you set it, use a private
   directory that the system does not clean: it can hold work that is not
   committed. The controller does not start if it cannot write to the
-  scratch directory. Cloned projects do not use `TMPDIR`.
+  scratch directory, or if `TMPDIR` is another directory in the state
+  directory. Cloned projects do not use `TMPDIR`.
 - `ENTROPY_LISTEN` defaults to `127.0.0.1:8080`. The image listens on
   `0.0.0.0:8080` inside the container. Desktop and phone local launchers
   use `127.0.0.1:0`; the OS selects the port.

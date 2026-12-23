@@ -347,7 +347,8 @@ controller to use shell, checks, browser, Docker or SSH tools.
 
 The controller keeps worktrees and other scratch files in `scratch/` in the
 state directory, and cloned projects in `projects/`. `TMPDIR` replaces the
-`scratch/` directory. A project keeps the directory that it has: an upgrade
+`scratch/` directory. Do not set it to another directory in the state
+directory: the controller then does not start. A project keeps the directory that it has: an upgrade
 does not move or delete earlier clones. Do not delete an earlier scratch
 directory while a project or a card uses it.
 
@@ -364,7 +365,7 @@ items in the state directory:
   put in the quarantine. The controller does not remove them.
 
 These items can contain project data and secrets. The backup scripts include
-them.
+`command-quarantine/` and `command-recovery-*`, but not `command-originals/`.
 
 Before a command that can write the shared workspace starts, the controller
 checks the size of `command-quarantine/`. Above 10 GiB, it removes the oldest
@@ -634,6 +635,10 @@ Chat and triage keep their existing retry policies.
 - Stop: `systemctl stop entropy`.
 - Roll back a release by reinstalling the previous binaries into `$PREFIX/bin`
   and restarting. State files are not rewritten by a binary rollback.
+- v0.4.2 and earlier cannot run a project in `projects/` or a card worktree in
+  `scratch/` of the state directory. After a rollback to such a version, move
+  the clone out of the state directory and import it again, or restore the
+  backup that you made before the upgrade.
 
 ### Back up the state
 
@@ -650,8 +655,8 @@ The backup does not include `scratch/` in the state directory. It holds
 temporary files and worktrees. Commit work in a card worktree before you
 rely on a backup. The backup includes the cloned projects in `projects/`
 as ordinary files. Stop the controller to get a consistent copy of them.
-If you set `TMPDIR` to a directory in the state directory with a different
-name, the backup includes it.
+Clones that an earlier version made outside the state directory are not in
+the backup.
 
 Install the `sqlite3` command and Python 3.9 or later. Run
 `./scripts/backup.sh [destination]` on the controller host. The default

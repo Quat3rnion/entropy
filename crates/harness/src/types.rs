@@ -128,6 +128,16 @@ pub(crate) fn prepare_scratch_root(state: &Path, set_default: bool) -> Result<()
             root.display()
         )
     })?;
+    // The sandbox does not mount any other part of the state directory.
+    if let (Ok(root), Ok(state)) = (root.canonicalize(), state.canonicalize()) {
+        if root.starts_with(&state) && !root.starts_with(state.join("scratch")) {
+            return Err(format!(
+                "TMPDIR {} is in the state directory. Use {} or a directory outside it.",
+                root.display(),
+                state.join("scratch").display()
+            ));
+        }
+    }
     if own && set_default {
         let _ = STATE_SCRATCH.set(root);
     }
