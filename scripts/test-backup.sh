@@ -297,3 +297,20 @@ request "$url/api/knowledge/notes?project=$project" |
 count="$(integrity "$restored")"
 echo "Restored controller served GET /api/projects, the saved card and the saved note."
 echo "Restored state: all $count SQLite databases passed integrity_check."
+
+# Files that a managed command displaced are opaque, also when they look like
+# a damaged database or a sidecar.
+odd="$scratch/odd-state"
+mkdir -p "$odd/command-quarantine/run" "$odd/command-originals/run" "$scratch/odd-logs"
+printf 'SQLite format 3\0damaged' | tee "$odd/command-quarantine/run/data.sqlite3" \
+  "$odd/command-originals/run/1" "$odd/command-recovery-1" >/dev/null
+echo 'agent file' > "$odd/command-quarantine/run/note-wal"
+mkfifo "$odd/command-quarantine/run/pipe"
+python3 "$ROOT/scripts/backup-state.py" create "$odd" "$scratch/odd-logs" "$scratch/odd-backups" test
+odd_backup="$(cat "$scratch/odd-backups/latest")"
+python3 "$ROOT/scripts/backup-state.py" verify "$odd_backup" "$scratch/odd-restored" "$scratch/odd-logs"
+cmp "$odd/command-recovery-1" "$odd_backup/state/command-recovery-1"
+cmp "$odd/command-quarantine/run/data.sqlite3" "$odd_backup/state/command-quarantine/run/data.sqlite3"
+[ "$(cat "$odd_backup/state/command-quarantine/run/note-wal")" = 'agent file' ]
+[ ! -e "$odd_backup/state/command-originals" ]
+echo "Displaced files are in the backup as they were."
