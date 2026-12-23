@@ -1,4 +1,4 @@
-# Install Entropy v0.5.1
+# Install Entropy v0.5.2
 
 Use Linux x86-64 for the container, AppImage, Flatpak, or tarball. The
 GitHub tarball requires glibc 2.39 or later. The AppImage includes its own
@@ -37,7 +37,7 @@ Compare the key line in `entropy-tag-check/.github/allowed_signers` with
 [the SSH signing key](SECURITY.md#ssh-tag-key). Stop if they do not match.
 
 ```sh
-export TAG=v0.5.1
+export TAG=v0.5.2
 git -C entropy-tag-check -c gpg.ssh.allowedSignersFile=.github/allowed_signers \
   verify-tag "refs/tags/$TAG"
 ```
@@ -64,7 +64,7 @@ installer. For the container, use the separate Cosign steps. Check the tag first
    release. Set `ASSET` to the exact name from the procedure you select.
 
    ```sh
-   export TAG=v0.5.1
+   export TAG=v0.5.2
    export REPO=Quat3rnion/entropy
    mkdir -p "$HOME/entropy-downloads/$TAG"
    cd "$HOME/entropy-downloads/$TAG"
@@ -270,7 +270,7 @@ a directory below `$DATA`.
    the exact digest from the notes and record that it was not signed:
 
    ```sh
-   export TAG=v0.5.1
+   export TAG=v0.5.2
    notes="$(gh release view "$TAG" --repo Quat3rnion/entropy --json body --jq .body)" &&
      grep -Fxq 'Container image signature: unsigned (private rehearsal).' <<< "$notes" &&
      ref="$(sed -n 's/^Container image digest: \([^ ]*\)[.]$/\1/p' <<< "$notes")" &&
@@ -285,7 +285,7 @@ a directory below `$DATA`.
    controller.
 
    ```sh
-   export TAG=v0.5.1
+   export TAG=v0.5.2
    image=ghcr.io/quat3rnion/entropy
    cosign verify \
      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -500,7 +500,7 @@ services.
    `entropy-experiment-worker`, the web panel and the scripts.
 
    Expected: the installer says `install complete` and the CLI prints
-   `entropy 0.5.1`. Keep the extracted directory for the backup scripts.
+   `entropy 0.5.2`. Keep the extracted directory for the backup scripts.
 
 3. Start the service in the foreground. Use a different free loopback port
    in `ENTROPY_LISTEN` if `8080` is in use.
@@ -575,7 +575,7 @@ services.
    ```
 
    Expected: the verifier prints the signing certificate. Compare its
-   SHA-256 digest with the fingerprint in the [GitHub release notes](https://github.com/Quat3rnion/entropy/releases/tag/v0.5.1).
+   SHA-256 digest with the fingerprint in the [GitHub release notes](https://github.com/Quat3rnion/entropy/releases/tag/v0.5.2).
    Stop if the signature is not valid or the fingerprints do not agree.
    Then install the app on the one connected device.
 

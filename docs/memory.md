@@ -72,7 +72,8 @@ cannot invent content.
 2. **REM** groups entries that share at least two distinctive tokens and
    proposes links between themes.
 3. **Deep** proposes one consolidation entry per theme. A theme has at most 32
-   sources, and long text is shortened to the limits of an entry. Its body is a verbatim
+   sources. A source joins only when its complete text fits in the entry; the
+   others stay active. The body is a verbatim
    assembly of source titles and bodies with source ids. Applying a proposal
    creates the entry, adds `derives_from` links, marks sources superseded, and
    stores exact preimages.
