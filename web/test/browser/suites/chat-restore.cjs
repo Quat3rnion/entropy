@@ -93,8 +93,40 @@ module.exports = suite('chat-restore', [
     await H.sessionPop(t); await t.combo('Record in session').press('Escape');
     await t.page.getByRole('button', {name: 'New chat', exact: true}).press('Enter');
     await empty(t); await value('');
-    await H.pick(t, 'Record in session', /Second discussion/); await value('');
+    // New chat keeps the saved draft of the chat it leaves; only Discard draft and an accepted send delete it.
+    await H.pick(t, 'Record in session', /Second discussion/); await value('leave this session');
     assert.equal(st.calls.length, 1);
+  }},
+  {...spec, name: 'Text without a session stays in the tab for its project, and only an accepted send or New chat clears it', viewports: ['desktop', 'mobile'], fn: async t => {
+    const st = fixture(t), p = t.data.projects.find(p => p.id === t.data.projectId), other = {...p, id: 'prj-other', name: 'Other restore project'};
+    let account = 'one'; const fc = controller(t.page, 'chat-restore');
+    await fc.route(['GET /api/auth/state'], r => json(r, {required: false, env_forced: false, has_users: true, principal: {id: account, name: account, role: 'operator'}}));
+    await fc.route(['GET /api/projects'], r => json(r, [p, other]));
+    const area = H.composer(t), text = 'typed before a session', value = expected => t.page.waitForFunction(s => document.querySelector('textarea[role=combobox]')?.value === s, expected, {timeout: 3000});
+    const project = async name => { await t.openRail(); await t.rail().locator('.proj-item', {hasText: name}).click(); await empty(t); };
+    const fresh = async () => { await H.sessionPop(t); await t.combo('Record in session').press('Escape'); await t.page.getByRole('button', {name: 'New chat', exact: true}).press('Enter'); await empty(t); };
+    await H.chatOpen(t); await area.fill(text);
+    await t.go('board'); await t.go('chat'); await empty(t); await value(text); await t.shot(`unrecorded-text-${t.vpName}.png`);
+    // A recorded session shows its own draft; the text comes back in the blank chat.
+    await H.pick(t, 'Record in session', /Completed design review/); await restored(t); await value('');
+    await fresh(); await value(text);
+    await project(other.name); await value(''); await project(p.name); await value(text);
+    assert.equal(await t.page.evaluate(s => JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)]).includes(s), text), false);
+    assert.equal(st.calls.length, 0);
+    await fresh(); await value(''); await t.go('board'); await t.go('chat'); await value('');
+    await H.send(t, 'first message'); await t.go('board'); await t.go('chat'); await value('');
+    await area.fill('gone after a reload'); await t.page.reload(); await empty(t); await value('');
+  }},
+  {...spec, name: 'Text without a session is not shown after a sign-in change', fn: async t => {
+    fixture(t); let signed = 'one'; const fc = controller(t.page, 'chat-restore');
+    await fc.route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: signed ? {id: signed, name: signed, role: 'operator'} : null}));
+    await fc.route(['GET /api/usage'], r => (signed ? r.fallback() : json(r, {error: 'sign in'}, 401)));
+    await fc.route(['POST /api/auth/login'], r => { signed = 'one'; return json(r, {token: '', principal: {id: 'one', name: 'one', role: 'operator'}}); });
+    const area = H.composer(t);
+    await H.chatOpen(t); await area.fill('private text'); await t.go('board'); await t.go('chat'); assert.equal(await area.inputValue(), 'private text');
+    signed = ''; await t.page.getByLabel('Password').waitFor({timeout: 15000}); // the next poll ends the sign-in
+    await t.page.getByLabel(/name/i).first().fill('one'); await t.page.getByLabel('Password').fill('fixture-password'); await t.page.getByRole('button', {name: /sign in/i}).click();
+    await area.waitFor(); await t.page.waitForTimeout(400); assert.equal(await area.inputValue(), '');
   }},
   {...spec, name: 'Draft storage failure keeps the prompt in the tab and does not block Send', fn: async t => {
     const st = fixture(t);
@@ -187,7 +219,7 @@ module.exports = suite('chat-restore', [
     else if (reason === 'forbidden') await fc.route(['GET /api/sessions/{session}/transcript'], r => json(r, {error: 'access denied'}, 403));
     else await fc.route(['GET /api/sessions'], r => json(r, {error: 'temporarily offline'}, 503));
     await t.page.reload();
-    await H.conv(t).getByRole('status').filter({hasText: /last chat/i}).waitFor({timeout: 2000});
+    await H.conv(t).getByRole('status').filter({hasText: /last chat is no longer|Could not reopen the last chat/}).waitFor({timeout: 2000}); // not "Looking for the last chat"
     assert.equal(await t.page.locator('[data-session-label]').innerText(), 'not recorded');
     if (reason !== 'forbidden') assert.equal(st.gets.filter(x => x === 'transcript ' + saved.id).length, reads);
     assert.deepEqual(st.writes, []);

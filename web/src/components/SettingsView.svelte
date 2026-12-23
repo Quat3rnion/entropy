@@ -39,7 +39,7 @@
   import EnrollDirectoryAction from './EnrollDirectoryAction.svelte';
   import SshNote from './SshNote.svelte';
   import {ui, need, submit, refreshBoard, refreshHealth, refreshUsage, refreshAgents, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
-  import {api, post, put, enc, apiUrl} from '../lib/api.js';
+  import {api, post, put, enc, apiUrl, outcomeUnknown} from '../lib/api.js';
   import {notificationCountQuery} from '../lib/settings.js';
   import {sessionOptions, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
@@ -135,7 +135,7 @@
     savingPolicy = false;
     if (path !== settingsPath) return;
     savedPolicy = ok;
-    if (!ok) policyError = `Policy not saved. ${ui.failure}`;
+    if (!ok) policyError = `${outcomeUnknown(ui.failure) ? 'Result not known.' : 'Policy not saved.'} ${ui.failure}`;
   }
   let relocate = $state('');
   let enrollment = $state();

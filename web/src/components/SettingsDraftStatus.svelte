@@ -5,8 +5,9 @@
   import {onMount, tick} from 'svelte';
   import {registerDraft} from '../lib/unsaved.js';
   // label names the setting in the question that a section, view or project change asks while the edit is not saved.
-  let {label = '', dirty = false, conflict = '', discard, disabled = false} = $props();
-  onMount(() => label ? registerDraft({scope: 'view', label, dirty: () => dirty, discard: () => discard()}) : undefined);
+  // scope is 'card' in the card inspector, so another card or card tab asks too.
+  let {label = '', scope = 'view', dirty = false, conflict = '', discard, disabled = false} = $props();
+  onMount(() => label ? registerDraft({get scope() { return scope; }, label, dirty: () => dirty, discard: () => discard()}) : undefined);
   async function run(event) {
     const panel = event.currentTarget.closest('section');
     discard();

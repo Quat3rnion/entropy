@@ -16,7 +16,7 @@
   const role = $derived(need('PUT', path));
   let row = $state(null), loaded = $state(false), error = $state(''), writeError = $state(''), absent = $state(false);
   let total = $state(''), daily = $state(''), block = $state(false);
-  let reviewing = $state(false), confirmation = $state(null);
+  let reviewing = $state(false), confirmation = $state(null), changed = $state('');
   const cap = $derived(row?.parent_remaining_usd);
   const pause = $derived(project ? null : (cardSpendingOf(id) ? cardSpendingOf(id).paused : row?.paused));
   const ownEditWarning = $derived(spendingEditWarning(cardSpendingOf(id) ?? row, true));
@@ -25,8 +25,28 @@
   const dirty = $derived(row && Object.keys(payload).some(k => payload[k] !== row.limits[k]));
   let readToken = 0;
 
+  const field = value => String(value ?? '');
+  // Another operator can save a limit while this form is open, and a save sends every limit. Fields without an edit take the new value.
+  function adopt(latest) {
+    const before = row.limits, now = latest.limits, list = [];
+    if ((before.limit_usd ?? null) !== (now.limit_usd ?? null)) {
+      list.push(`${project ? 'project' : 'card'} limit ${now.limit_usd == null ? 'off' : usd(now.limit_usd)}`);
+      if (total === field(before.limit_usd)) total = field(now.limit_usd);
+    }
+    if (project && (before.daily_limit_usd ?? null) !== (now.daily_limit_usd ?? null)) {
+      list.push(`daily limit ${now.daily_limit_usd == null ? 'off' : usd(now.daily_limit_usd)}`);
+      if (daily === field(before.daily_limit_usd)) daily = field(now.daily_limit_usd);
+    }
+    if (project && (before.block_unpriced === true) !== (now.block_unpriced === true)) {
+      list.push(`pause on unpriced calls ${now.block_unpriced ? 'on' : 'off'}`);
+      if (block === (before.block_unpriced === true)) block = now.block_unpriced === true;
+    }
+    row = latest;
+    changed = list.join(', ');
+    return list.length > 0;
+  }
   function apply(data) {
-    row = data;
+    row = data; changed = '';
     total = String(data.limits.limit_usd ?? '');
     daily = String(data.limits.daily_limit_usd ?? '');
     block = data.limits.block_unpriced === true;
@@ -40,15 +60,16 @@
   }
   onMount(() => { load(); return () => { readToken++; }; });
   onMount(() => registerDraft({get scope() { return project ? 'view' : 'card'; }, label: 'spending limits', dirty: () => !!dirty && !role, discard: () => apply(row)}));
-  async function stage(once) {
+  async function stage(once, confirmed = false) {
     if (role || ui.busy || reviewing || (!once && (problem || !dirty))) return;
     const token = ++readToken;
-    reviewing = true; writeError = '';
+    reviewing = true; writeError = ''; changed = '';
     try {
       const latest = await api(path);
       if (token !== readToken) return;
+      if (!once && adopt(latest)) return;
       const warning = spendingEditWarning(latest, once);
-      if (warning) confirmation = {once, warning};
+      if (warning && !confirmed) confirmation = {once, warning};
       else await write(once);
     } catch (e) { if (token === readToken) writeError = e.message; }
     finally { reviewing = false; }
@@ -107,6 +128,7 @@
         </label>
         <label class="check"><input type="checkbox" bind:checked={block} disabled={ui.busy || !!role} /> Pause on unpriced calls when a limit applies</label>
       {/if}
+      {#if changed}<p class="note warn slim" role="status" data-draft-conflict>The saved limits changed while you edited them: {changed}. Nothing was saved. Fields that you did not change show the new values. Check the limits, then save again to use the values in this form.</p>{/if}
       {#if problem}<p class="hint bad-t" data-problem>{problem}</p>{/if}
       {#if writeError}<p class="note bad slim" role="alert" data-row-error>{writeError}</p>{/if}
       <div class="cluster"><button class="btn primary" disabled={ui.busy || reviewing || !!role || !!problem || !dirty}>Save {project ? 'project limits' : 'card limit'}</button>
@@ -123,7 +145,7 @@
     {#snippet foot()}
       <button class="btn" data-autofocus onclick={() => (confirmation = null)}>Cancel</button>
       <button class="btn danger" disabled={ui.busy || !!role} onclick={() => {
-        const {once} = confirmation; confirmation = null; write(once);
+        const {once} = confirmation; confirmation = null; stage(once, true);
       }}>{confirmation.once ? 'Resume once and discard edits' : 'Save and accept edit loss'}</button>
     {/snippet}
   </Dialog>

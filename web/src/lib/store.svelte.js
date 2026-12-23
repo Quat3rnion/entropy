@@ -12,6 +12,7 @@ import * as themes from './themes.js';
 import {doneWatcher} from './celebrate.js';
 import {metaCards} from './boardMeta.js';
 import {leaveDrafts} from './unsaved.js';
+import {forgetUnrecorded} from './chatDraft.js';
 import * as detailNeeds from './cardDetail.js';
 import {pollDelay, POLL_MS} from './poll.js';
 
@@ -354,7 +355,7 @@ export function refreshDetailFor(tab) {
 }
 
 export function selectCard(id, tab) {
-  if ((id !== ui.selected || (tab && tab !== ui.tab)) && !leaveDrafts('card')) return false;
+  if ((id !== ui.selected || (tab && tab !== ui.tab)) && !leaveDrafts('card', 'inspector')) return false;
   ui.workflowTarget = '';
   // The guard above has already checked the outgoing card. Do not ask
   // again after detaching its detail but before the inspector unmounts.
@@ -641,7 +642,7 @@ export async function moveCard(card, status) {
   ui.moving[id] = true; patchStatus(id, status);
   const ok = await submit(async () => {
     try { const r = await post(`/cards/${enc(id)}/move`, {status}); await reload(); return r; }
-    // A refusal reads in status names; the raw error (API path, HTTP code) stays on `cause`.
+    // The text uses status names, and says when the result is not known; the raw error (API path, HTTP code) stays on `cause`.
     catch (e) { patchStatus(id, before); throw Object.assign(new Error(moveRefusalText(label, before, status, e)), {status: e.status, detail: e.detail, cause: e}); }
   }, r => (r?.status === status ? `Moved "${label}" to ${status}.` : `Moved "${label}". The controller placed it in ${r?.status ?? 'another status'}, not ${status}.`), label);
   delete ui.moving[id];
@@ -760,7 +761,7 @@ const authEvent = ev => {
   const next = authReduce(ui.auth, ev);
   if (next.principal?.id !== ui.auth.principal?.id || next.principal?.role !== ui.auth.principal?.role ||
       next.required !== ui.auth.required || ['signed-in', 'signed-out', 'unauthorized'].includes(ev.type)) {
-    resetSessions();
+    resetSessions(); forgetUnrecorded();
     accountGeneration++; resetMeta();
     // 3.04: card evidence read for the old account is not shown to the new one. The next poll reads it again.
     detailToken++; ui.detail = null;

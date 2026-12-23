@@ -1,8 +1,10 @@
 <script>
-  import {api, enc, post} from '../lib/api.js';
+  import {onMount} from 'svelte';
+  import {api, enc, outcomeUnknown, post} from '../lib/api.js';
   import {need, refreshBoard, refreshDetail, selectCard, submit, ui} from '../lib/store.svelte.js';
   import {redactText} from '../lib/format.js';
   import {MAX_CHILDREN, splitChildren} from '../lib/delegation.js';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import Combo from './Combo.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import StatusMark from './StatusMark.svelte';
@@ -35,6 +37,13 @@
   });
   const canSplit = $derived(!card.parent_id && !['running', 'paused', 'plan_ready', 'review', 'done', 'canceled', 'archived'].includes(card.status));
 
+  const draft = {
+    scope: 'card', label: 'child cards',
+    dirty: () => open && rows.some(({id, ...fields}) => Object.values(fields).some(value => value?.trim())),
+    discard: () => { open = false; rows = []; }
+  };
+  onMount(() => registerDraft(draft));
+
   async function loadOwners() {
     loading = true; ownerError = null;
     try {
@@ -53,6 +62,7 @@
     open = false;
     splitButton?.focus();
   }
+  const cancel = () => { if (allowDiscard(draft)) close(); };
 
   function remove(id) {
     rows = rows.filter(row => row.id !== id);
@@ -65,6 +75,7 @@
     error = '';
     const saved = await submit(async () => {
       const created = await post(path, {children: payload});
+      open = false; // The rows are saved. The board read below can take time.
       if (ui.selected === card.id && ui.detail) {
         ui.detail.children = [...new Map([...(children ?? []), ...created].map(row => [row.card_id, row])).values()];
       }
@@ -102,7 +113,7 @@
     {:else if children}<p class="hint">No child cards.</p>{/if}
     {#if canSplit && children}
       <div class="cluster">
-        <button class="btn small" bind:this={splitButton} aria-expanded={open} onclick={open ? close : show} disabled={ui.busy || !!role}>Split into child cards</button>
+        <button class="btn small" bind:this={splitButton} aria-expanded={open} onclick={open ? cancel : show} disabled={ui.busy || !!role}>Split into child cards</button>
         <RoleNeed need={role} what="split into child cards" />
       </div>
     {/if}
@@ -123,12 +134,12 @@
           <p class="note bad slim" role="alert">{ownerError.message}</p>
           <button type="button" class="btn small" onclick={loadOwners}>Retry profiles</button>
         {/if}
-        {#if error}<p class="note bad slim" role="alert" data-row-error>Child cards were not created: {error} Your rows are kept; correct them or press Create again.</p>{/if}
+        {#if error}<p class="note bad slim" role="alert" data-row-error>{outcomeUnknown(error) ? 'Result not known.' : 'Child cards were not created:'} {error} Your rows are kept; correct them or press Create again.</p>{/if}
         {#if missing}<p class="hint" id="{uid}-missing" data-split-problem aria-live="polite">{missing}</p>{/if}
         <div class="cluster">
           <button type="button" class="btn" bind:this={addButton} onclick={add} disabled={ui.busy || rows.length >= MAX_CHILDREN}>Add child card</button>
           <button class="btn primary" disabled={ui.busy || !!role || !payload} aria-describedby={missing ? `${uid}-missing` : undefined}>Create child cards</button>
-          <button type="button" class="btn" onclick={close} disabled={ui.busy}>Cancel split</button>
+          <button type="button" class="btn" onclick={cancel} disabled={ui.busy}>Cancel split</button>
         </div>
       </form>
     {/if}

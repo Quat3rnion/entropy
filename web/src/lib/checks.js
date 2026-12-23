@@ -20,5 +20,5 @@ export const contractOptions = (draft, required, recorded) => [...new Set([...RE
   const from = required.includes(name) ? 'in the contract' : recorded.includes(name) ? 'recorded on this card' : '';
   return {value: name, label: name, sub: RECORDED_CHECKS.includes(name) ? `Entropy records it${from && `, ${from}`}` : from || 'new name'};
 });
-/** Required names that stay not_run and block completion, unless a forge check with the same name passes. */
-export const uncountedChecks = names => (names ?? []).filter(n => !RECORDED_CHECKS.includes(n));
+/** Required names without a recorded pass that Entropy does not record: they block completion until a forge check with the same name passes. */
+export const uncountedChecks = (names, recorded) => (names ?? []).filter(n => !RECORDED_CHECKS.includes(n) && !recorded?.some(r => r.name === n && r.passed === true));

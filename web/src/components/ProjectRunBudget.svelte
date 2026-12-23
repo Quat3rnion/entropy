@@ -1,22 +1,37 @@
 <script>
+  import {untrack} from 'svelte';
   import InfoNote from './InfoNote.svelte';
   import SettingsActions from './SettingsActions.svelte';
+  import SettingsDraftStatus from './SettingsDraftStatus.svelte';
   import {api, enc} from '../lib/api.js';
   import {ui, need, submit, refreshBoard, projectLabel} from '../lib/store.svelte.js';
+  import {accept, conflictOf, rebase, track} from '../lib/settingsDraft.js';
 
   const settings = $derived(ui.settings);
   const path = $derived(`/projects/${enc(ui.project)}/settings`);
   const role = $derived(need('PATCH', path));
   const reported = $derived(settings && Number.isInteger(settings.max_turns));
-  let turns = $state(), minutes = $state(), cost = $state(), error = $state('');
-  // Copy the saved values only when they change, like RepoMapSettings. A poll
-  // replaces ui.settings with an equal object and must not drop unsaved edits.
-  const savedTurns = $derived(settings?.max_turns), savedMinutes = $derived(settings?.max_minutes ?? undefined), savedCost = $derived(settings?.max_cost_usd ?? undefined);
+  let error = $state('');
+  // Each limit keeps its own edit across board polls (settingsDraft.js). null is a limit that is not used; undefined is not read yet.
+  const savedTurns = $derived(settings?.max_turns), savedMinutes = $derived(settings ? settings.max_minutes ?? null : undefined), savedCost = $derived(settings ? settings.max_cost_usd ?? null : undefined);
   const savedUnlimited = $derived(settings?.unlimited_run_budget);
   const supported = $derived(typeof savedUnlimited === 'boolean');
-  let saving = $state(false), saved = $state(false), unlimited = $state(false);
-  function reset() { turns = savedTurns; minutes = savedMinutes; cost = savedCost; unlimited = savedUnlimited === true; error = ''; saved = false; }
-  $effect(() => { ui.project; reset(); });
+  let saving = $state(false), saved = $state(false);
+  let draft = $state({turns: track(undefined, ''), minutes: track(undefined, ''), cost: track(undefined, ''), unlimited: track(undefined, '')});
+  const values = $derived({turns: savedTurns, minutes: savedMinutes, cost: savedCost, unlimited: savedUnlimited});
+  const each = (fn, now = values) => { for (const key of Object.keys(draft)) draft[key] = fn(draft[key], now[key], ui.project); };
+  $effect(() => {
+    const now = values, project = ui.project;
+    untrack(() => { if (draft.turns.project !== project) { error = ''; saved = false; } each(rebase, now); });
+  });
+  function reset() { each((_, value, project) => track(value, project)); error = ''; saved = false; }
+  const turns = $derived(draft.turns.value), minutes = $derived(draft.minutes.value), cost = $derived(draft.cost.value), unlimited = $derived(draft.unlimited.value === true);
+  const conflict = $derived([
+    conflictOf(draft.turns, savedTurns) && `model turns ${savedTurns}`,
+    conflictOf(draft.minutes, savedMinutes) && `minutes ${savedMinutes ?? 'not used'}`,
+    conflictOf(draft.cost, savedCost) && `cost ${savedCost === null ? 'not used' : `$${savedCost}`}`,
+    supported && conflictOf(draft.unlimited, savedUnlimited) && `unlimited card runs ${savedUnlimited ? 'on' : 'off'}`,
+  ].filter(Boolean).join(', '));
   // Blank means "not used". The controller also treats 0 as "not used".
   const blank = v => v === undefined || v === null || v === '';
   const badTurns = $derived(!Number.isInteger(turns) || turns < 1 || turns > 10000);
@@ -32,6 +47,8 @@
     if (role || ui.busy || badTurns || badMinutes || badCost || unchanged) return;
     saving = true; error = '';
     const body = limitsChanged ? {...next} : {}, project = ui.project;
+    // 0 also means "not used", and the controller stores it as null.
+    if (limitsChanged) { draft.minutes.value = next.max_minutes; draft.cost.value = next.max_cost_usd; }
     if (modeChanged) body.unlimited_run_budget = unlimited;
     const ok = await submit(async () => {
       const result = await api(path, {method: 'PATCH', body: JSON.stringify(body)});
@@ -54,22 +71,24 @@
     {:else if ui.settings === null && !ui.boardErrors.some(e => e.startsWith('settings:'))}<p class="hint" role="status">Loading project settings…</p>
     {:else if !reported}<p class="note warn" role="status">The controller did not report a run budget for this project.</p>
     {:else}
-      <form class="form" oninput={() => { saved = false; error = ''; }} onsubmit={event => { event.preventDefault(); save(); }}>
+      <!-- A checkbox has its new value only at its change event. -->
+      <form class="form" onchange={() => each(accept)} oninput={e => { if (e.target.type !== 'checkbox') each(accept); saved = false; error = ''; }} onsubmit={event => { event.preventDefault(); save(); }}>
         {#if supported}
-          <label class="check"><input type="checkbox" bind:checked={unlimited} disabled={ui.busy || !!role || badTurns || badMinutes || badCost} aria-describedby="project-unlimited-help"> Unlimited card runs</label>
+          <label class="check"><input type="checkbox" bind:checked={draft.unlimited.value} disabled={ui.busy || !!role || badTurns || badMinutes || badCost} aria-describedby="project-unlimited-help"> Unlimited card runs</label>
           <p class="hint" id="project-unlimited-help">Unlimited runs have no turn, time or run cost limit. The failed-attempt breaker and separate spending limits still apply.</p>
         {:else}
           <p class="hint">This controller does not report support for unlimited card runs.</p>
         {/if}
         <p class="hint">{unlimited ? 'Clear the checkbox to use the limits below again.' : 'The first limit reached stops the run. Leave minutes or cost blank to omit that limit.'}</p>
         <div class="split">
-          <label class="field"><span>Model turns</span><input type="number" min="1" max="10000" step="1" bind:value={turns} aria-invalid={badTurns} aria-describedby={badTurns ? 'turn-error' : undefined} disabled={locked}>
+          <label class="field"><span>Model turns</span><input type="number" min="1" max="10000" step="1" bind:value={draft.turns.value} aria-invalid={badTurns} aria-describedby={badTurns ? 'turn-error' : undefined} disabled={locked}>
             {#if badTurns}<span class="err small" id="turn-error">Enter a whole number from 1 to 10,000.</span>{/if}</label>
-          <label class="field"><span>Minutes</span><input type="number" min="0" max="10080" step="1" placeholder="Not used" bind:value={minutes} aria-invalid={badMinutes} aria-describedby={badMinutes ? 'minutes-error' : undefined} disabled={locked}>
+          <label class="field"><span>Minutes</span><input type="number" min="0" max="10080" step="1" placeholder="Not used" bind:value={draft.minutes.value} aria-invalid={badMinutes} aria-describedby={badMinutes ? 'minutes-error' : undefined} disabled={locked}>
             {#if badMinutes}<span class="err small" id="minutes-error">Enter a whole number from 0 to 10,080.</span>{/if}</label>
-          <label class="field"><span>Cost (USD)</span><input type="number" min="0" max="1000000" step="0.01" placeholder="Not used" bind:value={cost} aria-invalid={badCost} aria-describedby={badCost ? 'cost-error' : undefined} disabled={locked}>
+          <label class="field"><span>Cost (USD)</span><input type="number" min="0" max="1000000" step="0.01" placeholder="Not used" bind:value={draft.cost.value} aria-invalid={badCost} aria-describedby={badCost ? 'cost-error' : undefined} disabled={locked}>
             {#if badCost}<span class="err small" id="cost-error">Enter $0 to $1,000,000 with up to two decimal places.</span>{/if}</label>
         </div>
+        <SettingsDraftStatus {conflict} />
         <SettingsActions label="Save run budget" dirty={!unchanged} invalid={badTurns || badMinutes || badCost}
           {saving} {saved} {error} {reset} {role} what="changing the run budget" />
       </form>

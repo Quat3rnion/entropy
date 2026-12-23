@@ -35,13 +35,13 @@
   import {isReviewerSession} from '../lib/sessions.js';
   import {stopCleanupWarning} from '../lib/stopReceipt.js';
   import {chatScope, lastChat, rememberChat, readingPosition, bookmark} from '../lib/chatView.js';
-  import {chatDrafts} from '../lib/chatDraft.js';
+  import {chatDrafts, unrecordedText} from '../lib/chatDraft.js';
   import {zenParts, runs as zenRuns, workStats, callStats, toolRuns} from '../lib/zen.js';
   import ToolGroup from './ToolGroup.svelte';
   import LiveToolParts from './LiveToolParts.svelte';
   import {ui, projectLabel, goTo, submit, cards, need} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
-  import {api, post, put, enc, noteStatus, apiUrl} from '../lib/api.js';
+  import {api, post, put, enc, noteStatus, apiUrl, outcomeUnknown} from '../lib/api.js';
   import {profileMention, profileOptions, profilesPath} from '../lib/profiles.js';
   import {targetLabel as profileModelLabel} from '../lib/phaseModels.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
@@ -274,7 +274,7 @@
       cleanup?.();
       if (!mounted || here !== visit || chatScope(ui.auth, ui.project) !== scope) return true;
       acceptedAgents[id] = agent;
-      if (!session && text && text.trim() !== prompt && !need('PUT', '/sessions/id/draft')) sessionDraft(id)?.edit(text);
+      if (!session && text && text.trim() !== prompt && !need('PUT', '/sessions/id/draft')) recordText(id);
       selectSession(id);
       // A resume keeps the same id, so the sid effect will not reload its transcript.
       await loadSessions();
@@ -291,6 +291,10 @@
       () => chatScope(ui.auth, project) === scope && !need('PUT', '/sessions/id/draft'));
   }
   const promptDraft = $derived(!parentOf && !cardRun && (sel || recorded) ? sessionDraft(eff) : null);
+  // The text of the blank chat. It waits here while a session is open, and goes with the session that this chat starts.
+  const blankText = unrecordedText(scope);
+  const unrecorded = $derived(eff || pendingRestore || restoring ? null : blankText);
+  function recordText(id) { sessionDraft(id)?.edit(text); if (blankText) blankText.text = ''; }
   // @agent completion: GET /api/agents?project=ID lists the effective definitions of this project; the global list is the fallback.
   let projAgents = $state(null);
   const agentSugg = $derived([
@@ -331,7 +335,7 @@
   }
   function newChat() {
     if (newChatDisabled) return;
-    composer?.discardDraft();
+    composer?.clearInput(); // The saved draft of this chat stays; only Discard draft deletes it.
     selectSession('');
     recorded = ''; text = ''; draftProfile = ''; sessOpen = false;
     delete ui.chat[draftKey];
@@ -516,7 +520,7 @@
   const now = () => performance.now();
   function bindRecorded(k, made, turn, submitted) {
     if (!mounted || k !== key || k !== draftKey || eff || typeof made !== 'string' || !made) return;
-    if (text && text !== submitted && !need('PUT', '/sessions/id/draft')) sessionDraft(made)?.edit(text);
+    if (text && text !== submitted && !need('PUT', '/sessions/id/draft')) recordText(made);
     recorded = made; turn.recordingStarted = made;
     sessionProfiles[made] = draftProfile || 'general';
     if (ui.reopenChat) rememberChat(scope, made);
@@ -569,7 +573,7 @@
         cleanup?.();
         if (r?.context && k === key) ctx = r.context; if (sid) loadSessions(); return true;
       }
-      catch (e) { refusal(k, at, input, e.message, recs); return false; }
+      catch (e) { if (e.unknown) unknownOutcome(k, at, input, recs); else refusal(k, at, input, e.message, recs); return false; }
       finally { releaseStream(k, entry); sending = false; await scroll(); loadUsage(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory(); }
     }
     if (outcome === 'unknown') {
@@ -655,7 +659,7 @@
     const message = outgoing(text);
     const ok = await submit(() => post(`/sessions/${enc(id)}/inject`, {kind, text: message}),
       kind === 'steer' ? 'Steer requested.' : 'Message queued.', id, {concurrent: true});
-    if (id === guidanceSession) { if (ok) queueRevision++; else injectErr = `${kind === 'steer' ? 'The steer message was not sent' : 'The message was not queued'}: ${String(ui.failure || 'another action is still running').replace(/\.\s*$/, '')}. Your text is still in the message box.`; }
+    if (id === guidanceSession) { if (ok) queueRevision++; else injectErr = outcomeUnknown(ui.failure) ? `Result not known. ${ui.failure} Your text is still in the message box.` : `${kind === 'steer' ? 'The steer message was not sent' : 'The message was not queued'}: ${String(ui.failure || 'another action is still running').replace(/\.\s*$/, '')}. Your text is still in the message box.`; }
     return ok;
   }
   async function stop() {
@@ -712,7 +716,7 @@
     try {
       const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat', ...(profileId ? {profile_id: profileId} : {})});
       if (!mounted) return {error: 'Chat was closed.'};
-      if (!eff && text && !need('PUT', '/sessions/id/draft')) sessionDraft(s.id)?.edit(text);
+      if (!eff && text && !need('PUT', '/sessions/id/draft')) recordText(s.id);
       sessions = [...(sessions ?? []), s]; selectSession(s.id); await loadSessions();
       return {id: s.id};
     }
@@ -1177,7 +1181,7 @@
     {#if injectErr}<p class="note bad slim" role="alert" data-inject-error>{injectErr}</p>{/if}
     {#if mini && !reviewerSession}<MiniContext bind:this={miniContext} />{/if}
     {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
-    {:else}<ChatComposer bind:this={composer} draft={promptDraft} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (reading && streamKey !== key)} streaming={detached || (reading && streamKey === key)} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} jump={follow ? null : jump} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
+    {:else}<ChatComposer bind:this={composer} draft={promptDraft} {unrecorded} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (reading && streamKey !== key)} streaming={detached || (reading && streamKey === key)} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} jump={follow ? null : jump} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
       {acp} {mini} sendDisabled={checking || (acp && (blocked || acpUnavailable))} onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
     {/if}
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>

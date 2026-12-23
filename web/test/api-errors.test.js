@@ -74,3 +74,11 @@ test('a write without an answer has an unknown outcome, never a refusal; a read 
   assert.ok(!outcomeUnknown(await failed(() => api('/x'), async () => { throw new TypeError('Failed to fetch'); })), 'a read changes nothing');
   assert.ok(!outcomeUnknown(null) && !outcomeUnknown(''));
 });
+
+test('controllerClock: the clock difference comes from the Date header and fails to zero', async () => {
+  const {clockOffset} = await import('../src/lib/api.js');
+  const now = Date.parse('2026-12-01T10:00:00Z');
+  assert.equal(clockOffset('Tue, 01 Dec 2026 10:20:00 GMT', now), 20 * 60000);
+  assert.equal(clockOffset(null, now), 0);
+  assert.equal(clockOffset('not a date', now), 0);
+});

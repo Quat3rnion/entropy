@@ -100,6 +100,13 @@ function noteRead(status, retryAfter = null) {
   if (at > readLoad.retryAt) readLoad.retryAt = Math.min(at, Date.now() + 3600000);
 }
 
+/** How far the clock of the controller is ahead of `now`, from the Date header of an answer. 0 without a usable header. */
+export function clockOffset(header, now = Date.now()) {
+  const at = Date.parse(header ?? '');
+  return Number.isFinite(at) ? at - now : 0;
+}
+
+// options.onresponse gets the Response of a successful request, for a caller that needs a header.
 export async function api(path, options = {}) {
   const timeout = options.timeout ?? 12000, write = (options.method ?? 'GET') !== 'GET';
   let res;
@@ -129,6 +136,7 @@ export async function api(path, options = {}) {
       throw failure(`A proxy answered before the controller did. ${UNKNOWN_OUTCOME}`, {path, status: res.status, body, technical, unknown: true});
     throw failure(httpMessage(res.status, body, res.statusText), {path, status: res.status, body, technical});
   }
+  options.onresponse?.(res);
   return res.json();
 }
 

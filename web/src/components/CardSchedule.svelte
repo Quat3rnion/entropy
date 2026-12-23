@@ -1,8 +1,9 @@
 <script>
   // "Schedule this card": POST /api/cards/:id/schedule {kind}. The project comes from the card on the controller, so this form sends only the repeat. The card is readied and
   // dispatched whenever the schedule runs, and only when the dispatch plan allows it. Existing schedules of the card are listed from GET /api/schedules?project=.
-  import {untrack} from 'svelte';
+  import {onMount, untrack} from 'svelte';
   import InfoNote from './InfoNote.svelte';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {clock, relTime} from '../lib/format.js';
@@ -23,10 +24,13 @@
   const cardId = $derived(card.id), status = $derived(card.status);
   $effect(() => { cardId; open = false; actionErr = err = ''; f = {...blankSchedule()}; list = null; });
   $effect(() => { cardId; status; untrack(load); });
+  // Close keeps the choices, so they stay a draft. Cancel discards them.
+  const draft = {scope: 'card', label: 'card schedule', dirty: () => JSON.stringify(f) !== JSON.stringify(blankSchedule()), discard: () => { f = {...blankSchedule()}; open = false; actionErr = ''; }};
+  onMount(() => registerDraft(draft));
   async function create() {
     if (problem || ui.busy) return; actionErr = '';
     const ok = await submit(() => post(`/cards/${enc(card.id)}/schedule`, cardSchedulePayload(f)), 'Schedule created for this card.', card.title);
-    if (ok) { open = false; await load(); } else actionErr = ui.failure;
+    if (ok) { draft.discard(); await load(); } else actionErr = ui.failure;
   }
 </script>
 
@@ -53,7 +57,7 @@
         </div>
       {/if}
       {#if warn}<p class="hint warn-t" data-frequent>{warn}</p>{/if}
-      <div class="cluster"><button class="btn primary small" disabled={ui.busy || !!problem}>Create schedule</button><button type="button" class="btn small" onclick={() => (open = false)}>Cancel</button></div>
+      <div class="cluster"><button class="btn primary small" disabled={ui.busy || !!problem}>Create schedule</button><button type="button" class="btn small" onclick={() => { if (allowDiscard(draft)) open = false; }}>Cancel</button></div>
       {#if problem}<p class="hint xs" data-problem>Not ready: {problem}</p>{/if}
       {#if actionErr}<p class="note bad" role="alert" data-cs-action-error>{actionErr}</p>{/if}
     </form>

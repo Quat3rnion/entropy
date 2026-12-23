@@ -430,7 +430,40 @@ module.exports = suite('plan-review', [
     assert.equal(await detail.getByRole('button', {name: 'Preview card graph'}).count(), 0, 'nothing to preview');
     await t.shot('plans-cardgraph-no-steps-desktop.png');
   }},
-  {name: 'WRITE plans on the real controller: create and draft against the loopback swarm, edit, a stale-revision conflict adopts the server copy, request revision, re-draft, reject, re-draft and approve, with every decision recorded', writes: true, needs: ['project'], allowResourceErrors: true, fn: async t => {
+  {name: 'a plan conflict keeps the editor open with the typed text beside the newer version, and the operator chooses', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const fake = controller(t.page, 'plan-review'), posts = [], asked = []; let plan = artifact(), n = 1, readFails = false;
+    const newer = over => { plan = {...plan, revision: String(++n).padEnd(64, '0'), ...over}; };
+    await fake.route('GET /api/projects/{project}/plans', r => json(r, [plan]));
+    await fake.route('GET /api/plans/{id}', r => (readFails ? json(r, {error: 'busy'}, 503) : json(r, plan)));
+    await fake.route('POST /api/plans/{id}/edit', r => {
+      const body = r.request().postDataJSON(); posts.push(body);
+      if (body.revision !== plan.revision) return json(r, {error: 'the plan revision changed'}, 409);
+      newer({markdown: body.markdown}); return json(r, plan);
+    });
+    let mode = 'dismiss'; t.page.on('dialog', d => { asked.push(d.message()); return d[mode](); });
+    await t.open({view: 'plans'}); await openPlanRow(t);
+    const detail = t.page.locator('[data-plan-detail]'), form = t.page.locator('[data-plan-edit]'), box = form.locator('textarea'), save = form.getByRole('button', {name: 'Save plan'}), note = form.locator('[data-plan-conflict]');
+    const edit = async () => detail.getByRole('button', {name: 'Edit markdown'}).click();
+    await edit(); await form.getByRole('button', {name: 'Cancel edit'}).click(); assert.equal(await form.count(), 0); assert.deepEqual(asked, [], 'an unchanged edit asked');
+    await edit(); await box.fill('# My text\n\nTyped for minutes.'); await form.getByRole('button', {name: 'Cancel edit'}).click(); assert.equal(asked.length, 1, 'Cancel edit did not ask'); assert.match(await box.inputValue(), /Typed for minutes/);
+    const old = plan.revision; newer({markdown: '# Newer plan\n\nServer side change marker.\n'});
+    await save.click(); await note.waitFor(); assert.match(await box.inputValue(), /Typed for minutes/, 'the conflict dropped the typed text');
+    assert.match(await form.locator('[data-plan-newer]').innerText(), /Server side change marker/); assert.equal(posts.at(-1).revision, old);
+    assert.ok(await note.evaluate(e => e === document.activeElement), 'focus did not move to the conflict');
+    assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no sideways overflow');
+    await note.evaluate(e => e.scrollIntoView({block: 'start', behavior: 'instant'})); await t.page.evaluate(() => scrollBy(0, -140)); await t.shot(`plans-conflict-${t.vpName}.png`);
+    await form.locator('[data-plan-newer]').evaluate(e => e.scrollIntoView({block: 'center', behavior: 'instant'})); await t.shot(`plans-conflict-newer-${t.vpName}.png`);
+    await form.getByRole('button', {name: 'Use the newer version'}).click(); assert.equal(asked.length, 2); assert.match(await box.inputValue(), /Typed for minutes/);
+    await save.click(); await form.waitFor({state: 'detached'}); assert.equal(posts.length, 2); assert.equal(plan.markdown, '# My text\n\nTyped for minutes.');
+    // The newer copy cannot be read: the text stays, and the next save tries again.
+    await edit(); await box.fill('Second text'); newer({markdown: 'Third version'}); readFails = true; await save.click(); await t.page.locator('[data-plan-error]').waitFor(); assert.equal(await box.inputValue(), 'Second text');
+    readFails = false; await save.click(); await note.waitFor(); assert.equal(await box.inputValue(), 'Second text');
+    mode = 'accept'; await form.getByRole('button', {name: 'Use the newer version'}).click(); await detail.getByText('Third version').waitFor(); assert.equal(await form.count(), 0);
+    // A plan that cannot be edited any more: the text stays readable and Save is off.
+    mode = 'dismiss'; await edit(); await box.fill('Too late'); newer({state: 'approved', markdown: 'Approved version'}); await save.click(); await t.page.locator('[data-plan-error]').waitFor();
+    assert.equal(await box.inputValue(), 'Too late'); assert.ok(await save.isDisabled()); assert.match(await form.innerText(), /An approved plan is final/); await t.shot(`plans-conflict-final-${t.vpName}.png`);
+  }},
+  {name: 'WRITE plans on the real controller: create and draft against the loopback swarm, edit, a stale-revision conflict keeps the text and shows the server copy, request revision, re-draft, reject, re-draft and approve, with every decision recorded', writes: true, needs: ['project'], allowResourceErrors: true, fn: async t => {
     const model = await startModelServer();
     let providerId = '';
     try {
@@ -474,10 +507,13 @@ module.exports = suite('plan-review', [
       await editForm.getByRole('button', {name: 'Save plan'}).click();
       await t.page.locator('[data-plan-error]').waitFor({timeout: 20000});
       assert.match(await t.page.locator('[data-plan-error]').innerText(), /changed while you edited it[\s\S]*server copy is shown/);
-      assert.equal(await editForm.count(), 0, 'a lost edit must close the form and show the server copy');
-      await t.page.getByText('server side change marker').first().waitFor({timeout: 20000});
-      assert.equal(await t.page.getByText('Local edit that must lose').count(), 0, 'the lost edit must not show');
+      assert.match(await mdBox.inputValue(), /Local edit that must lose/, 'a conflict must keep the typed text');
+      await editForm.locator('[data-plan-newer]').getByText('server side change marker').first().waitFor({timeout: 20000});
       await t.shot('plans-conflict-desktop.png');
+      t.page.once('dialog', d => d.accept());
+      await editForm.getByRole('button', {name: 'Use the newer version'}).click();
+      await t.page.getByText('server side change marker').first().waitFor();
+      assert.equal(await t.page.getByText('Local edit that must lose').count(), 0, 'the discarded edit must not show');
 
       // 4. Request revision needs a recorded reason; the feedback must name the role to re-run,
       // because drafting from revision_requested is revision mode.

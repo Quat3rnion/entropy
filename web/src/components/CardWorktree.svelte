@@ -11,7 +11,7 @@
   import PhaseModelFields from './PhaseModelFields.svelte';
   import {phaseKey} from '../lib/phaseModels.js';
   import {ui, need, submit, projectRows} from '../lib/store.svelte.js';
-  import {api, put, del, enc} from '../lib/api.js';
+  import {api, put, del, enc, outcomeUnknown} from '../lib/api.js';
   import {gitQuery, groupBranches, branchOptions, worktreeBranch, overridePayload, dirtyRefusal, isNoDirectory, enrolledDirectory, NO_DIRECTORY} from '../lib/git.js';
   import {modeChoice, modeValue} from '../lib/planMode.js';
   import {provisionChoice} from '../lib/cardDetail.js';
@@ -48,7 +48,10 @@
   async function remove() {
     removeErr = '';
     const ok = await submit(async () => { const p = known?.path ?? ''; await del(`/cards/${enc(card.id)}/worktree`); wt = null; removed = true; gonePath = p; await loadBranches(); }, `Worktree removed. Branch ${branchName} stays.`, card.title);
-    if (!ok) removeErr = ui.failure;
+    if (ok) return;
+    removeErr = ui.failure;
+    // The removal can be complete although no answer arrived.
+    if (outcomeUnknown(removeErr)) { await loadBranches(); if (!brErr && !mine?.worktree) wt = null; }
   }
   async function saveOverride() {
     if (role || !dirtyForm) return;
@@ -80,7 +83,7 @@
         <div class="cluster row-acts">{#if known.fromList}<button class="btn small" disabled={loading} onclick={show} data-worktree-show>Show details</button>{/if}
           <ConfirmButton small label="Remove worktree" confirmLabel="Confirm remove" disabled={ui.busy} onconfirm={remove} /></div>
         {#if !removeErr}<p class="hint xs wrap-any" data-worktree-remove-note>This deletes the directory. Branch <code>{known.branch}</code> and its commits stay. You can provision the worktree again from the same branch.</p>{/if}
-        {#if removeErr}<p class="note bad" role="alert" data-worktree-remove-error><b>Not removed.</b> {removeErr}{#if dirty} <span class="block xs">Commit or stash the {dirty} {dirty === 1 ? 'file' : 'files'} in the worktree first. This page does not force a removal, because that would discard them.</span>{/if}</p>{/if}
+        {#if removeErr}<p class="note {outcomeUnknown(removeErr) ? 'warn' : 'bad'}" role="alert" data-worktree-remove-error><b>{outcomeUnknown(removeErr) ? 'Result not known.' : 'Not removed.'}</b> {removeErr}{#if dirty} <span class="block xs">Commit or stash the {dirty} {dirty === 1 ? 'file' : 'files'} in the worktree first. This page does not force a removal, because that would discard them.</span>{/if}</p>{/if}
       </div>
     {:else if branches === null && !brErr}<p class="hint">Looking for a worktree...</p>
     {:else}

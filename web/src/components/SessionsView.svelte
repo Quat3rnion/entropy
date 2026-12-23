@@ -46,7 +46,7 @@
   import {callImages, foldAttachments} from '../lib/images.js';
   import {runs as zenRuns, callStats, toolRuns} from '../lib/zen.js';
   import ToolGroup from './ToolGroup.svelte';
-  import {api, post, enc, apiUrl} from '../lib/api.js';
+  import {api, post, enc, apiUrl, clockOffset} from '../lib/api.js';
   import {polledRead} from '../lib/poll.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionLabel, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
   import {sessionSearchPath, searchProblem, searchCursor, SESSION_SEARCH_PAGE, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, reclaimTargets, runsCut, RUNS_PAGE, RECLAIM_DEFAULT_SECS, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
@@ -125,7 +125,7 @@
   const reclaimErr = $derived(reclaimFormError(reclaimSecs, reclaimLimit));
   // The form follows the scope of the list above it and shows each run that it will mark.
   const runProject = $derived(runScope === 'all' ? '' : ui.project);
-  const stale = $derived(reclaimErr ? [] : reclaimTargets(shownRuns, reclaimSecs, ui.now));
+  const stale = $derived(reclaimErr ? [] : reclaimTargets(shownRuns, reclaimSecs, ui.now + runClock));
   const reclaimNeed = $derived(need('POST', '/runs/reclaim'));
   const canReclaim = $derived(!ui.busy && !reclaimNeed && !reclaimErr && stale.length > 0);
   const openRunCard = id => { ui.view = 'board'; if (ui.view === 'board') selectCard(id, 'overview'); };
@@ -159,10 +159,12 @@
     try { const r = await api(`/sessions/${enc(id)}/injections`); if (id === ui.session) { inj = r; injErr = ''; } }
     catch (e) { if (id === ui.session) injErr = e.message; }
   });
+  // The controller compares heartbeats with its own clock, so the reclaim list uses that clock too.
+  let runClock = $state(0);
   const loadRuns = polledRead(async () => {
     // The stalled list marks the runs that stopped sending heartbeats; it is read again with the runs.
     const stalled = ui.project && refreshStalled(), limit = runLimit;
-    try { const r = await api(`/runs?finished=${limit}`); if (limit === runLimit) { runs = r; runsLimit = limit; runsErr = ''; } } catch (e) { runsErr = e.message; }
+    try { let ahead = 0; const r = await api(`/runs?finished=${limit}`, {onresponse: res => { ahead = clockOffset(res.headers.get('Date')); }}); if (limit === runLimit) { runs = r; runClock = ahead; runsLimit = limit; runsErr = ''; } } catch (e) { runsErr = e.message; }
     await stalled;
   });
   // The heading takes the focus when the last page removes the button.
@@ -275,7 +277,8 @@
     reclaimed = null; reclaimNote = '';
     await loadRuns();
     if (runsErr) { reclaimNote = 'The runs could not be read again, so nothing was marked. Try again.'; return; }
-    if (project !== runProject || reclaimTargets(shownRuns, reclaimSecs, Date.now()).some(r => !agreed.has(r.id))) { reclaimNote = 'The matching runs changed, so nothing was marked. Check the list, then select Reclaim again.'; return; }
+    // Two seconds more: the header has whole seconds, and the request itself takes time.
+    if (project !== runProject || reclaimTargets(shownRuns, reclaimSecs, Date.now() + runClock + 2000).some(r => !agreed.has(r.id))) { reclaimNote = 'The matching runs changed, so nothing was marked. Check the list, then select Reclaim again.'; return; }
     await submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit), ...(project && {project_id: project})}); }, 'Reclaim finished.');
     await Promise.all([loadRuns(), loadList()]);
   }
@@ -697,7 +700,7 @@
               <p><b>{stale.length} {stale.length === 1 ? 'run matches' : 'runs match'} now.</b> Reclaim marks each one as failed and stops its guarded commands. Its card keeps its status until you release it, or is blocked at the failure limit.</p>
               <ul class="plain stack tight">
                 {#each stale as r (r.id)}<li class="small wrap-any" data-reclaim-run={r.id}>{#if cardIds.has(r.card_id)}<button type="button" class="link" onclick={() => openRunCard(r.card_id)}>{cardTitle(r.card_id)}</button>{:else}{cardTitle(r.card_id)} <span class="faint">(not in this project)</span>{/if}
-                  <span class="faint">last report {relTime(r.last_heartbeat, ui.now)}, {r.failures} {r.failures === 1 ? 'failure' : 'failures'}.{' '}</span>{#if r.failures + 1 >= Number(reclaimLimit)}<b>Its card will be blocked.</b>{/if}</li>{/each}
+                  <span class="faint">last report {relTime(r.last_heartbeat, ui.now + runClock)}, {r.failures} {r.failures === 1 ? 'failure' : 'failures'}.{' '}</span>{#if r.failures + 1 >= Number(reclaimLimit)}<b>Its card will be blocked.</b>{/if}</li>{/each}
               </ul>
             </div>
           {:else}<p class="hint" role="status" data-reclaim-none>{runProject ? 'No run of this project' : 'No run'} was silent for this time.</p>{/if}

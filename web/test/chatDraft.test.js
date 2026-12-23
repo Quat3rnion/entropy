@@ -208,3 +208,61 @@ test('a discard with no draft on the controller sends nothing at all', async () 
   assert.deepEqual(calls, [['GET', undefined]]);
   assert.equal(draft.text, '');
 });
+
+// A controller that stores a write and then loses the answer.
+function lossy() {
+  const st = {stored: null, lose: 0, calls: []};
+  st.request = async (path, opts) => {
+    st.calls.push([opts?.method ?? 'GET', opts?.body ? JSON.parse(opts.body) : undefined]);
+    if (!opts) return {text: st.stored};
+    const body = JSON.parse(opts.body);
+    if (st.stored !== null && st.stored !== ((opts.method === 'PUT' ? body.expected : body.text) ?? null)) throw Object.assign(Error('changed'), {status: 409});
+    st.stored = opts.method === 'PUT' ? body.text : null;
+    if (st.lose-- > 0) throw Object.assign(Error('no answer'), {status: 0, unknown: true});
+    return {text: st.stored};
+  };
+  st.draft = createDrafts(st.request).forSession('op', 'p', 's');
+  return st;
+}
+
+test('a save whose answer was lost does not bring the older text back', async () => {
+  const st = lossy();
+  st.draft.edit('ab'); await st.draft.flush();
+  st.lose = 1; st.draft.edit('abc'); await st.draft.flush();
+  st.draft.edit('abc and more'); await st.draft.flush();
+  assert.equal(st.draft.text, 'abc and more');
+  assert.equal(st.stored, 'abc and more');
+  assert.deepEqual(st.calls.at(-1), ['PUT', {text: 'abc and more', expected: 'abc'}]);
+});
+
+test('after a lost answer, a draft of another tab still wins', async () => {
+  const st = lossy();
+  st.lose = 1; st.draft.edit('mine'); await st.draft.flush();
+  st.stored = 'theirs';
+  st.draft.edit('mine, longer'); await st.draft.flush();
+  assert.equal(st.draft.text, 'theirs');
+  assert.equal(st.stored, 'theirs');
+});
+
+test('a discard after a lost answer deletes the text that the controller stored', async () => {
+  for (const before of ['', 'old']) {
+    const st = lossy();
+    if (before) { st.draft.edit(before); await st.draft.flush(); }
+    st.lose = 1; st.draft.edit('secret'); await st.draft.flush();
+    st.draft.discard(); await st.draft.flush();
+    assert.equal(st.stored, null);
+    assert.equal(st.draft.text, '');
+  }
+});
+
+test('text without a session is separate for each chat scope and can be forgotten', async () => {
+  const {unrecordedText, forgetUnrecorded} = await import('../src/lib/chatDraft.js');
+  const a = unrecordedText('one/project-a');
+  a.text = 'typed';
+  assert.equal(unrecordedText('one/project-a').text, 'typed');
+  assert.equal(unrecordedText('one/project-b').text, '');
+  assert.equal(unrecordedText('two/project-a').text, '');
+  assert.equal(unrecordedText(''), null);
+  forgetUnrecorded();
+  assert.equal(unrecordedText('one/project-a').text, '');
+});

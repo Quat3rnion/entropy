@@ -48,7 +48,7 @@
       <Combo label="Owner profile" bind:value={() => choice, value => (field = accept({...field, value}, savedId, cardId))} {options} loading={rows === null} disabled={disabled || ui.busy}
         fallback={saved ? `${saved.name}${saved.archived ? ' (archived)' : ''}` : ''} empty="No active profiles in this project." placeholder="Search profiles" />
       {#if !disabled}<button class="btn" disabled={ui.busy || !options.some(row => row.value === choice) || !isDirty(field, savedId)} onclick={save}>Save owner profile</button>{/if}
-      <SettingsDraftStatus dirty={conflicted} disabled={ui.busy} discard={() => (field = track(savedId, cardId))} />
+      <SettingsDraftStatus label="owner profile" scope="card" dirty={!disabled && isDirty(field, savedId)} disabled={ui.busy} discard={() => (field = track(savedId, cardId))} />
       <RoleNeed need={required} what="change the owner profile" />
     </div>
   {/if}

@@ -1,4 +1,5 @@
 // Plain text for the board, Inspector, Queue and Activity views.
+import {outcomeUnknown} from './api.js';
 import {shortId, redactText, BLOCK_KINDS, STATUSES} from './format.js';
 
 // Operator moves are not the lifecycle transitions advertised in allowed_moves.
@@ -24,7 +25,9 @@ export function moveTarget(card, status) {
 export const runForAttempt = (runs, attemptId) => (attemptId && Array.isArray(runs) ? runs.find(r => r?.attempt_id === attemptId) ?? null : null);
 
 // A refused board move, in status names. The controller reason comes from the error body; the API path and the HTTP code are left out.
+// A move without an answer is not a refusal: its message keeps the words that outcomeUnknown() finds.
 export function moveRefusalText(title, from, to, err) {
+  if (outcomeUnknown(err)) return `The result of the move of "${title}" from ${from} to ${to} is not known. ${err.message}`;
   let reason = typeof err?.detail?.error === 'string' ? err.detail.error : String(err?.message ?? '');
   reason = reason.replace(/^\/\S*:\s*/, '').replace(/\s*\(\d{3}\)$/, '').trim().replace(/\.$/, '');
   return `The controller refused to move "${title}" from ${from} to ${to}${reason ? `: ${reason}` : ''}.`;

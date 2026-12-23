@@ -4,7 +4,9 @@
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import RoleNeed from './RoleNeed.svelte';
+  import SettingsDraftStatus from './SettingsDraftStatus.svelte';
   import {api, enc, put} from '../lib/api.js';
+  import {polledRead} from '../lib/poll.js';
   import {providerOptions, modelOptions} from '../lib/routing.js';
   import {ui, need, submit, refreshBoard, projectLabel} from '../lib/store.svelte.js';
 
@@ -15,38 +17,62 @@
   const choices = $derived(providerOptions(providers));
   const models = $derived(modelOptions(providers, provider));
   const valid = $derived(models.some(m => m.value === model));
-  const changed = $derived(enabled ? valid && (provider !== saved?.provider_id || model !== saved?.model) : !!saved);
-  const locked = $derived(ui.busy || !!admin);
+  const changed = $derived(edited && (!enabled || valid));
+  let saving = $state(false);
+  const locked = $derived(ui.busy || saving || !!admin);
 
-  async function load() {
-    loadError = '';
+  // The saved model that the unsaved choice was made from. No board poll reads this setting, so the panel reads it again.
+  let base = $state();
+  const same = (a, b) => a?.provider_id === b?.provider_id && a?.model === b?.model;
+  const edited = $derived(enabled !== !!saved || (enabled && !same({provider_id: provider, model}, saved)));
+  const conflict = $derived(edited && !same(base, saved) ? saved ? nameOf(saved) : 'automatic names off' : '');
+  const nameOf = row => `${choices.find(p => p.value === row.provider_id)?.label ?? row.provider_id} / ${row.model}`;
+  $effect(() => { if (!edited) base = saved; });
+  function show(row) { base = row; enabled = !!row; provider = row?.provider_id ?? ''; model = row?.model ?? ''; }
+
+  let writes = 0;
+  const load = polledRead(async () => {
+    const write = writes;
     try {
       const result = await api(path);
       if (result?.model !== null && !(result?.model?.provider_id && result.model.model)) throw new Error('Missing naming settings.');
-      saved = result.model;
-      enabled = !!saved; provider = saved?.provider_id ?? ''; model = saved?.model ?? '';
+      if (write !== writes) return; // A read from before a save has the old value.
+      const clean = saved === undefined || !edited;
+      saved = result.model; loadError = '';
+      if (clean || !edited) show(saved);
     } catch (e) {
+      if (saved !== undefined) return; // Keep the form when a later read fails.
       loadError = e.status === 404 ? 'This controller does not support automatic session names.' : `Naming settings unavailable: ${e.message}`;
     }
-  }
+  });
   async function loadProviders() {
     providerError = '';
     try {
       providers = (await api('/providers')).filter(p => p.enabled);
     } catch (e) { providerError = e.message; }
   }
-  onMount(() => { load(); loadProviders(); });
-  onMount(() => registerDraft({scope: 'view', label: 'session naming', dirty: () => saved !== undefined && !admin && (enabled !== !!saved || enabled && (provider !== saved?.provider_id || model !== saved?.model)),
-    discard: () => { enabled = !!saved; provider = saved?.provider_id ?? ''; model = saved?.model ?? ''; }}));
+  onMount(() => {
+    load(); loadProviders();
+    const timer = setInterval(() => { if (!document.hidden && !saving) load.tick(); }, 5000);
+    return () => clearInterval(timer);
+  });
+  onMount(() => registerDraft({scope: 'view', label: 'session naming', dirty: () => saved !== undefined && !admin && edited, discard: () => show(saved)}));
   onMount(() => registerDraft({scope: 'view', label: 'project naming preference', dirty: () => typeof current === 'boolean' && allow !== current, discard: () => { allow = current === true; }}));
 
   async function saveModel() {
     if (locked || !changed) return;
     saveError = '';
-    const target = enabled ? {provider_id: provider, model} : null;
-    const ok = await submit(() => put(path, {model: target}), 'Naming model saved.');
-    if (ok) saved = target;
-    else saveError = takeFailure();
+    const target = enabled ? {provider_id: provider, model} : null, shown = saved;
+    saving = true;
+    try {
+      // A model that another operator saved since the last read is shown first; the next press replaces it.
+      await load();
+      if (!same(shown, saved) || !edited) return;
+      writes++;
+      const ok = await submit(() => put(path, {model: target}), 'Naming model saved.');
+      if (ok) { saved = target; show(target); }
+      else saveError = takeFailure();
+    } finally { saving = false; }
   }
 
   const projectPath = $derived(`/projects/${enc(ui.project)}/settings`);
@@ -76,7 +102,7 @@
       <p class="hint" role="status">Loading naming settings…</p>
     {:else}
       <div class="form">
-        <p class="small wrap-any" role="status">Naming model: <b>{saved ? `${choices.find(p => p.value === saved.provider_id)?.label ?? saved.provider_id} / ${saved.model}` : 'Off by default'}</b></p>
+        <p class="small wrap-any" role="status">Naming model: <b>{saved ? nameOf(saved) : 'Off by default'}</b></p>
         <label class="check"><input type="checkbox" bind:checked={enabled} aria-describedby={saveError ? "naming-save-error" : undefined} disabled={locked}> Name new chats and sessions automatically</label>
         <p class="hint">A small model receives a short, redacted excerpt of the first user message. It receives no attachments or tool output. Your chat model, session goals and existing names stay unchanged.</p>
         {#if enabled}
@@ -89,8 +115,10 @@
           {#if providerError}<button class="btn small" onclick={loadProviders}>Retry providers</button>
           {:else if providers && model && !valid}<p class="note warn" role="status">The saved model is unavailable. Choose another model or turn off automatic names.</p>{/if}
         {/if}
+        <SettingsDraftStatus {conflict} />
         <div class="cluster">
           <button class="btn primary" disabled={locked || !changed} onclick={saveModel}>Save naming model</button>
+          <SettingsDraftStatus dirty={edited && !admin} disabled={locked} discard={() => { show(saved); saveError = ''; }} />
           <RoleNeed need={admin} what="changing the naming model" />
         </div>
         {#if saveError}<p class="note bad" role="alert" id="naming-save-error">{saveError}</p>{/if}

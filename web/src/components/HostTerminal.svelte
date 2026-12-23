@@ -75,7 +75,7 @@
       failures = 0;
       if (state === 'Reconnecting') {
         state = 'Connected'; terminal.options.disableStdin = false;
-        if (lostOutput) notice = `${notice} ${LOST_OUTPUT}`.trim();
+        if (lostOutput && !notice.includes(LOST_OUTPUT)) notice = `${notice} ${LOST_OUTPUT}`.trim();
         lostOutput = false;
       }
     } catch (e) {

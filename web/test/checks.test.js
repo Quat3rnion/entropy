@@ -35,3 +35,9 @@ test('the contract editor always offers the checks that Entropy records', async 
   assert.deepEqual(rows(['new', 'base'], ['base', 'lint'], ['regression', 'unit']), [
     ['regression', 'Entropy records it, recorded on this card'], ['base', 'Entropy records it, in the contract'], ['new', 'new name'], ['lint', 'in the contract'], ['unit', 'recorded on this card']]);
 });
+
+test('a required check with a recorded pass is not uncounted', async () => {
+  const {uncountedChecks} = await import('../src/lib/checks.js');
+  const recorded = [{name: 'unit-tests', passed: true}, {name: 'lint', passed: false}];
+  assert.deepEqual(uncountedChecks(['regression', 'unit-tests', 'lint', 'docs'], recorded), ['lint', 'docs']);
+});

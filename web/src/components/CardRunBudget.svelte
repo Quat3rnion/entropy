@@ -50,6 +50,6 @@
       <option value="off">Use saved limits</option>
     </select>
     <p class="hint" id="card-budget-help">Unlimited runs have no turn, time or run cost limit. The failed-attempt breaker and separate spending limits still apply.</p>
-    <SettingsActions label="Save card run budget" {dirty} {saving} {saved} {error} {reset} {role} what="changing the card run budget" />
+    <SettingsActions scope="card" label="Save card run budget" {dirty} {saving} {saved} {error} {reset} {role} what="changing the card run budget" />
   {/if}
 </form>

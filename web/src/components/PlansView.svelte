@@ -5,8 +5,8 @@
   // Ultra-plan mode (card t_91ba88ec), slice 3: the plan review surface. A plan artifact is a
   // Markdown deliverable the planning agents draft for the operator. The list and the detail follow
   // the Knowledge plans tab; the edit/approve/reject state machine follows CardPlan: every write
-  // carries the revision this panel last saw, a stale one surfaces the controller's 409 and the
-  // server copy is adopted instead of overwritten. Mutations are Operator-gated by the route hints.
+  // carries the revision this panel last saw, a stale one surfaces the controller's 409 and shows the
+  // server copy; an open edit stays open beside it, and the operator chooses. Mutations are Operator-gated by the route hints.
   // The final slice adds the card-graph preview: the proposed tree renders as a ghost graph (the
   // board's GraphView, nothing written), and generation carries the reviewed revision the preview
   // showed, exactly like the optimistic-revision contract everywhere else in this view.
@@ -41,7 +41,7 @@
   let selPlan = $state(''); // chosen only from the loaded rows; there is no ID entry anywhere
   let showNew = $state(false);
   let nTitle = $state(''), nPrompt = $state(''), nCeiling = $state('');
-  let editing = $state(false), draftMd = $state(''), editRevision = $state('');
+  let editing = $state(false), draftMd = $state(''), editRevision = $state(''), conflict = $state(false);
   let rationale = $state('');
   let drafting = $state({}); // plan id -> true while a draft request from this tab runs
   let error = $state('');
@@ -76,7 +76,7 @@
   $effect(() => {
     ui.project;
     selPlan = draftMd = editRevision = rationale = error = '';
-    nTitle = nPrompt = nCeiling = ''; showNew = editing = false;
+    nTitle = nPrompt = nCeiling = ''; showNew = editing = conflict = false;
     clearGraph(); plans = null; plansError = ''; load();
     return () => { scope++; loadSeq++; };
   });
@@ -88,7 +88,7 @@
   async function pickPlan(id, opener) {
     if (selPlan !== id) {
       if (!allowDiscard(reviewDraft)) return;
-      selPlan = id; editing = false; rationale = ''; error = ''; clearGraph();
+      selPlan = id; editing = conflict = false; rationale = ''; error = ''; clearGraph();
     }
     showBack = await planNav.reveal({list: listHeading, detail: () => planDetail, opener, show: tick});
   }
@@ -101,8 +101,14 @@
   const reviewDraft = {
     scope: 'view', label: 'plan review',
     dirty: () => !!rationale || (editing && draftMd !== originalMd),
-    discard: () => { editing = false; draftMd = rationale = ''; }
+    discard: () => { editing = conflict = false; draftMd = rationale = ''; }
   };
+  const editDraft = {label: 'plan edit', dirty: () => editing && draftMd !== originalMd, discard: () => {}};
+  function cancelEdit() {
+    if (!allowDiscard(editDraft)) return;
+    editing = conflict = false; draftMd = ''; error = '';
+    focusHeading();
+  }
   const newDraft = {
     scope: 'view', label: 'new plan',
     dirty: () => !!(nTitle || nPrompt || nCeiling === 0 || nCeiling),
@@ -137,14 +143,21 @@
     plans = i >= 0 ? plans.map(p => (p.id === updated.id ? updated : p)) : [...plans, updated];
   }
   async function focusHeading() { await tick(); heading?.focus(); }
-  // A write lost the revision race: read the controller's copy, show it, and say why.
+  // A write lost the revision race: read the controller's copy, show it, and say why. An open edit keeps its text; its next save
+  // carries the fresh revision, because the operator then sees the version that the save replaces.
+  let conflictNote = $state();
   async function loseRace(id, message, cause) {
     const origin = scope;
     const fresh = await api(`/plans/${enc(id)}`).catch(() => null);
     if (scope !== origin || selPlan !== id) throw cause;
     if (fresh) adopt(fresh);
-    editing = false;
-    throw new Error(message, {cause});
+    if (editing && fresh && fresh.revision !== editRevision) {
+      const typed = draftMd !== originalMd;
+      editRevision = fresh.revision; originalMd = fresh.markdown; conflict = typed;
+      if (!typed) draftMd = fresh.markdown;
+      await tick(); conflictNote?.focus();
+    }
+    throw new Error(fresh ? message : message.replace(/;[^;]*$/, '; the newer version could not be read. Try again.'), {cause});
   }
 
   // 1.06: scoped keys. Every write on one plan holds `plan:<id>`, so a second draft, edit, decision or generation on that plan
@@ -220,12 +233,12 @@
     if (!plan || !canEdit(plan.state)) return;
     originalMd = draftMd = plan.markdown;
     editRevision = plan.revision; // the revision this panel last saw; a save carries it
-    editing = true; error = '';
+    editing = true; conflict = false; error = '';
   }
 
   async function saveEdit() {
     const current = plan, origin = scope;
-    if (!current || !editing || isBusy(planKey(current.id)) || editNeed) return;
+    if (!current || !editing || isBusy(planKey(current.id)) || editNeed || !canEdit(current.state)) return;
     let failure = BUSY_TEXT;
     const ok = await submit(async () => {
       failure = '';
@@ -234,7 +247,7 @@
         if (scope !== origin) return;
         adopt(updated);
         if (selPlan !== current.id) return updated;
-        editing = false;
+        editing = conflict = false;
         error = '';
         await focusHeading();
         return updated;
@@ -400,13 +413,21 @@
                 <p class="note info" role="status" data-drafting>The planner agent is writing the deliverable. This runs on the controller and can take a few minutes.</p>
               {/if}
 
-              {#if editing && canEdit(plan.state)}
+              {#if editing && (canEdit(plan.state) || draftMd !== originalMd)}
                 <form class="form" aria-label="Edit plan markdown" data-plan-edit onsubmit={e => { e.preventDefault(); saveEdit(); }}>
+                  {#if conflict}
+                    <div class="note warn" role="group" aria-label="Plan conflict" tabindex="-1" bind:this={conflictNote} data-plan-conflict>
+                      <p><b>A newer version was saved while you edited.</b> Your text is not saved. The newer version is below your text.</p>
+                      <p>{#if canEdit(plan.state)}Save plan replaces the newer version with your text.{' '}{/if}Use the newer version discards your text.</p>
+                    </div>
+                  {/if}
                   <label class="field"><span>Markdown</span><textarea rows="12" bind:value={draftMd} disabled={planBusy}></textarea></label>
-                  <p class="hint">Saving checks revision <code>{shortId(editRevision)}</code>. A conflict means the plan changed since you opened it; the server copy is then shown.</p>
-                  <div class="cluster"><button class="btn primary" disabled={planBusy || !!editNeed}>Save plan</button>
-                    <button class="btn" type="button" disabled={planBusy} onclick={() => { editing = false; heading?.focus(); }}>Cancel edit</button></div>
+                  <p class="hint">Saving checks revision <code>{shortId(editRevision)}</code>. {conflict ? 'This is the newer version that is shown below.' : 'If the plan changed since you opened it, your text stays here and the newer version is shown.'}</p>
+                  {#if !canEdit(plan.state)}<p class="note warn" role="status">{lockReason(plan.state)} You can copy your text, but you cannot save it.</p>{/if}
+                  <div class="cluster"><button class="btn primary" disabled={planBusy || !!editNeed || !canEdit(plan.state)}>Save plan</button>
+                    <button class="btn" type="button" disabled={planBusy} onclick={cancelEdit}>{conflict ? 'Use the newer version' : 'Cancel edit'}</button></div>
                   <RoleNeed need={editNeed} what="editing the plan" />
+                  {#if conflict}<div class="stack tight" data-plan-newer><h3>Newer version</h3><Markdown text={plan.markdown} toggle label="Newer plan version" /></div>{/if}
                 </form>
               {:else if plan.markdown}
                 <Markdown text={plan.markdown} toggle label="Plan markdown" />

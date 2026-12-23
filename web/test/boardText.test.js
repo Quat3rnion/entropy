@@ -137,3 +137,12 @@ test('eventSummary: an automatic review request that was not sent, with a reason
   assert.equal(unsent({reason: 'No connection. token=sk-abcdefghijklmnop'}), 'Automatic review request not sent: No connection. token=[redacted]');
   assert.equal(eventLabel({kind: 'auto_review.unsent', detail: '{}'}), undefined);
 });
+
+test('moveRefusalText: a move without an answer is not a refusal', async () => {
+  const {outcomeUnknown} = await import('../src/lib/api.js');
+  const message = 'The connection to the controller ended without an answer. The controller can still be working on it. Check the current state before you do it again.';
+  const text = moveRefusalText('Probe', 'ready', 'todo', Object.assign(new Error(message), {unknown: true}));
+  assert.doesNotMatch(text, /refused/);
+  assert.match(text, /"Probe" from ready to todo/);
+  assert.ok(outcomeUnknown(text), 'the banner recognizes the outcome');
+});

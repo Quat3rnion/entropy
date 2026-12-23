@@ -16,6 +16,7 @@ export function allowDiscard(...records) {
   return true;
 }
 
-export function leaveDrafts(scope) {
-  return allowDiscard(...[...drafts].filter(record => !scope || record.scope === scope));
+// 'card' is a form inside a tab of the card inspector, 'inspector' a form above or below its tabs. Without a scope: every form.
+export function leaveDrafts(...scopes) {
+  return allowDiscard(...[...drafts].filter(record => !scopes.length || scopes.includes(record.scope)));
 }

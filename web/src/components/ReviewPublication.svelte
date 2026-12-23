@@ -7,7 +7,7 @@
 
   let {project, revision, policy, busy, approve} = $props();
   let options = $state([]), loading = $state(true), error = $state('');
-  let selected = $state(''), action = $state('branch');
+  let selected = $state(''), action = $state('branch'), removed = $state('');
   const target = $derived(options.find(option => option.value === selected));
   const draft = $derived(target?.platform === 'gitlab' ? 'draft MR' : 'draft PR');
   const selection = $derived(target && {
@@ -24,23 +24,24 @@
         ['github', 'gitlab'].includes(row.platform) && Array.isArray(row.roles) && row.roles.includes('publish_target'))
         .map(row => ({...row, value: JSON.stringify([row.id, row.repository_key]), label: `${row.host}/${row.repository}`, sub: row.platform}));
       error = '';
+      // Only a good read can remove the chosen destination, and the form says so: approval then uses the primary upstream.
+      if (selected && !options.some(option => option.value === selected)) { removed = chosen; selected = ''; action = 'branch'; }
     }).catch(() => {
       if (!current) return;
-      options = [];
-      error = 'Secondary destinations unavailable.';
+      error = options.length ? 'the newest destinations. The last list is shown.' : 'Secondary destinations unavailable.';
     }).finally(() => { if (current) loading = false; });
     return () => { current = false; };
   });
-  $effect(() => {
-    if (selected && !target) { selected = ''; action = 'branch'; }
-  });
+  let chosen = '';
+  function choose() { action = 'branch'; removed = ''; chosen = target?.label ?? ''; }
 </script>
 
 {#if revision}
   <Combo label="Secondary destination" bind:value={selected} {options} {loading} {error}
-    disabled={busy} clearable={!busy} onchange={() => action = 'branch'}
+    disabled={busy} clearable={!busy} onchange={choose}
     placeholder="Use primary upstream" empty="No secondary publish targets registered." />
 {/if}
+{#if removed}<p class="note warn slim wrap-any" role="alert" data-destination-removed>The destination <strong>{removed}</strong> is not registered any more. Approval now uses the primary upstream. Choose another destination if you do not want this.</p>{/if}
 {#if target}
   <label class="field">Publication action
     <select bind:value={action} disabled={busy}>

@@ -1,6 +1,6 @@
 <script>
   import Dialog from './Dialog.svelte';
-  import {api, enc, post} from '../lib/api.js';
+  import {api, enc, post, outcomeUnknown} from '../lib/api.js';
   import {redactText} from '../lib/format.js';
   import {restoreModel} from '../lib/checkpoints.js';
   let {checkpoint, onclose, onrestored, onredo} = $props();
@@ -41,7 +41,8 @@
     <div class="note bad cluster between" role="alert" data-diff-error><p>The restore preview could not be read: {readError}</p>
       <button type="button" class="btn small" onclick={() => reads++}>Retry</button></div>
   {/if}
-  {#if error}<p class="note bad" role="alert" data-restore-error>{result ? 'Redo was refused' : 'The restore was refused'}: {error} No files were reported as {result ? 'redone' : 'restored'}. {result ? '' : 'Review the preview, then confirm again or close.'}</p>{/if}
+  {#if error && outcomeUnknown(error)}<p class="note warn" role="alert" data-restore-error><b>Result not known.</b> {error}</p>
+  {:else if error}<p class="note bad" role="alert" data-restore-error>{result ? 'Redo was refused' : 'The restore was refused'}: {error} No files were reported as {result ? 'redone' : 'restored'}. {result ? '' : 'Review the preview, then confirm again or close.'}</p>{/if}
   {#if !data && !readError}<p role="status">Loading the diff…</p>{/if}
   {#if data}
     <p role="status">{redone ? 'Redo complete.' : result ? 'Restore complete.' : 'Review these changes before you restore.'}</p>

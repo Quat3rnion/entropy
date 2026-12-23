@@ -674,7 +674,9 @@ and error states, and the Markdown deliverable with its sections, steps,
 provenance and spend. The five states (`drafting`, `ready_for_review`,
 `approved`, `rejected`, `revision_requested`) show as labelled pills. Every
 write carries the revision the panel last saw; a 409 shows the controller
-conflict and adopts the server copy. Decisions (approve, reject, request
+conflict and adopts the server copy. An open edit stays open with its text
+(`data-plan-conflict`) and the newer version below it: Save plan sends the
+fresh revision, and Use the newer version discards the text. Decisions (approve, reject, request
 revision) and card generation are Operator-gated by the route hints; reject
 and request revision need a recorded reason, and the reviewer comes from the
 signed-in principal, never from the request body. The card-graph preview
@@ -713,7 +715,15 @@ rules and the graph adapter live in `lib/planReview.js`.
   - A partial result keeps what loaded (`readAll`).
 - **Unsaved edits.** Each form with a dirty state calls `registerDraft()` (`lib/unsaved.js`) with a label, `dirty()` and `discard()`.
   `SettingsActions` and `SettingsDraftStatus` do it for their panel. A view, project or Control Center section change then asks once
-  before it removes the form. Use `allowDiscard()` for a row change inside one panel.
+  before it removes the form. Use `allowDiscard()` for a row change inside one panel. In the card inspector use scope `card` for a form
+  inside a tab (a tab or card change asks) and `inspector` for a form outside the tabs (only a card change asks). `dirty()` is false when
+  nothing was typed and after a successful save.
+- **Saved values can change during an edit.** Keep each field in `lib/settingsDraft.js` (`track`, `rebase`, `conflictOf`): an untouched field
+  follows the saved value, an edit stays, and `data-draft-conflict` names the newer value. A form that sends a whole record reads it again
+  before the write, and does not write on that press when it changed. A failed read keeps the last options and the choice.
+- **Chat text.** A session draft is on the controller; only Discard draft and an accepted send delete it, so New chat keeps it. Text without
+  a session stays in tab memory for its account and project (`unrecordedText()` in `lib/chatDraft.js`), never in browser storage or a URL. An
+  accepted send, New chat in the blank chat and a sign-in change clear it.
 - **Results on a phone.** While the card sheet covers the page, `App.svelte` gives its result region to the inspector (`outcome`), so
   the operator sees and hears each result. Do not put a second message system in a tab.
 - **Prerequisites are actionable.** When a view needs data from another

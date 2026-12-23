@@ -1,4 +1,5 @@
 <script>
+  import {onMount} from 'svelte';
   import StateArt from './StateArt.svelte';
   import StalledMark from './StalledMark.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -20,6 +21,7 @@
   import Goals from './Goals.svelte';
   import {ui, need, cards, cardChoices, createCard, createTriage, selectCard, cardContextOf, cardSpendingOf, refreshBoard} from '../lib/store.svelte.js';
   const unavailable = $derived(ui.boardErrors.some(error => error.startsWith('board:')));
+  import {registerDraft} from '../lib/unsaved.js';
   import RoleNeed from './RoleNeed.svelte';
   const opNeed = $derived(need('POST', '/projects/id/cards'));
   import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions, closesDependency} from '../lib/format.js';
@@ -45,10 +47,12 @@
   const listRows = $derived(ui.grouped
     ? groups.flatMap(g => [{id: `group:${g.status}`, group: g.status, count: g.rows.length}, ...g.rows])
     : flat);
+  function clearNew() { title = body = ''; deps = []; priority = 0; open = false; }
+  onMount(() => registerDraft({scope: 'view', label: 'new card', dirty: () => !!(title || body || priority || deps.length), discard: clearNew}));
   async function submit(e) {
     e.preventDefault();
     const ok = start === 'triage' ? await createTriage({title, body, priority}) : await createCard({title, body, priority, dependencies: [...deps]});
-    if (ok) { title = body = ''; deps = []; priority = 0; open = false; }
+    if (ok) clearNew();
   }
   // 3.01: one project-scoped summary gives the owner and attempts of every card; loading and unavailable are explicit.
   const owner = c => metaCell(ui.metaState, ui.meta, c.id, 'owner');

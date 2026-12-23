@@ -9,7 +9,7 @@
   let {events, checks, compact = false} = $props();
   const contract = $derived(events ? contractFrom(events) : null);
   const rows = $derived(contractRows(contract?.checks ?? [], checks ?? [], checkState));
-  const uncounted = $derived(uncountedChecks(contract?.checks));
+  const uncounted = $derived(uncountedChecks(contract?.checks, checks));
   const notRun = $derived(rows.required.filter(r => r.state === 'not_run').length);
   const notPassed = $derived(rows.required.filter(r => r.state !== 'passed').length);
 </script>

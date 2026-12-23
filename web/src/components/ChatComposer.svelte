@@ -21,7 +21,7 @@
   import PendingQueue from './PendingQueue.svelte';
   import ChatInputDivider from './ChatInputDivider.svelte';
 
-  let {text = $bindable(''), draft = null, sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
+  let {text = $bindable(''), draft = null, unrecorded = null, sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
     onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
     conversation, agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject, jump = null,
     acp = false, mini = false, sendDisabled = false} = $props();
@@ -63,7 +63,8 @@
   $effect(() => {
     const session = sid, current = draft, visit = ++epoch;
     hist = {index: null, draft: ''}; draftState = '';
-    text = current?.text ?? '';
+    // Without a session the text is only in this tab's memory (unrecordedText in chatDraft.js).
+    text = current?.text ?? unrecorded?.text ?? '';
     if (!current) return;
     const off = current.subscribe(state => {
       draftState = state;
@@ -87,6 +88,7 @@
   });
   function setText(value) {
     text = value; edits++;
+    if (unrecorded) unrecorded.text = value;
     if (!draft || need('PUT', '/sessions/id/draft')) return;
     // Persist only the typed prompt. Inline chip tokens and uploaded records
     // stay in the attachment flow. Preserve indentation and trailing newlines.
@@ -107,6 +109,11 @@
   }
   export function discardDraft() {
     if (draft && !need('DELETE', '/sessions/id/draft') && (draft.present || draftState === 'loading')) draft.discard();
+    clearInput();
+  }
+  /** Empty the message box only. A saved draft of the session stays on the controller. */
+  export function clearInput() {
+    if (unrecorded) unrecorded.text = '';
     text = ''; chips = []; undo = null; caret = 0; hist = {index: null, draft: ''}; area?.focus();
   }
   // M7.27: only the skills this message names ($name) show as chips; removing one removes its tokens from the text.
@@ -157,12 +164,13 @@
 
   async function send(action = (streaming ? 'queue' : 'send')) {
     if (sending || injecting || !text.trim() || !project || opNeed || locked || sendDisabled || (acp && held)) return;
-    const message = text, visit = epoch, owner = draft;
+    const message = text, visit = epoch, owner = draft, kept = unrecorded;
     // Draft cleanup never runs here for a send: the send handler owns it and
     // only fires after the controller accepted the turn for good. A refused or
     // broken send keeps the draft, so the prompt is never lost.
     const accepted = () => {
       ui.chatHistory[historyScope] = pushHistory(ui.chatHistory[historyScope], message);
+      if (kept?.text === message) kept.text = '';
       if (visit !== epoch || text !== message) return false;
       hist = {index: null, draft: ''}; text = ''; caret = 0;
       return true;

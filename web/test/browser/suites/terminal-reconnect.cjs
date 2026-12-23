@@ -56,7 +56,7 @@ module.exports = suite('terminal-reconnect', [
       st.output += `after ${how} `; st.fail.poll = null;
       await button(t, 'Try now').press('Enter'); await badge(t, 'Connected'); await seen(t, `after ${how}`);
     }
-    assert.match(await t.page.locator('[data-terminal-notice]').innerText(), /Some output can be missing/);
+    assert.equal(await t.page.locator('[data-terminal-notice]').innerText().then(x => x.match(/Some output can be missing/g)?.length), 1, 'the notice is missing or repeated');
     await noOverflow(t); await t.shot(`terminal-back-${t.vpName}.png`);
     // The panel also polls again without help.
     st.fail.poll = 503; await badge(t, 'Reconnecting'); st.fail.poll = null; await badge(t, 'Connected');

@@ -8,6 +8,19 @@ import {api, enc} from './api.js';
 // resolved at send time against that same confirmed state, and it is never an
 // unconditional DELETE while the initial read is unresolved. The caller defers
 // send cleanup until the controller accepted the turn for good.
+//
+// Text typed before a session exists has no draft on the controller. It stays
+// in this tab's memory for its chat scope (account and project) only.
+const unrecorded = new Map();
+export function unrecordedText(scope) {
+  return scope ? {
+    get text() { return unrecorded.get(scope) ?? ''; },
+    set text(value) { if (value) unrecorded.set(scope, value); else unrecorded.delete(scope); },
+  } : null;
+}
+/** A sign-in change: the next person at this tab must not see the text. */
+export const forgetUnrecorded = () => unrecorded.clear();
+
 export function createDrafts(request = api) {
   const sessions = new Map();
   return {forSession(scope, project, session, authorized = () => true) {
@@ -20,10 +33,20 @@ export function createDrafts(request = api) {
     // no draft was confirmed. It is the version every conditional write carries.
     let text = '', present = false, seen = null, revision = 0, readId = 0, pending, afterSave,
       status = 'loading', timer, flight, discardAfterRead = false;
+    // Texts of saves without a known result: the controller may hold one of them.
+    const lost = new Set();
     const listeners = new Set();
     function notify(value) { status = value; for (const fn of listeners) fn(value); }
     function release() {
       if (!listeners.size && !pending && !flight && sessions.get(key) === draft) sessions.delete(key);
+    }
+    // True when the controller holds a text of this adapter whose answer was
+    // lost. It is then the confirmed version, not a draft of another tab.
+    async function foundLost() {
+      const row = await request(path);
+      if (!lost.delete(row?.text)) return false;
+      seen = row.text;
+      return true;
     }
     async function flush(keepalive = false) {
       clearTimeout(timer);
@@ -35,6 +58,12 @@ export function createDrafts(request = api) {
           // A discard travels as a marker: its comparison text is the state
           // confirmed when it reaches the wire, after any queued save landed.
           // With nothing confirmed there is nothing to discard, so it is a no-op.
+          try {
+            if (op.discard && seen === null && lost.size && !(await foundLost())) lost.clear();
+          } catch {
+            if (op !== pending) continue;
+            notify('local'); break;
+          }
           const wire = op.discard
             ? (seen === null ? null : {method: 'DELETE', body: JSON.stringify({text: seen})})
             : {method: 'PUT', body: JSON.stringify({text: op.text, expected: seen})};
@@ -43,10 +72,14 @@ export function createDrafts(request = api) {
             // A newer local edit can replace pending while this request is
             // in flight. Its comparison must still include our accepted edit.
             seen = op.discard ? null : op.text;
+            lost.clear();
             if (op === pending) {
               pending = afterSave; afterSave = null; if (!pending) notify('saved');
             }
           } catch (e) {
+            if (!op.discard && !(e.status >= 400 && e.status < 500)) lost.add(op.text);
+            if (op !== pending) continue;
+            if (e.status === 409 && lost.size && await foundLost().catch(() => false)) continue;
             if (op !== pending) continue;
             if (afterSave) { pending = afterSave; afterSave = null; continue; }
             // The controller holds a different draft: this conditional write

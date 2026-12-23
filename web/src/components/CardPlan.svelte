@@ -1,17 +1,18 @@
 <script>
   import ConfirmButton from './ConfirmButton.svelte';
   import RoleNeed from './RoleNeed.svelte';
-  import {tick} from 'svelte';
+  import {onMount, tick} from 'svelte';
   import {api, enc} from '../lib/api.js';
   import {redactText} from '../lib/format.js';
   import {PLAN_FIELDS, planFields, planDraft, planProblem, decisionProblem} from '../lib/planMode.js';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {ui, need, submit, isBusy, refreshDetail, refreshBoard} from '../lib/store.svelte.js';
 
   let {card, onrunning} = $props();
   const plan = $derived(card.plan);
   const path = $derived(`/cards/${enc(card.id)}/plan`);
   const role = $derived(need('PATCH', path));
-  let fields = $state(planFields()), editing = $state(false), editRevision = $state(0), comment = $state('');
+  let fields = $state(planFields()), editing = $state(false), editRevision = $state(0), comment = $state(''), original = '', deciding = false;
   let error = $state(''), heading = $state();
   const busy = $derived(isBusy(`card:${card.id}`));
   const draft = $derived(planDraft(fields));
@@ -20,9 +21,15 @@
   const rejectProblem = $derived(decisionProblem(comment, true));
   const waiting = $derived(card.status === 'plan_ready');
 
+  // The text of a decision that is on its way is not a draft: a run can take minutes after the approval.
+  const edited = {label: 'card plan', dirty: () => editing && JSON.stringify(fields) !== original, discard: () => { editing = false; }};
+  onMount(() => registerDraft({scope: 'inspector', label: 'card plan', dirty: () => (!!comment.trim() && !deciding) || edited.dirty(), discard: () => { comment = ''; editing = false; }}));
+  function cancelEdit() { if (allowDiscard(edited)) { editing = false; heading?.focus(); } }
+
   function edit() {
     error = '';
     fields = planFields(plan.draft);
+    original = JSON.stringify(fields);
     editRevision = plan.revision;
     editing = true;
   }
@@ -30,7 +37,7 @@
     const id = card.id, title = card.title, key = `card:${id}`, edit = action === 'edit';
     if (role || isBusy(key)) return;
     const payload = edit ? {revision: editRevision, draft} : {revision: plan.revision, comment, ...(run ? {} : {run:false})};
-    error = '';
+    error = ''; deciding = !edit;
     if (!edit && run) onrunning?.(id, true);
     // 1.06: the card key, not the global lock. A run elsewhere does not block this decision; a second press here starts nothing.
     let failure = 'This card already has an action in progress. Wait for it to finish.';
@@ -57,6 +64,7 @@
         heading?.focus();
       }
     } finally {
+      deciding = false;
       if (!edit && run) onrunning?.(id, false);
     }
   }
@@ -85,7 +93,7 @@
       {#if problem}<p class="hint bad-t" data-problem>{problem}</p>{/if}
       <div class="cluster">
         <button class="btn small primary" disabled={busy || !!role || !!problem}>Save plan</button>
-        <button class="btn small" type="button" disabled={busy} onclick={() => { editing = false; heading?.focus(); }}>Cancel edit</button>
+        <button class="btn small" type="button" disabled={busy} onclick={cancelEdit}>Cancel edit</button>
       </div>
     </form>
   {:else if plan.draft && plan.state !== 'planning'}
