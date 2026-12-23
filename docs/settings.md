@@ -96,8 +96,9 @@ change them and never displays secret values:
   and the project roots on the Projects page. The controller checks whether
   it can create a project folder in each root and reports a reason for a
   root that it cannot use.
-- `TMPDIR` - root for scratch files and worktrees. Use a directory under
-  `/arboretum`.
+- `TMPDIR` - root for scratch files and worktrees. If unset, the controller
+  uses `scratch/` in the state directory. If you set it, use a private
+  directory that the system does not clean.
 
 Where no endpoint exposes a value, the Runtime panel says so instead of
 showing a guessed number.

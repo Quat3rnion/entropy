@@ -682,7 +682,9 @@ services.
    isolation is available. Phone local mode also reports
    `platform: "android_local"` to its launcher.
 
-2. Open the web panel or use the open application. On a new controller,
+2. Finish the first-owner setup before you make the controller reachable.
+   Until an owner exists, the first caller can create it.
+   Open the web panel or use the open application. On a new controller,
    the operator must select a name and password and create the first owner.
    If the panel opens with sign-in off, use **Control Center > Access**
    to create the owner, then select **Turn sign-in on** and confirm.

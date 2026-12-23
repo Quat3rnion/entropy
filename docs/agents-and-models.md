@@ -159,6 +159,10 @@ unchanged. The agent must request a new approval.
 | POST | `/api/permissions/approvals/:id/approve` | Decide. `remember` accepts `once`, `session` or `project`; an empty body means `once`. Exact proposals need `reviewed_hash` equal to the pending row's `arguments_hash`. |
 | POST | `/api/permissions/approvals/:id/deny` | Deny. |
 
+A `resource_run` command that the controller cannot analyse asks each time.
+You can approve it only once. A remembered approval for such a command does not
+match.
+
 For an ordinary `agent_edit` definition proposal or `agent_delete` proposal,
 a signed-in Operator or higher can approve the exact preview once. A policy
 proposal needs one signed-in Admin or Owner approval. Operators can read or
@@ -213,6 +217,11 @@ Agent tools:
   `new_string`, `file_path` and `file_content`.
 - `skills_list` returns names, scope, status and trust.
 - `skill_view` returns instructions and files for one skill.
+
+`skill_manage` changes only skills of the current project. It can also create a
+proposal with user scope. A change to an approved skill removes its approval. It
+cannot delete an approved skill. See
+[Skills, MCP servers and plugins](skills-and-mcp.md#skills).
 
 A skill created by an agent is a proposal. Its status is `available` and its
 `trusted` flag is false. An operator must trust, install and enable it before

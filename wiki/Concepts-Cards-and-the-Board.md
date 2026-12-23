@@ -77,7 +77,7 @@ Use `experiment request` for these operations. Set the provider policy before yo
 3. Approve the measurement contract with `"tools":["measure","agent","handbook"]` to permit agent runs and offline reference queries. Use `{"op":"agent_approve","card":"<card>","variant":"<variant>","revision":"<revision>","limits":{"provider":"<provider>","scope":"personal","turns":3,"micros":50000,"deadline":<unix-seconds>}}` with the deadline replaced by a Unix timestamp. The model budget is in millionths of a US dollar. The task deadline cannot exceed the contract deadline.
 4. The variant author starts the task with `{"op":"agent_start","card":"<card>","id":"<task>"}`. Inspect the card to see the selected provider, task state and budget. To request cancellation, change the operation to `"op":"agent_cancel"`.
 
-An unknown outcome keeps the reservation. Do not repeat the request. After an independent check, the controller owner can use `{"op":"agent_reconcile","card":"<card>","id":"<task>","evidence":"<reason>"}`. This closes the task as failed and retains its full cost against the card budget.
+An unknown outcome keeps the reservation. Do not repeat the request. After an independent check, the controller owner can use `{"op":"agent_reconcile","card":"<card>","id":"<task>","evidence":"<reason>"}`. This closes the task as failed and retains its full cost against the card budget. If the process of the task is gone, the Owner can do this at once.
 
 Open internet access can bypass the provider policy. It requires the project network permission, both `"shell"` and `"internet"` in the contract, and `"acknowledge_open_egress":true` in the task limits. It does not grant host access.
 
@@ -202,8 +202,10 @@ Auto-dispatch starts Ready cards without a reviewer; a finished card then goes
 to Review for you. A triaged card runs the reviewer flow only when the project
 has an approved reviewer. Automatic workers must follow project policy. If the reviewer profile or its agent changes, an administrator must
 confirm the reviewer again. Sign-off does not replace required publication
-checks. If automatic review cannot finish, inspect the card and use the
-manual review controls.
+checks. After a temporary problem, such as a paused provider, a spending limit
+or a reviewer that is not reachable, automatic review waits, tells you, and
+tries again. **Run review** stays available. If automatic review cannot finish,
+inspect the card and use the manual review controls.
 
 For a card already in **Review**, open **Workflow**. Expand **Candidate
 diff** to inspect the patch or add inline comments. Collapse it to reach

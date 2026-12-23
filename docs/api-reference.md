@@ -139,6 +139,9 @@ initialization with an unknown result.
 | GET | `/api/tools` | Tool names and input schemas. |
 | GET | `/api/tools/catalogue?project=&profile=` | Tool inventory for the selected project and profile. The inventory does not authorize calls. |
 
+A `resource_run` command that the controller cannot analyse offers only `once`
+in `remember_options`.
+
 The two `create` routes and the two `PATCH` routes accept a new `model` value
 only if it is empty, `route:<key>`, or `<provider-id>/<model-id>` from the
 provider list. A stored value stays valid until you change it.
@@ -178,6 +181,9 @@ override a permission rule or a dependency. Card history is available at
 | GET | `/api/providers/antigravity/start?project=` | Start Antigravity OAuth. Returns `{url, verifier, redirect_uri}`. The authorization URL contains the state. |
 | POST | `/api/providers/antigravity/exchange` | Exchange `{code, state}`. Include `name` and `endpoint` (and optional `model`) to create a provider with an encrypted credential. Without them the response contains a sensitive `refresh_pair`; do not log it. |
 | POST | `/api/providers/:id/antigravity/refresh` | Test the saved OAuth credential. Returns project, expiry and an email hint, not the credential. |
+
+Provider writes and tests need the Admin role when sign-in is on. The API does
+not return stored key material.
 
 ## Chat and commands
 
@@ -382,14 +388,14 @@ See `docs/git-views.md` for the safety model and shapes.
 | --- | --- | --- |
 | GET | `/api/projects/:id/git/remotes` | Remote names and display-only fetch and push URLs from the enrolled checkout. |
 | GET | `/api/git/overview?project=` | Timeline, branches, stashes and status in one call. |
-| GET | `/api/git/timeline?project=&since=&first_parent=` | Bounded, topologically stable commit page. |
+| GET | `/api/git/timeline?project=&since=&first_parent=&branch=` | Bounded, topologically stable commit page. `branch` and `since` take a branch name or an object ID only. |
 | GET | `/api/git/commit?project=&sha=` | Commit summary and bounded patch. |
 | GET | `/api/git/file_history?project=&path=` | Commits touching one file. |
 | GET | `/api/git/branches`, `/api/git/stashes?project=` | Branch and stash listings. |
 | POST | `/api/git/branches` | create, checkout_new, checkout, delete (merged only). |
 | POST | `/api/git/stashes` | push, apply, pop, drop. |
-| GET | `/api/cards/:id/worktree` | Provision or show the card's isolated worktree. |
-| DELETE | `/api/cards/:id/worktree?force=1` | Remove it; refuses while dirty without force. |
+| GET | `/api/cards/:id/worktree` | Provision or show the card's isolated worktree. It uses an existing card branch again. |
+| DELETE | `/api/cards/:id/worktree?force=1` | Remove it and keep the card branch. Without force, refuses uncommitted files or commits on no branch. |
 
 The remotes response is `{remotes: [{name, fetch, push}]}`. `fetch` and `push`
 are lists. If the local config has no push URLs for a remote, `push` is the
@@ -663,6 +669,11 @@ When sign-in is off, routes that explicitly require sign-in still check roles.
 These rules apply to each `/api` request, including streams and file uploads.
 A refused request returns 403, or 415 for the content type.
 
+The server also limits each request. The request head can have 64 KiB and 128
+headers. The server refuses an unclear body length. A caller without access can
+send at most 256 KiB. A route accepts at most 64 MiB, unless the route states
+another limit. A connection that sends nothing closes after 3 minutes.
+
 While sign-in is off:
 
 - The request must come from the controller host.
@@ -675,6 +686,11 @@ While sign-in is off:
 - A write with a body must send `Content-Type: application/json`.
   `POST /api/messages` also accepts `multipart/form-data`. For a write without
   a body, or for an upload, the same-origin rule protects the request.
+
+While sign-in is off, and `ENTROPY_ALLOW_OPEN_LISTEN` is not set, the
+controller also refuses a request that has a forwarding header, such as
+`X-Forwarded-For` or `Forwarded`. A proxy that adds
+no such header is not detected. Turn sign-in on before you use a reverse proxy.
 
 With `ENTROPY_ALLOW_OPEN_LISTEN=1`, the controller also accepts clients on
 other hosts, and a `Host` that is an IP address or the host name in

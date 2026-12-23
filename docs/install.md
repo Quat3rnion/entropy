@@ -26,6 +26,9 @@ systemctl enable --now entropy
 Or run `ENTROPY_STATE_DIR=/var/lib/entropy ENTROPY_LISTEN=127.0.0.1:8080
 /opt/entropy/bin/entropy-server` directly.
 
+Finish the first-owner setup before you make the controller reachable. Until an
+owner exists, the first caller can create it.
+
 While sign-in is off, `/api` accepts only a loopback `Host` and same-origin
 browser requests. A client that sends a request body must send
 `Content-Type: application/json`.
@@ -348,6 +351,35 @@ state directory, and cloned projects in `projects/`. `TMPDIR` replaces the
 does not move or delete earlier clones. Do not delete an earlier scratch
 directory while a project or a card uses it.
 
+### Files of managed commands
+
+A managed command always undoes a change that it must not make. It uses these
+items in the state directory:
+
+- `command-quarantine/` holds the content that the controller moved away. The
+  command output names the location. Entries stay for up to 30 days.
+- `command-originals/` holds copies of workspace files, so that the controller
+  can restore them.
+- `command-recovery-*` files hold earlier content that the controller could not
+  put in the quarantine. The controller does not remove them.
+
+These items can contain project data and secrets. The backup scripts include
+them.
+
+Before a command that can write the shared workspace starts, the controller
+checks the size of `command-quarantine/`. Above 10 GiB, it removes the oldest
+entries that are older than 24 hours. If the folder is still above 10 GiB, the
+command does not start and the error names the folder. There is no size limit
+while a command runs.
+
+A restored file that had more than one hard link before the command becomes a
+separate file.
+
+### First start steps
+
+Finish the first-owner setup before you make the controller reachable. Until an
+owner exists, the first caller can create it.
+
 1. Start the controller. It creates its SQLite schema on open; there is no
    separate migration step for the first start.
 2. Set up a project on the **Projects** page. **New** creates one Git
@@ -360,6 +392,26 @@ directory while a project or a card uses it.
 3. Create cards with `POST /api/projects/:id/cards` and mark one Ready with
    `POST /api/cards/:id/ready`. Creating or viewing a card never starts it.
 4. Set `ENTROPY_CAPACITY` to the number of concurrent runs (default 2).
+
+## Push relay
+
+`entropy-push-relay` is a separate program that sends opaque wake-ups to phones.
+Production push delivery is off in this release. The relay needs a Unix host.
+Run it behind an HTTPS reverse proxy. It listens only on a loopback address.
+
+| Variable | Value |
+| --- | --- |
+| `ENTROPY_RELAY_LISTEN` | Listen address. The default is `127.0.0.1:8794`. |
+| `ENTROPY_RELAY_KEY_FILE` | File with exactly 32 raw bytes. |
+| `ENTROPY_RELAY_DB` | Database path. The relay creates `<path>.ipc/`, so keep the path short. |
+| `ENTROPY_RELAY_FIREBASE_FILE` | Firebase service account file. It is necessary if UnifiedPush is not set. |
+| `ENTROPY_RELAY_UNIFIEDPUSH_ORIGINS` | Optional UnifiedPush origins. |
+| `ENTROPY_RELAY_TRUSTED_PROXY` | IP addresses of the reverse proxy, separated by commas. |
+
+Behind a reverse proxy, each request comes from the address of the proxy. Set
+`ENTROPY_RELAY_TRUSTED_PROXY`, and make the proxy add `X-Forwarded-For`. The
+relay then uses the last address in that header for the rate limit. Wake
+requests have their own limit.
 
 ## Advertise on the local network
 

@@ -9,6 +9,8 @@ a prompt from a Markdown template to the model.
 
 1. The controller parses slash commands and `$skill` / `@tool` references.
 2. Relevant memories are recalled and injected into the system prompt as data.
+   Recall uses only global memory and the memory of the current project. See
+   [Recall](memory.md#recall).
 3. A control hook may block or modify the model request.
 4. The provider receives the conversation history and the new message.
 5. Token and latency usage is recorded, which makes decode tok/s real.

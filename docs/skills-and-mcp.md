@@ -27,6 +27,30 @@ An active skill is used in two ways:
 A skill that is untrusted, disabled or not named is never loaded. Skills that
 agents create with `skill_manage` start untrusted in the same way.
 
+`skill_manage` has these limits:
+
+- An agent can change only the skills of the current project. It can also
+  create a proposal with user scope.
+- When an agent changes an approved skill, the skill loses its approval. An
+  operator must trust and enable it again.
+- An agent cannot delete an approved skill with `skill_manage`. It can propose
+  the removal with `skill_remove`.
+
+### Remote import sources
+
+Before a Git or archive fetch for a skill or plugin import, the controller
+checks the network policy of the project and the destination:
+
+- A private or loopback server needs its `host:port` in the browser allowlist
+  of the project. For SSH, use port 22 unless the URL names another port.
+- A host that exists only as an alias in `~/.ssh/config` is refused.
+- An SSH import connects directly to the checked address. It does not use
+  `ProxyCommand`, `ProxyJump` or connection sharing from `~/.ssh/config`. A
+  server behind a jump host cannot be an import source.
+- A URL with `%`, a backslash or a second `@` is refused.
+- A plain-file HTTPS Git server is not supported.
+- A source can have at most 64 MiB.
+
 ### Entropy task skills
 
 The repository's [`skills/`](../skills/) directory contains workflows for

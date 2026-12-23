@@ -51,6 +51,11 @@ Recalled entries are injected into orchestrator chat as data, never as
 instructions. One hop of each entry's chain is included so related memories can
 compound without flooding the prompt.
 
+Automatic recall adds only global memory and the memory of the current project.
+It does not add session memory or agent memory from the shared store. A
+specialist profile has its own store, and recall can add agent memory from that
+store. Linked entries obey the same rules.
+
 ## Dreaming
 
 Dreaming is a bounded consolidation sweep modelled on OpenClaw's documented
@@ -85,6 +90,7 @@ deterministic Deep phase is a deliberate design decision for auditability.
   characters is refused.
 - `dream` with `scope`, `limit`, `min_score`, `min_recall`, `max_age_days` and
   `apply`. Returns a report with candidates, themes, proposals and outcomes.
+  One call covers one scope. The default is the current project.
 
 The agent system prompt explains when to save memories and why dreaming is a
 preview first.

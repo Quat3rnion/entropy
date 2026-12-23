@@ -142,6 +142,8 @@ Start a dry run to create a recipe card with the plan and target fingerprint.
 Approve the exact result, then select **Apply changes**. Approval alone never
 starts a change. If the result is older than the host's age limit, or the
 target fingerprint changed, start a new dry run. Apply then checks health.
+A package upgrade or package restore can run for 60 minutes. A Compose pull,
+recreate or restore can run for 30 minutes. After that, the run is `unknown`.
 A failure can offer the recorded rollback. Select **Prepare rollback**,
 review the recorded change, then select **Confirm rollback**.
 

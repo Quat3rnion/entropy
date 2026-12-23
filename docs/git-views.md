@@ -43,6 +43,10 @@ the main line; `first_parent=0` adds `--all`.
 `status` comes from `git status -b --porcelain` plus `rev-parse`: branch,
 upstream, ahead, behind, dirty file count and short `HEAD`.
 
+The timeline accepts a branch name or an object ID only for `branch` and
+`since`. It refuses options, revision expressions and reflog selectors with
+status 400.
+
 ## Branch and stash rules
 
 - Branch names are validated before git sees them: no leading `-`, no
@@ -70,7 +74,7 @@ isolated git worktree on demand.
 | Endpoint | Behaviour |
 | --- | --- |
 | `GET /api/cards/:id/worktree` | Provisions on first call and returns `{card_id, path, branch, base_branch, existing}`. Idempotent while the path still exists. |
-| `DELETE /api/cards/:id/worktree?force=1` | Removes the worktree; refuses while it has uncommitted files unless `force=1`. |
+| `DELETE /api/cards/:id/worktree?force=1` | Removes the worktree and keeps the card branch. Refuses uncommitted files or commits on no branch, unless `force=1`. |
 
 The worktree's branch is `entropy/<card-id>` (or a random name if the card id
 is unsafe) created from the base branch, so commits in the worktree never move

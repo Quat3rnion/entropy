@@ -15,6 +15,8 @@ When the panel has loaded, the Linux desktop app removes the system title bar an
 - Drag a window edge to resize the window.
 - When a newer release is available, the header shows an **Update** button. It opens **Control Center → Updates**, which shows the installed desktop app version, the release notes link, and **Check now**.
 
+In the Linux desktop app, interactive agent pages and plugin panels do not run their scripts. Open the panel in a browser to use them.
+
 The panel can send only these window commands to the app, and only from the controller URL that you connected to.
 
 The AppImage can run a bundled controller on Linux. The Flatpak's local mode cannot start worker sandboxes; use a remote controller for agent runs. Android local mode uses SQLite and a remote model provider. It cannot run local shell or check tools, and its local listener is private to the app.

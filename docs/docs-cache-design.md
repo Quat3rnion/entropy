@@ -112,6 +112,12 @@ Scope means: the same host, under the source path prefix, http/https only.
 Links that leave the scope are noted in the job report but not fetched. A
 crawl stops at the first limit that hits: max_depth, max_pages, or max_bytes.
 
+A crawl skips a page that it cannot read, and the job reports the number of
+skipped pages. Skipped pages count toward max_pages. The job fails if it cannot
+read any page. An `http://` source also covers its `https://` form, so an HTTPS
+redirect stays in scope. A refresh also follows the links of unchanged pages.
+Unchanged pages count toward max_pages.
+
 ### Git repositories
 
 A git source indexes documentation files from a repository: `docs/` trees,

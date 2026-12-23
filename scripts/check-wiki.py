@@ -132,8 +132,7 @@ def check_code(code, env, routes, known, commands):
         yield f"unknown identifier `{code}`"
     if re.fullmatch(r"/[a-z][a-z-]*(?:\s+.*)?", code):
         command = code.split()[0]
-        # An existing root directory can also appear as an absolute path.
-        if command not in commands and command != "/arboretum":
+        if command not in commands:
             yield f"unknown slash command `{command}`"
 
 
