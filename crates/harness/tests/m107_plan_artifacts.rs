@@ -17,6 +17,7 @@ struct Model {
     prompts: Arc<Mutex<Vec<String>>>,
     calls: Arc<AtomicUsize>,
     max_in_flight: Arc<AtomicUsize>,
+    bodies: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Model {
@@ -109,6 +110,8 @@ impl Fixture {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
         let answers = Arc::new(answers);
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let bodies_rx = bodies.clone();
         let (prompts_rx, calls_rx, in_flight_rx, max_in_flight_rx, answers_rx, gate_rx) = (
             prompts.clone(),
             calls.clone(),
@@ -126,6 +129,7 @@ impl Fixture {
                     max_in_flight_rx.clone(),
                 );
                 let answers = answers_rx.clone();
+                let bodies = bodies_rx.clone();
                 let gate = gate_rx.clone();
                 // One thread per request: concurrent role runs must be
                 // observable, never serialized by the fixture.
@@ -143,6 +147,7 @@ impl Fixture {
                         .unwrap_or_default()
                         .to_owned();
                     prompts.lock().unwrap().push(prompt);
+                    bodies.lock().unwrap().push(body);
                     if let Some((held, release, held_count)) = &gate {
                         if idx >= 1 && (idx as usize) <= *held {
                             held_count.fetch_add(1, Ordering::SeqCst);
@@ -163,6 +168,7 @@ impl Fixture {
             prompts,
             calls,
             max_in_flight,
+            bodies,
         }
     }
 
@@ -2382,5 +2388,112 @@ fn an_early_setup_failure_keeps_the_revision_re_runnable() {
             "critic",
             "planner"
         ]
+    );
+}
+
+/// Draft a plan, then re-run the critic alone. The critic reads a file in a
+/// project checkout. `rules` is the saved policy of `worker`, if any.
+/// `decide` sees the controller while the second draft runs. Returns every
+/// model request of the second draft.
+fn critic_reads(
+    name: &str,
+    rules: Option<Value>,
+    decide: impl FnOnce(Arc<Controller>) + Send + 'static,
+) -> Vec<Value> {
+    let f = Fixture::new(name);
+    let repo = harness::fixture::DisposableRepo::new("m107-read-repo");
+    std::fs::create_dir_all(repo.root.join("secrets")).unwrap();
+    std::fs::write(repo.root.join("secrets/prod.env"), "file-marker-value").unwrap();
+    harness::git_projects::locate(&f.controller.board, &f.project, repo.root.to_str().unwrap())
+        .unwrap();
+    if let Some(rules) = rules {
+        f.controller
+            .permissions
+            .set("worker", &serde_json::from_value(rules).unwrap())
+            .unwrap();
+    }
+    let (id, _) = draft_plan(&f);
+    let model = f.serve(
+        "plan-model",
+        vec![
+            answer("draft text"),
+            answer("draft text"),
+            answer("draft text"),
+            answer("draft text"),
+            merge_answer("# Final", &[], &[], &[], json!([])),
+            tool_answer("call-1", "read", json!({"path": "secrets/prod.env"})),
+            answer("critique"),
+            merge_answer("# Revised", &[], &[], &[], json!([])),
+        ],
+    );
+    f.price(&model);
+    let path = format!("/api/plans/{id}/draft");
+    let (status, drafted) = f.call("POST", &path, json!({"swarm_size": 1}));
+    assert_eq!(status, 200, "{drafted}");
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({"action": "request_revision", "revision": drafted["revision"],
+               "comment": "critic: check the file."}),
+    );
+    assert_eq!(status, 200, "{revised}");
+    let controller = f.controller.clone();
+    let operator = std::thread::spawn(move || decide(controller));
+    let (status, body) = f.call("POST", &path, json!({"swarm_size": 1}));
+    assert_eq!(status, 200, "{body}");
+    operator.join().unwrap();
+    let bodies = model.bodies.lock().unwrap().split_off(5);
+    bodies
+}
+
+/// The tool result that the critic got for its read.
+fn read_result(bodies: &[Value]) -> String {
+    bodies[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .and_then(|message| message["content"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+fn read_rule(permission: &str) -> Value {
+    json!({"default":"allow","rules":[
+        {"tool":"read","path":"secrets/**","permission":permission}
+    ]})
+}
+
+#[test]
+fn a_built_in_role_cannot_read_what_the_worker_rules_deny() {
+    let bodies = critic_reads("builtin-deny", Some(read_rule("deny")), |_| {});
+    assert!(read_result(&bodies).contains("denied"), "{bodies:?}");
+    assert!(!json!(bodies).to_string().contains("file-marker-value"));
+}
+
+#[test]
+fn a_built_in_role_asks_the_operator_as_a_worker_does() {
+    let bodies = critic_reads("builtin-ask", Some(read_rule("ask")), |controller| {
+        let limit = Instant::now() + Duration::from_secs(40);
+        loop {
+            if let Some(request) = controller.permissions.pending(None).unwrap().pop() {
+                assert_eq!(request.agent, "worker");
+                controller.permissions.deny(&request.id).unwrap();
+                return;
+            }
+            assert!(Instant::now() < limit, "no approval was requested");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    assert!(read_result(&bodies).contains("denied"), "{bodies:?}");
+    assert!(!json!(bodies).to_string().contains("file-marker-value"));
+}
+
+#[test]
+fn a_built_in_role_reads_under_the_default_worker_rules() {
+    let bodies = critic_reads("builtin-default", None, |_| {});
+    assert!(
+        read_result(&bodies).contains("file-marker-value"),
+        "{bodies:?}"
     );
 }

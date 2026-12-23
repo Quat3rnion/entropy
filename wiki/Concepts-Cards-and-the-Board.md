@@ -348,7 +348,7 @@ into independent specialties. Coupled steps stay on one card.
 The product has two kinds of plans. They store different data.
 
 - **Knowledge plans** (Intelligence > Knowledge, Plans tab) are handwritten documents. You write the Markdown, propose it for review, and decide each revision. The controller records every review decision. A Knowledge plan never creates cards.
-- **Work plans** (Work > Plans) are plan artifacts that a planner agent drafts from your source prompt. You review each revision. When the plan is approved, you can preview its card graph and then generate it. Generation writes one Draft card per step. Moving a generated card from Draft to Ready stays an explicit move you make.
+- **Work plans** (Work > Plans) are plan artifacts that a planner agent drafts from your source prompt. You review each revision. When the plan is approved, you can preview its card graph and then generate it. Generation writes one Draft card per step. Moving a generated card from Draft to Ready stays an explicit move you make. The built-in planner roles use the permission rules of the worker agent. An extra role uses the rules of its own agent. If a rule says to ask, the request appears on the Permissions page while the draft runs. A request that nobody answers is denied.
 
 In Knowledge, select **Write a plan**, then **Create plan** to save your Markdown. In Work, select **Draft a plan with agents**, then **Create and draft** to start an agent run.
 

@@ -167,3 +167,37 @@ fn captures_only_redacted_bounded_sensitive_detail() {
         assert!(!output.contains("seed-default"));
     }
 }
+
+/// An opening quote with no partner masks its line, also when the value
+/// starts on the next line. The text after that line stays readable.
+#[test]
+fn an_unclosed_quote_masks_one_line_only() {
+    for raw in [
+        "password: \"hunter2value\nThe build passed.",
+        "token='hunter2value\r\nThe build passed.",
+        "api_key = \"hunter2value more\nThe build passed.",
+        "password: \"\nhunter2value\nThe build passed.",
+    ] {
+        let out = TraceStore::redact(raw);
+        assert!(!out.contains("hunter2value"), "{raw:?} -> {out:?}");
+        assert!(out.contains("[redacted]"), "{raw:?} -> {out:?}");
+        assert!(out.ends_with("The build passed."), "{raw:?} -> {out:?}");
+        assert_eq!(TraceStore::redact(&out), out);
+    }
+    // The secret is at the end of the text.
+    for raw in [
+        "api_key=\"hunter2value",
+        "password: \"hunter2value\n",
+        "token: \"\nhunter2value",
+    ] {
+        let out = TraceStore::redact(raw);
+        assert!(!out.contains("hunter2value"), "{raw:?} -> {out:?}");
+        assert_eq!(TraceStore::redact(&out), out);
+    }
+    // A key block that a size limit cut has no end mark either.
+    let out = TraceStore::redact("password: \"-----BEGIN KEY-----\nhunter2value\nhunter2value");
+    assert!(!out.contains("hunter2value"), "{out:?}");
+    // A closed quote still masks the whole value, over lines.
+    let out = TraceStore::redact("password: \"hunter2value\nsecondpart\" after");
+    assert_eq!(out, "password: \"[redacted]\" after");
+}

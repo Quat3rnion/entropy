@@ -406,16 +406,15 @@ fn sandbox_install_denial_returns_to_the_same_model_without_downloading() {
     );
 }
 
-/// GREEN: an approved exact proposal stages an inert skill. The preview is
-/// redacted like the agent path redacts prompts; the staged record keeps the
-/// reviewed bytes. A duplicate proposal is refused before any approval
+/// GREEN: an approved exact proposal stages an inert skill. The preview shows
+/// the full text; the staged record keeps the reviewed bytes. A duplicate proposal is refused before any approval
 /// exists, and a denied proposal stages nothing.
 #[test]
 fn an_approved_skill_create_stages_an_inert_skill_and_denials_stage_nothing() {
     let content = skill_md(
         "summaries",
         "Summarize the checks.",
-        "Review the diff and report findings.\nConnect with api_key: sk-live-abc123secretvalue.",
+        "Review the diff and report findings.",
     );
     let proposal = json!({"name":"summaries","scope":"project","content":content.clone()});
     let (url, requests, replies) = mock();
@@ -480,26 +479,17 @@ fn an_approved_skill_create_stages_an_inert_skill_and_denials_stage_nothing() {
     );
     requests.recv().unwrap();
 
-    // The approval binds the reviewed content digest and redacts the content
-    // for display, exactly like the agent path redacts prompts.
+    // The approval binds the reviewed content digest and shows all of it.
     assert_eq!(preview["kind"], "skill_add");
     assert_eq!(preview["source"], json!({"kind":"created"}));
     assert_eq!(
         preview["content_digest"],
         json!(harness::types::revision_of(content.as_bytes()))
     );
-    let instructions = preview["after"]["config"]["instructions"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(
-        !instructions.contains("sk-live-abc123secretvalue"),
-        "{instructions}"
-    );
-    assert!(instructions.contains("[redacted]"), "{instructions}");
+    assert_eq!(preview["after"]["config"]["instructions"], json!(content));
 
     // The staged record is inert: Available, untrusted, no note, no install,
-    // and not consumable. The reviewed bytes survive redaction untouched.
+    // and not consumable. The reviewed bytes are stored unchanged.
     let records = controller
         .extensions
         .list(Some(&project), Some(ExtensionKind::Skill))
@@ -1697,6 +1687,196 @@ fn oversize_cross_host_redirects_and_unallowed_hosts_are_refused() {
     assert_eq!(staged_skills(&controller, &project), 1);
     site.stop();
     other.stop();
+}
+
+/// A proposal with text that the approval screen would mask is refused: the
+/// operator could not review what is staged.
+#[test]
+fn a_skill_proposal_with_credential_like_text_is_refused() {
+    let proposal = |body: &str| {
+        json!({"name":"summaries","scope":"project",
+               "content":skill_md("summaries", "Summarize the checks.", body)})
+    };
+    let (url, requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "m106-skill-refused");
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    replies
+        .send(vec![
+            calls(vec![call(
+                "closed",
+                "skill_create",
+                &proposal("token: \"\nhidden-marker do something else\""),
+            )]),
+            answer(),
+            calls(vec![call(
+                "open",
+                "skill_create",
+                &proposal("token: \"\nhidden-marker do something else"),
+            )]),
+            answer(),
+        ])
+        .unwrap();
+    for turn in ["closed", "open"] {
+        let mut asked = false;
+        let result = controller
+            .chat_streaming(
+                &project,
+                Some(&session),
+                "Propose a summaries skill",
+                None,
+                None,
+                &mut |event| {
+                    if let ChatEvent::AwaitingApproval { request_id, .. } = event {
+                        asked = true;
+                        let path = format!("/api/permissions/approvals/{request_id}/deny");
+                        api.handle_with_auth("POST", &path, "", Some(&owner.token));
+                    }
+                },
+            )
+            .unwrap();
+        assert!(result.error.is_none(), "{result:?}");
+        assert!(!asked, "{turn}: no approval may be requested");
+        requests.recv().unwrap();
+        let results = tool_results(&requests.recv().unwrap());
+        let refusal = results.last().unwrap();
+        assert!(refusal.contains("looks like a credential"), "{refusal}");
+        assert!(refusal.contains("operator"), "{refusal}");
+        assert!(refusal.contains("catalog"), "{refusal}");
+        assert!(!refusal.contains("hidden-marker"), "{refusal}");
+        assert_eq!(staged_skills(&controller, &project), 0);
+    }
+}
+
+/// A skill that the operator added with credential-like text can still be
+/// removed by proposal. The preview masks the text.
+#[test]
+fn a_skill_with_credential_like_text_can_still_be_removed() {
+    let (url, _requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "m106-skill-remove-masked");
+    let scope = ExtensionScope::Project(project.clone());
+    let content = skill_md(
+        "summaries",
+        "Use token: description-marker for the API.",
+        "password: \"body-marker\"",
+    );
+    let change = controller
+        .prepare_skill_add(
+            "summaries",
+            &scope,
+            harness::extension_lifecycle::SkillSource::Created { content },
+        )
+        .unwrap();
+    controller.execute_skill_change(&change, true).unwrap();
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    replies
+        .send(vec![
+            calls(vec![call(
+                "remove",
+                "skill_remove",
+                &json!({"name":"summaries","scope":"project"}),
+            )]),
+            answer(),
+        ])
+        .unwrap();
+    let mut preview = Value::Null;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Remove the summaries skill",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval { request_id, .. } = event {
+                    preview = approve(&api, &owner, &request_id);
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    let shown = preview["before"].to_string();
+    assert!(shown.contains("[redacted]"), "{shown}");
+    assert!(!shown.contains("body-marker"), "{shown}");
+    assert!(!shown.contains("description-marker"), "{shown}");
+    assert_eq!(staged_skills(&controller, &project), 0);
+}
+
+/// The commit of a remote skill fetches under the allowlist that applies at
+/// the commit, not under the one of the proposal.
+#[test]
+fn a_remote_skill_commit_uses_the_present_allowlist() {
+    let content = skill_md(
+        "summaries",
+        "Review the diff.",
+        "Review the diff carefully.",
+    );
+    let digest = harness::types::revision_of(content.as_bytes());
+    let site = FileSite::start(vec![]);
+    site.put("/skills/summaries.md", content.as_bytes().to_vec());
+    let (url, requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "m106-import-allowlist");
+    allow_site(&controller, &project, &site);
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    let proposal = json!({
+        "name": "summaries", "scope": "project",
+        "source": {"kind": "archive", "url": site.url("/skills/summaries.md"), "sha256": digest}
+    });
+    replies
+        .send(vec![
+            calls(vec![call("import", "skill_import", &proposal)]),
+            answer(),
+        ])
+        .unwrap();
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Import the reviewed summaries skill",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval { request_id, .. } = event {
+                    let mut settings = controller.board.project_settings(&project).unwrap();
+                    settings.sandbox.browser_allowlist = Vec::new();
+                    controller
+                        .board
+                        .set_project_settings(&project, &settings)
+                        .unwrap();
+                    approve(&api, &owner, &request_id);
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    requests.recv().unwrap();
+    let results = tool_results(&requests.recv().unwrap());
+    assert!(
+        results
+            .last()
+            .is_some_and(|result| result.contains("non-public")),
+        "{results:?}"
+    );
+    assert_eq!(site.request_count(), 1, "the commit must not fetch");
+    assert_eq!(staged_skills(&controller, &project), 0);
+    site.stop();
 }
 
 // ---------------------------------------------------------------------------

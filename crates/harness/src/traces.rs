@@ -671,7 +671,20 @@ fn credential_value(bytes: &[u8], at: usize) -> (usize, usize) {
             }
             end += 1;
         }
-        return (at + 1, end);
+        if end < bytes.len() {
+            return (at + 1, end);
+        }
+        // No closing quote: mask one line, not the rest of the text. A key
+        // block that was cut has many lines, so mask all of it.
+        let from = skip_space(bytes, at + 1);
+        if bytes[from..].starts_with(b"-----BEGIN") {
+            return (from, bytes.len());
+        }
+        let to = bytes[from..]
+            .iter()
+            .position(|byte| matches!(byte, b'\n' | b'\r'))
+            .map_or(bytes.len(), |len| from + len);
+        return (from, to);
     }
     let len = bytes[at..]
         .iter()

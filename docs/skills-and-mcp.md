@@ -36,6 +36,15 @@ agents create with `skill_manage` start untrusted in the same way.
 - An agent cannot delete an approved skill with `skill_manage`. It can propose
   the removal with `skill_remove`.
 
+An agent cannot propose a skill with `skill_add`, `skill_create` or
+`skill_import` when its text looks like a credential. The approval screen could
+not show that text in full. Remove the text, or add the skill in the catalog as
+an operator. A removal proposal for such a skill still works, and its preview
+masks the text.
+
+When an operator approves a `skill_import` proposal, the controller fetches the
+source again under the project settings that apply at that time.
+
 ### Remote import sources
 
 Before a Git or archive fetch for a skill or plugin import, the controller

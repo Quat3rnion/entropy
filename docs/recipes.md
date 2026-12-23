@@ -83,7 +83,9 @@ registered environment in this project. It overrides the project default
 for tools and checks. A sub-recipe without a name uses its parent's
 environment. The controller refuses an unknown name without using the host.
 
-Checks require `managed_shell` and run only after the recipe's steps.
+Checks require `managed_shell` and run only after the recipe's steps. A check
+has the same workspace rules and host grants as the recipe's agent. In a
+Managed workspace, a check that reads a file which the agent cannot read fails.
 The inspector records the exit code and output. Empty or unavailable
 checks show `not_run`. The smallest recipe budget in the pinned graph
 limits aggregate model spend for the card, in addition to the project

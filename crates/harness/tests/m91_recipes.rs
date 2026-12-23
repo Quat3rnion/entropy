@@ -537,6 +537,55 @@ report = "printf made > leftover.txt"
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_recipe_check_reads_only_what_its_agent_may_read() {
+    use harness::tool_permissions::{PermissionSet, ToolPermission};
+    let f = Fixture::new();
+    let _requests = f.provider();
+    f.controller
+        .permissions
+        .set("orchestrator", &PermissionSet::new(ToolPermission::Allow))
+        .unwrap();
+    for (dir, file, text) in [
+        ("deploy", "prod.env", "deploy-marker-value"),
+        ("src", "lib.rs", "// source"),
+    ] {
+        std::fs::create_dir_all(f.repo.root.join(dir)).unwrap();
+        std::fs::write(f.repo.root.join(dir).join(file), text).unwrap();
+    }
+    let (status, body) = f.call(
+        "PATCH",
+        &format!("/api/projects/{}/settings", f.project),
+        json!({"sandbox":{"workspace":"managed","workspace_rules":{"agents":{
+            "orchestrator":{"read":["src/**", ".entropy/**"]}}}}}),
+    );
+    assert_eq!(status, 200, "{body}");
+    f.write(
+        "example",
+        &RECIPE.replace(
+            "[parameters.item]",
+            r#"
+tools = ["managed_shell"]
+[checks]
+report = "cat deploy/prod.env"
+[parameters.item]"#,
+        ),
+    );
+    let (status, run) = f.call(
+        "POST",
+        &f.recipes("/example/run"),
+        json!({"parameters":{"item":"test"}}),
+    );
+    assert_eq!(status, 201, "{run}");
+    assert!(!run.to_string().contains("deploy-marker-value"), "{run}");
+    let check = run
+        .pointer("/outcome/checks/check:report")
+        .or_else(|| run.pointer("/checks/check:report"))
+        .unwrap_or_else(|| panic!("{run}"));
+    assert_eq!(check["state"], "failed", "{run}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_recipe_check_approval_is_decided_in_the_card_transcript() {
     use harness::tool_permissions::{PermissionSet, ToolPermission, ToolRule};
     let f = Fixture::new();

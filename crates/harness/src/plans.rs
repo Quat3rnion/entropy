@@ -232,11 +232,9 @@ pub(crate) struct RoleResult {
 /// one AgentLoop runs under the project RunMeter and the provider
 /// ConcurrencyGate, and the final assistant message is captured as the
 /// deliverable. The swarm orchestrator calls this per role; the role's tool
-/// ceiling is its agent identity's tool allowlist. A registered identity
-/// (an operator extra role) also runs under its stored permission policy,
-/// like any other run of that agent, so a stored denial is enforced; a
-/// synthetic built-in role has no stored policy and is not permission-
-/// checked, so the launch-time roster is its only gate.
+/// ceiling is its agent identity's tool allowlist. Every role also runs under
+/// a stored permission policy: an operator extra role under that of its
+/// agent, a built-in role under that of `worker`.
 pub(crate) fn run_role(
     c: &Controller,
     plan: &PlanArtifact,
@@ -277,19 +275,31 @@ pub(crate) fn run_role(
     let route = ProviderAdapter::route_for(&provider);
     // The artifact deliverable is markdown, not the card-plan JSON contract,
     // and a role's tool ceiling is its identity's allowlist: an empty
-    // allowlist grants no tools. A registered identity additionally runs
-    // under its stored permission policy; a synthetic built-in role has no
-    // stored policy, and the store's deny-by-default for unknown agents
-    // would filter out its tools.
+    // allowlist grants no tools. A built-in role is not a stored agent: its
+    // permission identity is `worker` and its own name stays the label.
     let tools = role.agent.tool_allow.clone();
-    let permissions = role.registered.then_some(c.permissions.as_ref());
+    let identity = if role.registered {
+        role.agent.name.as_str()
+    } else {
+        "worker"
+    };
+    // As for a first card run: a policy that nobody saved is allow.
+    if !role.registered && !c.permissions.saved(identity).unwrap_or(true) {
+        let _ = c.permissions.set(
+            identity,
+            &crate::tool_permissions::PermissionSet::new(
+                crate::tool_permissions::ToolPermission::Allow,
+            ),
+        );
+    }
+    let permissions = Some(c.permissions.as_ref());
     let role_tools = |identity: RunIdentity| {
         RunContext::card(identity, permissions, false, &[], &tools).restrict_to(&tools)
     };
     let catalogue = role_tools(RunIdentity::new(
         c.platform,
         &plan.project_id,
-        &role.agent.name,
+        identity,
         None,
         &card.id,
     ));
@@ -343,7 +353,7 @@ pub(crate) fn run_role(
     let run_context = role_tools(RunIdentity::new(
         c.platform,
         &plan.project_id,
-        &role.agent.name,
+        identity,
         Some(session_id),
         &card.id,
     ))
@@ -401,7 +411,7 @@ pub(crate) fn run_role(
         run_meter: Some(meter),
         ..RunOptions::default()
     };
-    let outcome = match loop_.run_with_instructions(
+    let outcome = loop_.run_with_instructions(
         &role.prompt,
         ProjectPolicy {
             inference: route,
@@ -412,7 +422,14 @@ pub(crate) fn run_role(
         &run_context,
         options,
         None,
-    ) {
+    );
+    // A draft does not resume, so an unanswered question is over.
+    for request in c.permissions.pending(Some(identity)).unwrap_or_default() {
+        if request.session.as_deref() == Some(session_id) {
+            let _ = c.permissions.deny(&request.id);
+        }
+    }
+    let outcome = match outcome {
         Ok(_) => match c.sessions.last_assistant(session_id) {
             Ok(Some(markdown)) if !markdown.trim().is_empty() => RoleOutcome::Completed(markdown),
             Ok(_) => {

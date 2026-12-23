@@ -187,8 +187,8 @@ struct SwarmRole {
     task: String,
     /// True when `agent` is a stored identity from the agents registry (an
     /// operator extra role). A stored identity runs under its stored
-    /// permission policy, like any other run of that agent; the synthetic
-    /// built-in roles are not stored and keep the allowlist ceiling alone.
+    /// permission policy, like any other run of that agent; the built-in
+    /// roles are not stored and run under the policy of `worker`.
     registered: bool,
 }
 

@@ -914,6 +914,8 @@ impl Runtime<'_> {
             read_only: false,
             state_dir: Some(self.c.dir.clone()),
             environment: scope.environment.cloned(),
+            // The check has the workspace rules and grants of its agent.
+            agent: Some(agent.name.clone()),
             resources: Some(
                 crate::resource_guard::Scope::new(
                     self.c.resources.clone(),

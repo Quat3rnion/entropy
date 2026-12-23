@@ -599,6 +599,16 @@ pub(crate) fn check_install_proposal(
     Ok(())
 }
 
+/// A plan draft is the only permission-checked card run without a worker. Its
+/// built-in roles run as `worker`.
+fn builtin_plan_role(run: &RunContext<'_>) -> bool {
+    let wiring = run.wiring();
+    run.kind() == crate::run_context::RunKind::Card
+        && run.agent() == "worker"
+        && wiring.run_id.is_none()
+        && wiring.interactions.is_some()
+}
+
 pub(crate) fn decide<'a>(
     run: &RunContext<'a>,
     ctx: &ToolContext<'_>,
@@ -608,6 +618,11 @@ pub(crate) fn decide<'a>(
 ) -> Decision<'a> {
     match decide_inner(run, ctx, call, dispatch, answer) {
         Ok(decision) => decision,
+        // No card worker waits on a plan draft. Its built-in role gets a
+        // refusal as a tool result and can finish its text.
+        Err(Denial::Rule(reason)) if builtin_plan_role(run) => {
+            Decision::Deny(Denial::Early(reason))
+        }
         Err(denial) => Decision::Deny(denial),
     }
 }

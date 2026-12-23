@@ -369,12 +369,29 @@ impl Controller {
             return Err("The exact extension proposal was not approved.".into());
         }
         match change.kind {
-            Kind::Add => self.commit_skill_add(change),
+            Kind::Add => self.commit_skill_add(change, change.egress.as_deref()),
             Kind::Remove => self.commit_skill_remove(change),
         }
     }
 
-    fn commit_skill_add(&self, change: &PreparedSkillChange) -> Result<SkillChangeResult, String> {
+    /// Commit an approved change. A remote source is fetched under
+    /// `allowlist`, the one that applies now.
+    pub(crate) fn execute_skill_change_under(
+        &self,
+        change: &PreparedSkillChange,
+        allowlist: &[String],
+    ) -> Result<SkillChangeResult, String> {
+        match change.kind {
+            Kind::Add => self.commit_skill_add(change, Some(allowlist)),
+            Kind::Remove => self.commit_skill_remove(change),
+        }
+    }
+
+    fn commit_skill_add(
+        &self,
+        change: &PreparedSkillChange,
+        egress: Option<&[String]>,
+    ) -> Result<SkillChangeResult, String> {
         let record = change
             .staged
             .as_ref()
@@ -399,13 +416,9 @@ impl Controller {
             }
             SkillSource::Created { content } => content.clone(),
             SkillSource::Remote(source) => {
-                // Re-fetch the pinned source under the egress policy captured
-                // at prepare time. A moved source or a missing pin fails the
-                // proposal closed before anything is written.
-                let allowlist = change
-                    .egress
-                    .as_deref()
-                    .ok_or("The remote import lost its egress policy.")?;
+                // Re-fetch the pinned source. A moved source or a missing pin
+                // fails the proposal closed before anything is written.
+                let allowlist = egress.ok_or("The remote import lost its egress policy.")?;
                 self.fetch_imported_skill(source, allowlist)?
             }
         };

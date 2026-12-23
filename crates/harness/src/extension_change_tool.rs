@@ -507,11 +507,11 @@ pub(crate) fn prepare(
             PreparedExtensionChange::Plugin(controller.prepare_plugin_remove(&input.name, &scope)?)
         }
     };
-    // Skill content enters the preview for display only: redact credential-like
-    // values the same way the agent path redacts prompts, so the approval never
-    // carries a secret. The other kinds carry no instruction content; the
-    // fixed-point check below still applies to every string in their preview.
-    let preview = redacted_preview(&change);
+    // The stored record of a removal is shown for information only, so mask
+    // it. The proposed change must be reviewable in full: the check below
+    // refuses it when masking would change any of it.
+    let mut preview = change.preview();
+    redact_strings(&mut preview["before"]);
     fn all_strings(value: &Value, check: &impl Fn(&str) -> bool) -> bool {
         match value {
             Value::String(text) => check(text),
@@ -526,10 +526,11 @@ pub(crate) fn prepare(
     if !all_strings(&preview, &|text| {
         crate::traces::TraceStore::redact(text) == text
     }) {
-        return Err(
-            "The exact approval preview contains text recognized as a secret. Propose content without it."
-                .into(),
-        );
+        return Err(match &change {
+            PreparedExtensionChange::Skill(_) => "The proposed skill has text that looks like a credential, so an agent cannot propose it. Remove that text, or ask the operator to add the skill in the catalog.",
+            _ => "The exact approval preview contains text recognized as a secret. Propose content without it.",
+        }
+        .into());
     }
     Ok(Proposal { change, preview })
 }
@@ -543,15 +544,13 @@ fn resolve_scope(run: &RunContext<'_>, scope: Scope) -> Result<ExtensionScope, S
     })
 }
 
-fn redacted_preview(change: &PreparedExtensionChange) -> Value {
-    let mut preview = change.preview();
-    for field in ["before", "after"] {
-        if let Some(instructions) = preview[field]["config"]["instructions"].as_str() {
-            let redacted = crate::traces::TraceStore::redact(instructions);
-            preview[field]["config"]["instructions"] = json!(redacted);
-        }
+fn redact_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = crate::traces::TraceStore::redact(text),
+        Value::Object(object) => object.values_mut().for_each(redact_strings),
+        Value::Array(rows) => rows.iter_mut().for_each(redact_strings),
+        _ => {}
     }
-    preview
 }
 
 /// Decide the role at the store from the stored preview alone: a missing or
@@ -872,7 +871,7 @@ pub(crate) fn execute(
     let output = match &proposal.change {
         PreparedExtensionChange::Skill(change) => {
             let result = controller
-                .execute_skill_change(change, true)
+                .execute_skill_change_under(change, &destinations.allowlist)
                 .map_err(ToolError::Workspace)?;
             match result {
                 SkillChangeResult::Staged(record) => json!({
