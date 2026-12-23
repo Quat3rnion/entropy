@@ -83,6 +83,7 @@ fn event(
         author,
         bot,
         write_access: association(value),
+        access_pending: None,
         url: url.into(),
         text: description,
     })
@@ -112,6 +113,12 @@ fn outside_run(item: &Item, pull: &Value, run: &Value, identity: &str) -> bool {
         && !from.eq_ignore_ascii_case(&item.repo)
         && !from.eq_ignore_ascii_case(text(pull, "/head/repo/full_name"))
         && !text(run, "/triggering_actor/login").eq_ignore_ascii_case(identity)
+}
+
+/// GitHub answered that the thing is absent or that this token cannot read
+/// it. Another try gives the same answer.
+fn refused(err: &ForgeError, status: u16) -> bool {
+    matches!(err, ForgeError::Read(message) if message.contains(&format!("HTTP {status}")))
 }
 
 fn required(value: &Value, field: &str) -> Result<String, ForgeError> {
@@ -363,13 +370,20 @@ impl FeedForge for GitHub {
                                     let details = match details {
                                         Ok(details) => details,
                                         Err(err @ ForgeError::RateLimited(_)) => return Err(err),
-                                        Err(_) => Value::Null,
+                                        Err(err) if refused(&err, 403) || refused(&err, 404) => {
+                                            Value::Null
+                                        }
+                                        // Unknown: the run can be from outside.
+                                        Err(_) => json!({"unread": true}),
                                     };
                                     entry.insert(details)
                                 }
                             };
                             (check.author, check.bot) = actor(workflow, "triggering_actor");
-                            if outside_run(item, &pr, workflow, &identity) {
+                            if workflow["unread"] == true {
+                                check.write_access = Some(false);
+                                check.access_pending = Some(format!("run:{run}"));
+                            } else if outside_run(item, &pr, workflow, &identity) {
                                 check.write_access = Some(false);
                             }
                         }
@@ -410,6 +424,7 @@ impl FeedForge for GitHub {
                     EventKind::CheckFinished | EventKind::CheckFailed
                 ) {
                     event.write_access = Some(false);
+                    event.access_pending = None;
                 }
             }
         }
@@ -454,6 +469,37 @@ impl FeedForge for GitHub {
             return Err(ForgeError::Denied);
         }
         required(&user, "login")
+    }
+
+    fn write_access(&self, item: &Item, subject: &str) -> Result<Option<bool>, ForgeError> {
+        let repo = &item.repo;
+        if let Some(run) = subject.strip_prefix("run:") {
+            let run: u64 = run
+                .parse()
+                .map_err(|_| ForgeError::Read("Invalid workflow run".into()))?;
+            let identity = required(&self.feed_api("user")?, "login")?;
+            let pr = self.feed_api(&format!("repos/{repo}/pulls/{}", item.number))?;
+            return match self.feed_api(&format!("repos/{repo}/actions/runs/{run}")) {
+                Ok(run) => Ok(Some(
+                    !outside_pull(item, &pr, &identity) && !outside_run(item, &pr, &run, &identity),
+                )),
+                Err(err) if refused(&err, 403) || refused(&err, 404) => Ok(None),
+                Err(err) => Err(err),
+            };
+        }
+        if !crate::forge::safe_part(subject) {
+            return Ok(None);
+        }
+        match self.feed_api(&format!("repos/{repo}/collaborators/{subject}/permission")) {
+            Ok(row) => Ok(Some(matches!(
+                row["permission"].as_str(),
+                Some("admin" | "write")
+            ))),
+            Err(err) if refused(&err, 404) => Ok(Some(false)),
+            // Only a token with write access can ask.
+            Err(err) if refused(&err, 403) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     fn failed_log(&self, item: &Item, url: &str) -> Result<Option<String>, ForgeError> {
@@ -619,9 +665,11 @@ const ACCESS_ENTRIES: usize = 256;
 
 static ACCESS: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(Default::default);
 
-/// Whether a user can push to the project. A failed lookup is not trusted and
-/// not remembered; a rate limit stops the poll so that the event is read again.
-fn gl_write_access(client: &GitLab, project: &str, user: u64) -> Result<bool, ForgeError> {
+/// Whether a user can push to the project; `None` when the lookup failed. A
+/// failure is not remembered. A rate limit stops the poll so that the event is
+/// read again. An absent project or member is a definite answer; 401 and 403
+/// are not, because the owner can repair the token.
+fn gl_write_access(client: &GitLab, project: &str, user: u64) -> Result<Option<bool>, ForgeError> {
     let key = format!("{}\0{project}\0{user}", client.access_scope());
     let known = ACCESS
         .lock()
@@ -629,15 +677,16 @@ fn gl_write_access(client: &GitLab, project: &str, user: u64) -> Result<bool, Fo
         .and_then(|cache| cache.get(&key).copied())
         .filter(|(at, _)| at.elapsed() < ACCESS_LIFE);
     if let Some((_, write)) = known {
-        return Ok(write);
+        return Ok(Some(write));
     }
     let members = match gl_get(client, &format!("{project}/members/all?user_ids={user}")) {
         Ok(members) => members,
         Err(err @ ForgeError::RateLimited(_)) => return Err(err),
-        Err(_) => return Ok(false),
+        Err(ForgeError::Read(message)) if message.starts_with("not found") => json!([]),
+        Err(_) => return Ok(None),
     };
     let Some(members) = members.as_array() else {
-        return Ok(false);
+        return Ok(None);
     };
     let write = members.iter().any(|member| {
         member["id"].as_u64() == Some(user) && member["access_level"].as_u64() >= Some(GITLAB_WRITE)
@@ -651,7 +700,7 @@ fn gl_write_access(client: &GitLab, project: &str, user: u64) -> Result<bool, Fo
         }
         cache.insert(key, (Instant::now(), write));
     }
-    Ok(write)
+    Ok(Some(write))
 }
 
 fn gl_project(item: &Item) -> String {
@@ -828,7 +877,11 @@ impl FeedForge for GitLab {
                 .as_deref()
                 .is_some_and(|n| n.eq_ignore_ascii_case(&identity))
             {
-                event.write_access = Some(gl_write_access(self, &project, id)?);
+                let write = gl_write_access(self, &project, id)?;
+                event.write_access = Some(write == Some(true));
+                if write.is_none() {
+                    event.access_pending = event.author.clone();
+                }
             }
         }
         let source = record["source_project_id"].as_u64();
@@ -836,13 +889,18 @@ impl FeedForge for GitLab {
             && source != record["target_project_id"].as_u64()
             && !text(&record, "/author/username").eq_ignore_ascii_case(&identity)
         {
-            let trusted = match record["author"]["id"].as_u64() {
+            let write = match record["author"]["id"].as_u64() {
                 Some(id) => gl_write_access(self, &project, id)?,
-                None => false,
+                None => Some(false),
             };
-            if !trusted {
+            if write != Some(true) {
+                let unknown = write
+                    .is_none()
+                    .then(|| text(&record, "/author/username").to_owned())
+                    .filter(|name| !name.is_empty());
                 for event in events.iter_mut().filter(|event| is_check(event.kind)) {
                     event.write_access = Some(false);
+                    event.access_pending = unknown.clone();
                 }
             }
         }
@@ -902,6 +960,24 @@ impl FeedForge for GitLab {
         Err(ForgeError::Read(
             "The forge did not find that person.".into(),
         ))
+    }
+
+    fn write_access(&self, item: &Item, subject: &str) -> Result<Option<bool>, ForgeError> {
+        let users = rows(gl_get(
+            self,
+            &format!("users?username={}", url_encode(subject)),
+        )?)?;
+        let Some(id) = users
+            .iter()
+            .find(|row| text(row, "/username").eq_ignore_ascii_case(subject))
+            .and_then(|row| row["id"].as_u64())
+        else {
+            return Ok(Some(false));
+        };
+        match gl_write_access(self, &gl_project(item), id)? {
+            Some(write) => Ok(Some(write)),
+            None => Err(ForgeError::Read("The member lookup failed.".into())),
+        }
     }
 
     fn failed_log(&self, item: &Item, url: &str) -> Result<Option<String>, ForgeError> {

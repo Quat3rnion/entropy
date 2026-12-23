@@ -84,13 +84,7 @@ impl FeedSettings {
         match self.mode() {
             FeedMode::Anyone => true,
             FeedMode::Listed => self.lists(host, event.author.as_deref()),
-            // A check result counts unless it belongs to an outside change.
-            FeedMode::Collaborators => match event.kind {
-                EventKind::CheckFinished | EventKind::CheckFailed => {
-                    event.write_access != Some(false)
-                }
-                _ => event.write_access == Some(true),
-            },
+            FeedMode::Collaborators => has_access(event.kind, event.write_access),
         }
     }
 }
@@ -120,6 +114,36 @@ pub struct Activity {
     pub at: DateTime<Utc>,
     pub not_on_allowlist: bool,
     pub read: bool,
+}
+
+/// How long one access answer counts for a pending event.
+const ACCESS_FRESH_SECONDS: i64 = 300;
+/// Failed lookups before an event stays untrusted for good. The waits double
+/// from one minute to one hour, about three hours in total.
+const ACCESS_TRIES: u32 = 8;
+
+/// What is known about the author of a pending event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Access {
+    write: Option<bool>,
+    /// Set while a failed lookup has to be tried again.
+    subject: Option<String>,
+    tries: u32,
+    next_at: DateTime<Utc>,
+}
+
+fn is_check(kind: EventKind) -> bool {
+    matches!(kind, EventKind::CheckFinished | EventKind::CheckFailed)
+}
+
+/// The rule of the `collaborators` mode. A check result counts unless it
+/// belongs to an outside change.
+fn has_access(kind: EventKind, write: Option<bool>) -> bool {
+    if is_check(kind) {
+        write != Some(false)
+    } else {
+        write == Some(true)
+    }
 }
 
 fn stable_id(card: &str, item_key: &str, event: &str) -> String {
@@ -369,7 +393,7 @@ impl Controller {
         {
             self.forge.remember_published_link(&link)?;
         }
-        self.deliver_forge_events()?;
+        self.deliver_forge_events(now)?;
         for project in self.board.projects().map_err(|err| err.to_string())? {
             let settings = self.forge.feed_settings(&project.id)?;
             if !settings.enabled {
@@ -436,7 +460,23 @@ impl Controller {
                     {
                         continue;
                     }
-                    let not_on_allowlist = !settings.trusts(&item.host, &event);
+                    let trusted = settings.trusts(&item.host, &event);
+                    // A refusal by the list is final. Only a missing access
+                    // answer is asked for again.
+                    let subject = event
+                        .access_pending
+                        .filter(|_| trusted || settings.mode() == FeedMode::Collaborators);
+                    let access = Access {
+                        write: event.write_access,
+                        tries: 0,
+                        next_at: now
+                            + TimeDelta::seconds(if subject.is_some() {
+                                60
+                            } else {
+                                ACCESS_FRESH_SECONDS
+                            }),
+                        subject,
+                    };
                     let id = stable_id(&link.card_id, &item.key(), &event.id);
                     let mut body = event.text;
                     if event.kind == EventKind::CheckFailed && !self.forge.has_feed_event(&id)? {
@@ -456,7 +496,7 @@ impl Controller {
                             _ => {}
                         }
                     }
-                    activity.push(Activity {
+                    let row = Activity {
                         id,
                         item: item.clone(),
                         item_url: item.url(),
@@ -466,9 +506,10 @@ impl Controller {
                         url: item.activity_url(&event.url),
                         text: clean_text(&body),
                         at: event.at,
-                        not_on_allowlist,
+                        not_on_allowlist: !trusted,
                         read: false,
-                    });
+                    };
+                    activity.push((row, access));
                 }
                 self.forge.finish_feed_poll(
                     link,
@@ -479,7 +520,7 @@ impl Controller {
                     observed.state.as_deref(),
                     &activity,
                 )?;
-                self.deliver_forge_events()
+                self.deliver_forge_events(now)
             }
             Err(ForgeError::RateLimited(retry)) => {
                 self.defer_forge_feed(item, retry, settings, now)
@@ -506,8 +547,123 @@ impl Controller {
         )
     }
 
-    fn deliver_forge_events(&self) -> Result<(), String> {
-        for (card_id, event) in self.forge.pending_feed()? {
+    /// The reader of the repository that an event of this card came from.
+    fn event_reader(
+        &self,
+        project: &Project,
+        card: &str,
+        item: &Item,
+    ) -> Result<Arc<dyn FeedForge>, ForgeError> {
+        for link in self
+            .forge
+            .links_for_project(&project.id)
+            .map_err(ForgeError::Read)?
+        {
+            if link.card_id != card || !link.gitlab_project.starts_with("upstream:") {
+                continue;
+            }
+            if let Some((row, target)) = self
+                .secondary_link_target(&link)
+                .map_err(ForgeError::Read)?
+            {
+                if target.key() == item.key() {
+                    return self.secondary_reader(&row);
+                }
+            }
+        }
+        feed_reader(self, project, item)
+    }
+
+    /// Whether a pending event is trusted under the present mode, people and
+    /// access. It never trusts an event that was refused before. `None` means
+    /// that the access is not known yet. No database lock is held while the
+    /// forge is asked.
+    fn trust_now(
+        &self,
+        card: &str,
+        project: &str,
+        event: &mut Activity,
+        now: DateTime<Utc>,
+    ) -> Result<Option<bool>, String> {
+        let stored = self.forge.feed_access(&event.id)?;
+        // An event that waits for its first access answer is not refused yet.
+        let held =
+            event.not_on_allowlist && stored.as_ref().is_some_and(|row| row.subject.is_some());
+        if event.not_on_allowlist && !held {
+            return Ok(Some(false));
+        }
+        // Without a record there is no access fact to rely on.
+        let mut access = stored.unwrap_or(Access {
+            write: Some(false),
+            subject: None,
+            tries: 0,
+            next_at: now,
+        });
+        let needs_access =
+            held || self.forge.feed_settings(project)?.mode() == FeedMode::Collaborators;
+        if needs_access {
+            let recheck = !is_check(event.kind)
+                && access.write == Some(true)
+                && now >= access.next_at
+                && event.author.is_some();
+            let subject = match &access.subject {
+                Some(_) if now < access.next_at => return Ok(None),
+                Some(subject) => Some(subject.clone()),
+                None => event.author.clone().filter(|_| recheck),
+            };
+            if let Some(subject) = subject {
+                let settings = self.forge.feed_settings(project)?;
+                if !settings.enabled || self.forge.feed_rate_limited(&event.item.host, now)? {
+                    return Ok(None);
+                }
+                let project = self.board.project(project).map_err(|err| err.to_string())?;
+                match self
+                    .event_reader(&project, card, &event.item)
+                    .and_then(|reader| reader.write_access(&event.item, &subject))
+                {
+                    Ok(answer) => {
+                        if let Some(write) = answer {
+                            // A check that is not from outside has no value.
+                            access.write = (!is_check(event.kind) || !write).then_some(write);
+                        }
+                        access.subject = None;
+                        access.next_at = now + TimeDelta::seconds(ACCESS_FRESH_SECONDS);
+                    }
+                    Err(ForgeError::RateLimited(retry)) => {
+                        self.defer_forge_feed(&event.item, retry, &settings, now)?;
+                        access.subject = Some(subject);
+                        self.forge.save_feed_decision(event, &access)?;
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        access.tries += 1;
+                        if access.tries < ACCESS_TRIES {
+                            let wait = (60_i64 << access.tries.min(6)).min(3_600);
+                            access.next_at = now + TimeDelta::seconds(wait);
+                            access.subject = Some(subject);
+                            self.forge.save_feed_decision(event, &access)?;
+                            return Ok(None);
+                        }
+                        access.write = Some(false);
+                        access.subject = None;
+                    }
+                }
+            }
+        }
+        // The owner can change the settings while the forge answers.
+        let settings = self.forge.feed_settings(project)?;
+        let listed = settings.mode() != FeedMode::Listed
+            || settings.lists(&event.item.host, event.author.as_deref());
+        let by_access = !(held || settings.mode() == FeedMode::Collaborators)
+            || has_access(event.kind, access.write);
+        let trusted = listed && by_access;
+        event.not_on_allowlist = !trusted;
+        self.forge.save_feed_decision(event, &access)?;
+        Ok(Some(trusted))
+    }
+
+    fn deliver_forge_events(&self, now: DateTime<Utc>) -> Result<(), String> {
+        for (card_id, mut event) in self.forge.pending_feed()? {
             let card = match self.board.card(&card_id) {
                 Ok(card) => card,
                 Err(crate::board::BoardError::NotFound(_)) => {
@@ -516,10 +672,6 @@ impl Controller {
                 }
                 Err(err) => return Err(err.to_string()),
             };
-            let settings = self.forge.feed_settings(&card.project_id)?;
-            let allowed = !event.not_on_allowlist
-                && (settings.mode() != FeedMode::Listed
-                    || settings.lists(&event.item.host, event.author.as_deref()));
             let quoted = event.untrusted_quote();
             if self.notifications.has_forge_event(&event.id)?
                 || self
@@ -534,6 +686,9 @@ impl Controller {
                 self.forge.finish_feed_delivery(&event.id)?;
                 continue;
             }
+            let Some(allowed) = self.trust_now(&card_id, &card.project_id, &mut event, now)? else {
+                continue;
+            };
             let did_deliver = if allowed {
                 let queued = self
                     .sessions

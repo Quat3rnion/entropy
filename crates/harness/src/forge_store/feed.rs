@@ -1,5 +1,5 @@
 use super::{ForgeLink, ForgeStore};
-use crate::forge_feed::{delay, Activity, FeedSettings, Person, PollState};
+use crate::forge_feed::{delay, Access, Activity, FeedSettings, Person, PollState};
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -21,6 +21,9 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
          );
          CREATE TABLE IF NOT EXISTS forge_feed_rate (
             host TEXT PRIMARY KEY, next_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS forge_access (
+            event TEXT PRIMARY KEY, payload TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS forge_activity (
             id TEXT PRIMARY KEY, card TEXT NOT NULL, project TEXT NOT NULL,
@@ -49,6 +52,16 @@ fn save_poll(conn: &Connection, card: &str, item: &str, row: &PollState) -> Resu
             row.since.timestamp(),
             row.quiet
         ],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+fn save_access(conn: &Connection, event: &str, access: &Access) -> Result<()> {
+    conn.execute(
+        "INSERT INTO forge_access VALUES (?1,?2)
+         ON CONFLICT (event) DO UPDATE SET payload=excluded.payload",
+        params![event, serde_json::to_string(access).map_err(err)?],
     )
     .map_err(err)?;
     Ok(())
@@ -160,7 +173,7 @@ impl ForgeStore {
         now: DateTime<Utc>,
         interval: u32,
         state: Option<&str>,
-        events: &[Activity],
+        events: &[(Activity, Access)],
     ) -> Result<()> {
         let mut db = self.lock()?;
         let tx = db.transaction().map_err(err)?;
@@ -182,11 +195,15 @@ impl ForgeStore {
             )
             .map_err(err)?;
         }
-        for event in events {
-            added += tx.execute(
+        for (event, access) in events {
+            let new = tx.execute(
                 "INSERT OR IGNORE INTO forge_activity (id,card,project,at,payload) VALUES (?1,?2,?3,?4,?5)",
                 params![event.id, link.card_id, link.project_id, event.at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true), serde_json::to_string(event).map_err(err)?],
             ).map_err(err)?;
+            if new > 0 {
+                save_access(&tx, &event.id, access)?;
+            }
+            added += new;
         }
         // Keep a lookback for late-arriving records; the unique ID absorbs overlap.
         row.since = link.created_at.max(now - TimeDelta::hours(1));
@@ -236,10 +253,39 @@ impl ForgeStore {
     }
 
     pub(crate) fn finish_feed_delivery(&self, event: &str) -> Result<()> {
-        self.lock()?
-            .execute("UPDATE forge_activity SET pending=0 WHERE id=?1", [event])
+        let mut db = self.lock()?;
+        let tx = db.transaction().map_err(err)?;
+        tx.execute("UPDATE forge_activity SET pending=0 WHERE id=?1", [event])
             .map_err(err)?;
-        Ok(())
+        tx.execute("DELETE FROM forge_access WHERE event=?1", [event])
+            .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    pub(crate) fn feed_access(&self, event: &str) -> Result<Option<Access>> {
+        self.lock()?
+            .query_row(
+                "SELECT payload FROM forge_access WHERE event=?1",
+                [event],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(err)?
+            .map(|payload| serde_json::from_str(&payload).map_err(err))
+            .transpose()
+    }
+
+    /// Keep the access facts and the present decision of a pending event.
+    pub(crate) fn save_feed_decision(&self, event: &Activity, access: &Access) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction().map_err(err)?;
+        save_access(&tx, &event.id, access)?;
+        tx.execute(
+            "UPDATE forge_activity SET payload=?2 WHERE id=?1",
+            params![event.id, serde_json::to_string(event).map_err(err)?],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)
     }
 
     pub(crate) fn feed_activity(&self, card: &str) -> Result<Vec<Activity>> {

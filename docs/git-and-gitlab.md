@@ -72,6 +72,15 @@ the operator. Set the mode in the panel under **Forge activity**.
 - A project that had the allowlist off now uses `collaborators`. A project
   that had it on uses `listed`.
 
+An event that waits for delivery is checked again against the present mode and
+people. In `collaborators` mode, write access is also checked again after 5
+minutes. On GitHub this second check needs write or administrator permission.
+A refused event stays refused when you select a wider mode.
+
+If the forge does not answer an access lookup, the event cannot guide a run
+yet. The controller tries again for about 3 hours. After that the event only
+notifies.
+
 `PUT /api/projects/:id/forge/activity` takes `mode`. It still accepts
 `allowlist_enabled`: `true` selects `listed`, `false` leaves `listed` for
 `collaborators`. The boolean never selects `anyone`.

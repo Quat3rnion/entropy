@@ -960,7 +960,8 @@ fn discover_with_sandbox(
     let bridge = Lines::new(StdinWriter { tx: writer_tx }, line_rx);
     let masked = redact::Secrets::new(secrets.iter().map(|(_, value)| *value));
     let result = discovery_connection(bridge, timeouts, checkout, legacy, resume)
-        .map_err(|err| masked.text(&err));
+        .map_err(|err| masked.text(&err))
+        .and_then(|catalog| mask_catalog(&masked, catalog));
     // Teardown ladder, identical to a prompt turn: the connection already
     // closed the agent's stdin; give it a bounded moment, then kill it.
     let exited = wait_for_exit(&mut child, TEARDOWN_WAIT);
@@ -969,6 +970,29 @@ fn discover_with_sandbox(
         let _ = child.wait();
     }
     result
+}
+
+/// Mask the text of a catalog. A model with a masked ID is left out, because
+/// the agent would not accept the masked value.
+fn mask_catalog(
+    secrets: &redact::Secrets,
+    mut catalog: AcpModelCatalog,
+) -> Result<AcpModelCatalog, String> {
+    let offered = !catalog.models.is_empty();
+    catalog
+        .models
+        .retain(|model| secrets.text(&model.id) == model.id);
+    if offered && catalog.models.is_empty() {
+        return Err("Each model ID of this agent holds the value of a declared variable.".into());
+    }
+    for model in &mut catalog.models {
+        model.name = secrets.text(&model.name);
+        model.description = model.description.take().map(|text| secrets.text(&text));
+    }
+    catalog.current_model_id = catalog
+        .current_model_id
+        .filter(|id| secrets.text(id) == *id);
+    Ok(catalog)
 }
 
 fn discovery_connection(

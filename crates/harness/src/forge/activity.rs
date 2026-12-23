@@ -73,6 +73,9 @@ pub struct RemoteEvent {
     /// Write access of the author to the repository; `None` when unknown.
     /// `Some(false)` on a check marks a change from outside the repository.
     pub write_access: Option<bool>,
+    /// A lookup that failed and that decides the access: `write_access` is
+    /// not final until the forge answers for this subject.
+    pub access_pending: Option<String>,
     pub url: String,
     pub text: String,
     pub at: DateTime<Utc>,
@@ -94,6 +97,13 @@ pub trait FeedForge: Send + Sync {
     fn validate_user(&self, item: &Item, username: &str) -> Result<String, ForgeError>;
 
     fn failed_log(&self, _item: &Item, _url: &str) -> Result<Option<String>, ForgeError> {
+        Ok(None)
+    }
+
+    /// The present write access of an account or `access_pending` subject.
+    /// `Ok(None)` means that this forge connection cannot tell. An error is
+    /// temporary.
+    fn write_access(&self, _item: &Item, _subject: &str) -> Result<Option<bool>, ForgeError> {
         Ok(None)
     }
 }

@@ -166,6 +166,7 @@ impl Fixture {
                 author: Some(author.into()),
                 bot,
                 write_access: Some(author != "stranger"),
+                access_pending: None,
                 url: format!("https://github.com/example/project/pull/{item}#{id}"),
                 text: text.into(),
                 at: Utc::now(),
