@@ -559,7 +559,21 @@ impl Api {
             }
             PatchAgentsDefinitions | PatchProjectsProjectAgents => {
                 use crate::agents::{AgentDefinition, AgentScope};
-                let definition: AgentDefinition = match serde_json::from_str(body) {
+                // The definition ignores unknown fields, so read the
+                // precondition from the raw body.
+                let mut payload: Value = match serde_json::from_str(body) {
+                    Ok(payload) => payload,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let before = match payload
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("before_revision"))
+                {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(revision)) => Some(revision),
+                    Some(_) => return bad("before_revision must be a string"),
+                };
+                let definition: AgentDefinition = match serde_json::from_value(payload) {
                     Ok(definition) => definition,
                     Err(err) => return bad(&err.to_string()),
                 };
@@ -582,9 +596,17 @@ impl Api {
                     Ok(_) => {}
                     Err(err) => return bad(&err),
                 }
-                match self.controller.replace_named_agent(&definition) {
-                    Ok(true) => ok(json!(definition)),
-                    Ok(false) => not_found("No named agent is stored in this exact scope."),
+                match self
+                    .controller
+                    .replace_named_agent(&definition, before.as_deref())
+                {
+                    Ok(crate::agents::Replaced::Saved) => ok(json!(definition)),
+                    Ok(crate::agents::Replaced::Changed) => conflict(
+                        "The agent changed after it was read. Read it again before you save.",
+                    ),
+                    Ok(crate::agents::Replaced::Missing) => {
+                        not_found("No named agent is stored in this exact scope.")
+                    }
                     Err(err) => bad(&err),
                 }
             }

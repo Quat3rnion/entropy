@@ -11,8 +11,8 @@ impl Api {
             parts, path, body, ..
         } = *call;
         match operation {
-            GetAgentsDefinitionsGlobal => match self.controller.agents.global_agents() {
-                Ok(agents) => ok(json!(agents)),
+            GetAgentsDefinitionsGlobal => match self.controller.agents.global_agents_revised() {
+                Ok(agents) => ok(json!(crate::agents::revision_rows(agents))),
                 Err(err) => bad(&err),
             },
             PostAgentsDefinitionsGlobal => {

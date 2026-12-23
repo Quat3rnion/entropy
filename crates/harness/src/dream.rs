@@ -63,6 +63,17 @@ fn tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+// The entry limits of the memory store.
+const MAX_TITLE_CHARS: usize = 60;
+const MAX_BODY_CHARS: usize = 2000;
+const MAX_QUOTE_CHARS: usize = 1000;
+const MAX_SOURCES: usize = 32;
+const MAX_TAGS: usize = 16;
+
+fn prefix(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
 fn recall_score(entry: &MemoryEntry) -> f64 {
     let age = (Utc::now() - entry.updated_at).num_days().max(0) as f64;
     let recency = 0.5_f64.powf(age / 14.0);
@@ -153,6 +164,11 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
         .collect();
     themes.sort_by_key(|indices| std::cmp::Reverse(indices.len()));
     themes.truncate(6);
+    // An entry holds a limited amount of evidence. A larger theme keeps its
+    // best sources; the other entries stay active.
+    for theme in &mut themes {
+        theme.truncate(MAX_SOURCES);
+    }
 
     let mut proposals = Vec::new();
     for (theme_index, indices) in themes.iter().enumerate() {
@@ -177,6 +193,8 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
         for source in &sources {
             body.push_str(&format!("- {}: {}\n", source.title, source.body));
         }
+        // The source ids lead the body, so the cut keeps them.
+        let body = prefix(&body, MAX_BODY_CHARS);
         let label = token_sets[indices[0]]
             .iter()
             .find(|token| {
@@ -193,7 +211,7 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
             id: format!("dp-{}-{}", theme_index, Uuid::new_v4()),
             action: DreamAction::Consolidate {
                 sources: source_ids.clone(),
-                title: format!("Dream: {label}"),
+                title: prefix(&format!("Dream: {label}"), MAX_TITLE_CHARS),
                 body,
             },
             score: sources
@@ -244,6 +262,9 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
     let run_id = format!("dream-{}", Uuid::new_v4());
     let mut created = Vec::new();
     let mut preimages = Vec::new();
+    // After the first write nothing returns early: the run record holds the
+    // preimages that a restore needs.
+    let mut failed = Vec::new();
     if options.apply {
         for proposal in &proposals {
             match &proposal.action {
@@ -266,6 +287,7 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
                         .collect();
                     tags.sort();
                     tags.dedup();
+                    tags.truncate(MAX_TAGS);
                     let salience = source_entries
                         .iter()
                         .map(|entry| entry.salience)
@@ -285,7 +307,7 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
                         evidence: source_entries
                             .iter()
                             .map(|source| MemoryEvidence {
-                                quote: source.body.clone(),
+                                quote: prefix(&source.body, MAX_QUOTE_CHARS),
                                 source: source.id.clone(),
                             })
                             .collect(),
@@ -299,7 +321,13 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
                         updated_at: now,
                         last_accessed: None,
                     };
-                    let saved = store.upsert(&entry).map_err(|e| e.to_string())?;
+                    let saved = match store.upsert(&entry) {
+                        Ok(saved) => saved,
+                        Err(err) => {
+                            failed.push(format!("{title}: {err}"));
+                            continue;
+                        }
+                    };
                     entry.id = saved.id.clone();
                     created.push(saved.id.clone());
                     for source in &source_entries {
@@ -311,12 +339,16 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
                             note: "dream consolidation".to_string(),
                             created_at: now,
                         };
-                        let _ = store.link(&link);
+                        if let Err(err) = store.link(&link) {
+                            failed.push(format!("link to {}: {err}", source.id));
+                        }
                         let mut preimage = source.clone();
                         preimages.push(preimage.clone());
                         preimage.status = MemoryStatus::Superseded;
                         preimage.superseded_by = Some(saved.id.clone());
-                        let _ = store.upsert(&preimage);
+                        if let Err(err) = store.upsert(&preimage) {
+                            failed.push(format!("supersede {}: {err}", source.id));
+                        }
                     }
                 }
                 DreamAction::Link { from, to, kind } => {
@@ -328,14 +360,16 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
                         note: "dream theme link".to_string(),
                         created_at: Utc::now(),
                     };
-                    let _ = store.link(&link);
+                    if let Err(err) = store.link(&link) {
+                        failed.push(format!("link {from} to {to}: {err}"));
+                    }
                 }
                 DreamAction::Supersede { .. } => {}
             }
         }
     }
 
-    let summary = format!(
+    let mut summary = format!(
         "Light staged {} candidates; REM found {} themes and {} proposals; Deep {} {} entries.",
         candidates.len(),
         themes.len(),
@@ -347,6 +381,9 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
         },
         created.len()
     );
+    if !failed.is_empty() {
+        summary.push_str(&format!(" Failed writes: {}.", failed.join("; ")));
+    }
     let scope = options.scope.clone().unwrap_or(MemoryScope::Global);
     let run = DreamRun {
         id: run_id.clone(),

@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 const MAX_ENTRIES: usize = 100_000;
+const ENTRY_WARNING: usize = MAX_ENTRIES / 5 * 4;
 const MAX_DEPTH: usize = 100;
 const MIN_MERGE_LIMIT: u64 = 8 * 1024 * 1024;
 const RESTORE_PENDING: &str = "restore-pending";
@@ -954,6 +955,18 @@ impl Run {
         Ok(guard)
     }
 
+    /// A warning when the run's overlay comes near the entry limit, so that
+    /// the agent can remove files while it can still do so.
+    pub(crate) fn entry_notice(&self) -> Option<String> {
+        if !self.overlay() {
+            return None;
+        }
+        let count = entry_count(&self.upper());
+        (count >= ENTRY_WARNING).then(|| {
+            format!("[workstation overlay: {count} of {MAX_ENTRIES} entries. A run over the limit does not keep its installs. Remove files that you do not need.]")
+        })
+    }
+
     pub(crate) fn quota_notice(&self) -> String {
         self.workstation
             .ensure_quota(&self.upper())
@@ -1001,6 +1014,11 @@ impl Run {
             let staged = self.dir.as_ref().unwrap().join("merged");
             copy(&base_dir, &staged)?;
             let conflicts = merge(&self.base, &current, &working, &source, &staged)?;
+            // `begin` refuses a base over these limits. Two runs can each be
+            // inside them and be over them together.
+            tree(&staged, self.workstation.quota).map_err(|err| {
+                format!("{err} after the merge; the base is unchanged and this run's installs were not kept")
+            })?;
             use rustix::fs::{renameat_with, RenameFlags, CWD};
             renameat_with(CWD, &staged, CWD, &base_dir, RenameFlags::EXCHANGE).map_err(error)?;
             conflicts
@@ -1058,6 +1076,27 @@ struct Entry {
 }
 
 type Tree = BTreeMap<PathBuf, Entry>;
+
+/// Count entries without reading them. Links are not followed.
+fn entry_count(root: &Path) -> usize {
+    let mut count = 0;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            count += 1;
+            if count >= MAX_ENTRIES {
+                return count;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    count
+}
 
 fn tree(root: &Path, mut remaining: u64) -> Result<Tree, String> {
     fn walk(
@@ -1212,6 +1251,81 @@ fn merge(
         }
     }
     Ok(conflicts)
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    fn station(state: &Path, quota_bytes: u64) -> Workstation {
+        let settings = WorkstationSettings {
+            quota_bytes,
+            ..Default::default()
+        };
+        Workstation::open(state, "p", "a", &settings, true).unwrap()
+    }
+
+    fn files(dir: &Path, count: usize, size: usize) {
+        fs::create_dir_all(dir).unwrap();
+        for n in 0..count {
+            fs::write(dir.join(n.to_string()), vec![b'x'; size]).unwrap();
+        }
+    }
+
+    /// A run with its private copy of the base, as `begin` makes it.
+    fn run(workstation: &Workstation) -> Run {
+        let dir = workstation
+            .dir
+            .join("runs")
+            .join(uuid::Uuid::new_v4().to_string());
+        private_dir(&dir.join("work")).unwrap();
+        let base = tree(&workstation.dir.join("upper"), workstation.quota).unwrap();
+        copy(&workstation.dir.join("upper"), &dir.join("upper")).unwrap();
+        Run {
+            workstation: workstation.clone(),
+            _activity: flock(&workstation.dir.join("activity.lock"), libc::LOCK_SH).unwrap(),
+            dir: Some(dir),
+            base,
+            generation: workstation.generation(),
+            merged: Mutex::new(false),
+        }
+    }
+
+    /// What `begin` requires of the base.
+    fn base_is_usable(workstation: &Workstation) {
+        tree(&workstation.dir.join("upper"), workstation.quota).unwrap();
+    }
+
+    #[test]
+    fn a_merge_cannot_take_the_base_past_the_entry_limit() {
+        let state = crate::fixture::DisposableRepo::new("workstation-entries");
+        let station = station(&state.root, 1 << 30);
+        files(&station.dir.join("upper/opt/base"), 70_000, 0);
+        let (first, second) = (run(&station), run(&station));
+        assert_eq!(first.entry_notice(), None);
+        files(&first.upper().join("opt/first"), 25_000, 0);
+        files(&second.upper().join("opt/second"), 25_000, 0);
+        let notice = second.entry_notice().expect("the agent is told in time");
+        assert!(notice.contains("100000"), "{notice}");
+        first.finish().unwrap();
+        let error = second.finish().unwrap_err();
+        assert!(error.contains("entry limit"), "{error}");
+        base_is_usable(&station);
+        assert!(station.dir.join("upper/opt/first/0").is_file());
+        assert!(!station.dir.join("upper/opt/second").exists());
+    }
+
+    #[test]
+    fn a_merge_cannot_take_the_base_past_the_quota() {
+        let state = crate::fixture::DisposableRepo::new("workstation-bytes");
+        let station = station(&state.root, 100_000);
+        let (first, second) = (run(&station), run(&station));
+        files(&first.upper().join("opt/first"), 1, 60_000);
+        files(&second.upper().join("opt/second"), 1, 60_000);
+        first.finish().unwrap();
+        second.finish().unwrap_err();
+        base_is_usable(&station);
+    }
 }
 
 #[test]

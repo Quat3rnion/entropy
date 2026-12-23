@@ -217,6 +217,8 @@ pub struct MemoryStats {
 pub enum MemoryError {
     Invalid(String),
     NotFound(String),
+    /// The stored entry changed after the caller read it.
+    Changed(String),
     Io(String),
 }
 
@@ -225,6 +227,7 @@ impl fmt::Display for MemoryError {
         match self {
             Self::Invalid(msg) => write!(f, "invalid memory: {msg}"),
             Self::NotFound(id) => write!(f, "no memory {id}"),
+            Self::Changed(id) => write!(f, "memory {id} changed after it was read"),
             Self::Io(msg) => write!(f, "memory error: {msg}"),
         }
     }
@@ -246,6 +249,13 @@ MemoryGraphStore(MemoryGraphStorage, SqliteMemoryGraphStore) -> MemoryError;
     /// Create or update an entry. Existing provenance counters and creation
     /// time are preserved so a recall history is not rewritten by an edit.
     pub fn upsert(&self, entry: &MemoryEntry) -> Result<MemoryEntry, MemoryError>;
+    /// Update an entry only if it still has this update time. A deleted entry
+    /// is not created again.
+    pub fn replace(
+        &self,
+        entry: &MemoryEntry,
+        expected_updated_at: DateTime<Utc>,
+    ) -> Result<MemoryEntry, MemoryError>;
     pub fn get(&self, id: &str) -> Result<Option<MemoryEntry>, MemoryError>;
     /// List entries matching a filter, newest first.
     pub fn list(&self, filter: &MemoryFilter) -> Result<Vec<MemoryEntry>, MemoryError>;
@@ -669,13 +679,56 @@ impl SqliteMemoryGraphStore {
     }
 
     fn upsert(&self, entry: &MemoryEntry) -> Result<MemoryEntry, MemoryError> {
+        self.save(entry, None)
+    }
+
+    fn replace(
+        &self,
+        entry: &MemoryEntry,
+        expected_updated_at: DateTime<Utc>,
+    ) -> Result<MemoryEntry, MemoryError> {
+        self.save(entry, Some(expected_updated_at))
+    }
+
+    fn check_expected(
+        id: &str,
+        old: Option<&MemoryEntry>,
+        expected: Option<DateTime<Utc>>,
+    ) -> Result<(), MemoryError> {
+        match (expected, old) {
+            (Some(_), None) => Err(MemoryError::NotFound(id.into())),
+            (Some(at), Some(old)) if old.updated_at != at => Err(MemoryError::Changed(id.into())),
+            _ => Ok(()),
+        }
+    }
+
+    fn save(
+        &self,
+        entry: &MemoryEntry,
+        expected: Option<DateTime<Utc>>,
+    ) -> Result<MemoryEntry, MemoryError> {
         Self::validate(entry)?;
         let mut stored = entry.clone();
         stored.title = entry.title.trim().to_string();
         if stored.id.trim().is_empty() {
             stored.id = format!("mem-{}", Uuid::new_v4());
         }
-        if let Some(old) = self.get(&stored.id)? {
+        // Reserve the writer before reading, so that no write can come between
+        // the check of the old row and the new row.
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        let old = tx
+            .query_row(
+                "SELECT data FROM memory_entries WHERE id = ?1",
+                params![stored.id],
+                Self::parse,
+            )
+            .optional()
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        Self::check_expected(&stored.id, old.as_ref(), expected)?;
+        if let Some(old) = old {
             stored.created_at = old.created_at;
             stored.access_count = old.access_count;
             stored.last_accessed = old.last_accessed;
@@ -692,8 +745,7 @@ impl SqliteMemoryGraphStore {
             .ok()
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_else(|| "fact".to_string());
-        let conn = self.lock()?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO memory_entries (id, kind, scope_kind, scope_id, status, title, salience, updated_at, data)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, scope_kind=excluded.scope_kind,
@@ -712,6 +764,7 @@ impl SqliteMemoryGraphStore {
             ],
         )
         .map_err(|e| MemoryError::Io(e.to_string()))?;
+        tx.commit().map_err(|e| MemoryError::Io(e.to_string()))?;
         Ok(stored)
     }
 

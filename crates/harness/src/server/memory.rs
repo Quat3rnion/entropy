@@ -184,13 +184,39 @@ impl Api {
             }
             PutMemoryEntriesId => {
                 let id = &parts[3];
-                let mut entry: crate::memory_graph::MemoryEntry = match serde_json::from_str(body) {
-                    Ok(entry) => entry,
+                // The entry ignores unknown fields, so read the precondition
+                // from the raw body.
+                let mut payload: Value = match serde_json::from_str(body) {
+                    Ok(payload) => payload,
                     Err(err) => return bad(&err.to_string()),
                 };
+                let expected = match payload
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("expected_updated_at"))
+                {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        match serde_json::from_value::<chrono::DateTime<chrono::Utc>>(value) {
+                            Ok(at) => Some(at),
+                            Err(_) => return bad("expected_updated_at must be an RFC 3339 time"),
+                        }
+                    }
+                };
+                let mut entry: crate::memory_graph::MemoryEntry =
+                    match serde_json::from_value(payload) {
+                        Ok(entry) => entry,
+                        Err(err) => return bad(&err.to_string()),
+                    };
                 entry.id = id.to_string();
-                match self.controller.memory.upsert(&entry) {
+                let saved = match expected {
+                    Some(at) => self.controller.memory.replace(&entry, at),
+                    None => self.controller.memory.upsert(&entry),
+                };
+                use crate::memory_graph::MemoryError;
+                match saved {
                     Ok(saved) => ok(json!(saved)),
+                    Err(err @ MemoryError::Changed(_)) => conflict(&err.to_string()),
+                    Err(err @ MemoryError::NotFound(_)) => not_found(&err.to_string()),
                     Err(err) => bad(&err.to_string()),
                 }
             }

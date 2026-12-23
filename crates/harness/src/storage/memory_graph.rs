@@ -25,8 +25,12 @@ fn link_id(from: &str, to: &str, kind: LinkKind) -> String {
     composite(&[from, to, kind.as_str().expect("link kind is a string")])
 }
 
-impl MemoryGraphStorage for SurrealStorage {
-    fn upsert(&self, entry: &MemoryEntry) -> Result<MemoryEntry, MemoryError> {
+impl SurrealStorage {
+    fn save(
+        &self,
+        entry: &MemoryEntry,
+        expected: Option<DateTime<Utc>>,
+    ) -> Result<MemoryEntry, MemoryError> {
         SqliteMemoryGraphStore::validate(entry)?;
         self.0.transaction(|tx| {
             let mut stored = entry.clone();
@@ -34,7 +38,9 @@ impl MemoryGraphStorage for SurrealStorage {
             if stored.id.trim().is_empty() {
                 stored.id = format!("mem-{}", Uuid::new_v4());
             }
-            if let Some(old) = tx.get::<MemoryEntry>(ENTRY, &stored.id).map_err(MemoryError::Io)? {
+            let old = tx.get::<MemoryEntry>(ENTRY, &stored.id).map_err(MemoryError::Io)?;
+            SqliteMemoryGraphStore::check_expected(&stored.id, old.as_ref(), expected)?;
+            if let Some(old) = old {
                 stored.created_at = old.created_at;
                 stored.access_count = old.access_count;
                 stored.last_accessed = old.last_accessed;
@@ -44,6 +50,20 @@ impl MemoryGraphStorage for SurrealStorage {
                 json!({"id":stored.id,"data":stored,"at":time(stored.updated_at)})).map_err(MemoryError::Io)?;
             Ok(stored)
         })
+    }
+}
+
+impl MemoryGraphStorage for SurrealStorage {
+    fn upsert(&self, entry: &MemoryEntry) -> Result<MemoryEntry, MemoryError> {
+        self.save(entry, None)
+    }
+
+    fn replace(
+        &self,
+        entry: &MemoryEntry,
+        expected_updated_at: DateTime<Utc>,
+    ) -> Result<MemoryEntry, MemoryError> {
+        self.save(entry, Some(expected_updated_at))
     }
 
     fn get(&self, id: &str) -> Result<Option<MemoryEntry>, MemoryError> {

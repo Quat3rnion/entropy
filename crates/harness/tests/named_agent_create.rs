@@ -80,20 +80,19 @@ fn patch_updates_the_exact_named_definition_in_place() {
     );
     let renamed = payload("renamed", json!("global"));
     request("PATCH", GLOBAL_EDIT, &renamed, Some(&owner.token), 404);
+    // List rows carry a revision in addition to the definition.
+    let definitions = |path| {
+        let mut rows = request("GET", path, &Value::Null, None, 200);
+        for row in rows.as_array_mut().unwrap() {
+            assert!(row.as_object_mut().unwrap().remove("revision").is_some());
+        }
+        rows
+    };
     assert_eq!(
-        request(
-            "GET",
-            "/api/agents/definitions/global",
-            &Value::Null,
-            None,
-            200
-        ),
+        definitions("/api/agents/definitions/global"),
         json!([global])
     );
-    assert_eq!(
-        request("GET", &project_edit, &Value::Null, None, 200),
-        json!([local])
-    );
+    assert_eq!(definitions(&project_edit), json!([local]));
 }
 
 #[test]

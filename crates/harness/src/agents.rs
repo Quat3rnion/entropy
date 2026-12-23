@@ -102,6 +102,31 @@ pub(crate) struct StoredAgentDefinition {
     pub(crate) generation: String,
 }
 
+/// A definition and its revision.
+pub(crate) type Revised = (AgentDefinition, String);
+
+/// The result of a replacement in place.
+pub(crate) enum Replaced {
+    Saved,
+    Missing,
+    Changed,
+}
+
+fn without_revisions(rows: Vec<Revised>) -> Vec<AgentDefinition> {
+    rows.into_iter().map(|(definition, _)| definition).collect()
+}
+
+/// API rows: the definition with its revision.
+pub(crate) fn revision_rows(rows: Vec<Revised>) -> Vec<serde_json::Value> {
+    rows.into_iter()
+        .map(|(definition, revision)| {
+            let mut row = serde_json::json!(definition);
+            row["revision"] = revision.into();
+            row
+        })
+        .collect()
+}
+
 // Valid names cannot be empty, so no named row can use this slot.
 const ORCHESTRATOR_SLOT: &str = "";
 const ORCHESTRATOR_NAME: &str = "orchestrator";
@@ -265,19 +290,41 @@ impl AgentRegistry {
     }
 
     /// Replace an existing named definition without changing its inheritance.
-    fn replace_named(&self, def: &AgentDefinition) -> Result<bool, String> {
+    /// With `before`, replace it only if it still has that revision.
+    fn replace_named(
+        &self,
+        def: &AgentDefinition,
+        before: Option<&str>,
+    ) -> Result<Replaced, String> {
         let project_id = scope_key(&def.scope)?;
         let definition = encode_named_edit(def)?;
         let _bindings = self.lock_bindings()?;
-        let changed = self
-            .conn()?
-            .execute(
-                "UPDATE scoped_agent_definitions SET definition=?3
-                 WHERE project_id=?1 AND name=?2",
-                params![project_id, def.name, definition],
-            )
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
-        Ok(changed == 1)
+        let current = tx
+            .query_row(
+                "SELECT generation FROM scoped_agent_definitions WHERE project_id=?1 AND name=?2",
+                params![project_id, def.name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some(current) = current else {
+            return Ok(Replaced::Missing);
+        };
+        if before.is_some_and(|before| before != current) {
+            return Ok(Replaced::Changed);
+        }
+        tx.execute(
+            "UPDATE scoped_agent_definitions SET definition=?3
+             WHERE project_id=?1 AND name=?2",
+            params![project_id, def.name, definition],
+        )
+        .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(Replaced::Saved)
     }
 
     /// Register a fresh named identity without changing any existing row.
@@ -507,8 +554,13 @@ impl AgentRegistry {
 
     /// List inheritable global definitions in name order.
     pub fn global_agents(&self) -> Result<Vec<AgentDefinition>, String> {
-        self.definitions(
-            "SELECT definition FROM scoped_agent_definitions
+        Ok(without_revisions(self.global_agents_revised()?))
+    }
+
+    /// [`Self::global_agents`] with the revision of each row.
+    pub(crate) fn global_agents_revised(&self) -> Result<Vec<Revised>, String> {
+        self.revised(
+            "SELECT definition, generation FROM scoped_agent_definitions
              WHERE project_id = ?1 AND inherited = 1 ORDER BY name",
             [GLOBAL_SCOPE],
         )
@@ -517,23 +569,34 @@ impl AgentRegistry {
     /// List inheritable definitions first, with project overrides in place.
     /// Append project-only definitions in name order.
     pub fn list_for_project(&self, project_id: &str) -> Result<Vec<AgentDefinition>, String> {
+        Ok(without_revisions(
+            self.list_for_project_revised(project_id)?,
+        ))
+    }
+
+    /// [`Self::list_for_project`] with the revision of each row.
+    pub(crate) fn list_for_project_revised(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<Revised>, String> {
         validate_project_id(project_id)?;
-        let definitions = self.definitions(
-            "SELECT definition FROM scoped_agent_definitions
+        let definitions = self.revised(
+            "SELECT definition, generation FROM scoped_agent_definitions
              WHERE project_id = ?1 OR (project_id = ?2 AND inherited = 1)
              ORDER BY project_id != ?2, name",
             [project_id, GLOBAL_SCOPE],
         )?;
         let mut result = Vec::new();
         let mut inherited = HashMap::new();
-        for definition in definitions {
+        for row in definitions {
+            let definition = &row.0;
             if definition.scope == AgentScope::Global {
                 inherited.insert(definition.name.clone(), result.len());
             } else if let Some(&index) = inherited.get(&definition.name) {
-                result[index] = definition;
+                result[index] = row;
                 continue;
             }
-            result.push(definition);
+            result.push(row);
         }
         Ok(result)
     }
@@ -632,6 +695,21 @@ impl AgentRegistry {
             .collect()
     }
 
+    fn revised(&self, sql: &str, params: impl Params) -> Result<Vec<Revised>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params, |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(storage_error)?;
+        rows.map(|row| {
+            let (definition, revision) = row.map_err(storage_error)?;
+            Ok((decode(&definition)?, revision))
+        })
+        .collect()
+    }
+
     fn load(&self, sql: &str, params: impl Params) -> Result<Option<AgentDefinition>, String> {
         let definition: Option<String> = self
             .conn()?
@@ -644,12 +722,16 @@ impl AgentRegistry {
 
 impl crate::controller::Controller {
     /// Update the exact named definition for a trusted panel caller.
-    pub(crate) fn replace_named_agent(&self, def: &AgentDefinition) -> Result<bool, String> {
+    pub(crate) fn replace_named_agent(
+        &self,
+        def: &AgentDefinition,
+        before: Option<&str>,
+    ) -> Result<Replaced, String> {
         if let AgentScope::Project(project) = &def.scope {
             self.board.project(project).map_err(|err| err.to_string())?;
         }
         self.validate_agent_phase_targets(def)?;
-        self.agents.replace_named(def)
+        self.agents.replace_named(def, before)
     }
 
     /// Create a named identity without changing existing definitions or granting tools.

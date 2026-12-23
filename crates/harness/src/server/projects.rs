@@ -217,8 +217,8 @@ impl Api {
             }
             GetProjectsProjectAgents => {
                 let project_id = &parts[2];
-                match self.controller.agents.list_for_project(project_id) {
-                    Ok(agents) => ok(json!(agents)),
+                match self.controller.agents.list_for_project_revised(project_id) {
+                    Ok(agents) => ok(json!(crate::agents::revision_rows(agents))),
                     Err(err) => bad(&err),
                 }
             }

@@ -123,12 +123,12 @@ initialization with an unknown result.
 | GET, POST | `/api/agents` | Worker agents. |
 | GET | `/api/agents/global` | Orchestrator singleton. |
 | PUT | `/api/agents/global` | Update the singleton. |
-| GET, POST | `/api/agents/definitions/global` | Global definitions. |
+| GET, POST | `/api/agents/definitions/global` | Global definitions. Each GET row has a `revision`. |
 | POST | `/api/agents/definitions/global/create` | Create a fresh global agent. Requires Operator or higher. |
-| PATCH | `/api/agents/definitions` | Replace an existing named global definition in place. Requires a signed-in Admin or Owner. |
-| GET, POST | `/api/projects/:id/agents` | Effective project definitions. |
+| PATCH | `/api/agents/definitions` | Replace an existing named global definition in place. Requires a signed-in Admin or Owner. With the optional `before_revision`, answers 409 if the stored definition changed. |
+| GET, POST | `/api/projects/:id/agents` | Effective project definitions. Each GET row has a `revision`. |
 | POST | `/api/projects/:id/agents/create` | Create a fresh agent in this project. Requires Operator or higher. |
-| PATCH | `/api/projects/:id/agents` | Replace an existing definition in this exact project. Requires a signed-in Operator or higher. |
+| PATCH | `/api/projects/:id/agents` | Replace an existing definition in this exact project. Requires a signed-in Operator or higher. With the optional `before_revision`, answers 409 if the stored definition changed. |
 | DELETE | `/api/agents/:name?scope=` | Delete a definition. |
 | GET, POST | `/api/model-routes` | List or save model routes with fallbacks. |
 | GET, DELETE | `/api/model-routes/:key` | Read or delete one route. |
@@ -327,7 +327,7 @@ See `docs/memory.md` for payload shapes.
 | GET | `/api/memory/explain/:id`, `/api/memory/chain/:id` | Explanation and path. |
 | GET | `/api/memory/links` | Links for one entry. |
 | POST | `/api/memory/entries` | Create an entry. |
-| GET, PUT, DELETE | `/api/memory/entries/:id` | Read, update or delete one entry. |
+| GET, PUT, DELETE | `/api/memory/entries/:id` | Read, update or delete one entry. PUT takes an optional `expected_updated_at`: 409 if the entry changed, 404 if it was deleted. |
 | POST | `/api/memory/entries/:id/retract` | Retract. |
 | POST | `/api/memory/links`, `/api/memory/links/remove` | Link CRUD. |
 | GET | `/api/memory/dreams` | Dream runs. |

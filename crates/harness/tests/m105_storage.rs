@@ -347,6 +347,17 @@ fn matrix(state: &State, backend: &str) {
         c.memory.get(&remembered.id).unwrap().unwrap().status,
         MemoryStatus::Retracted
     );
+    // A write from the copy before the retraction is refused on each backend,
+    // and a deleted entry is not created again.
+    let mut old = json!(remembered);
+    old["expected_updated_at"] = json!(remembered.updated_at);
+    let put = |id: &str| {
+        let path = format!("/api/memory/entries/{id}");
+        api.handle("PUT", &path, &old.to_string()).0
+    };
+    assert_eq!(put(&remembered.id), 409);
+    assert_eq!(put(&linked.id), 404);
+    assert!(c.memory.get(&linked.id).unwrap().is_none());
     let (status, body) = api.handle(
         "GET",
         &format!(

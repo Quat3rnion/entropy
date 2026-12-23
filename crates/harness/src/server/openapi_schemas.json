@@ -434,6 +434,8 @@
       "planner_model": {"anyOf": [{"$ref": "#/components/schemas/AgentPhaseTarget"}, {"type": "null"}]},
       "editor_model": {"anyOf": [{"$ref": "#/components/schemas/AgentPhaseTarget"}, {"type": "null"}]},
       "tool_allow": {"type": "array", "items": {"type": "string"}},
+      "revision": {"type": "string", "description": "Changes with each stored write. List rows carry it; writes ignore it."},
+      "before_revision": {"type": "string", "description": "PATCH only: the revision that the client read. A different stored revision answers 409."},
       "scope": {
         "description": "The create URL sets the stored scope.",
         "oneOf": [

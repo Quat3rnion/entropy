@@ -255,7 +255,8 @@ pub trait ModelAdapter: Send {
     fn records_requests(&self) -> bool {
         false
     }
-    /// Text already sent to observers when an inference was interrupted.
+    /// Text already sent to observers and not yet recorded: an interrupted
+    /// reply, or the text that came with tool calls.
     fn take_partial(&self) -> String {
         String::new()
     }
@@ -1980,6 +1981,16 @@ impl AgentLoop {
                             + framing * messages.len()
                     };
                     let footer = meter.as_ref().and_then(crate::turn_meter::Meter::footer);
+                    // Tell the agent about a full overlay while it can still
+                    // remove files. The line rides in the request-only note.
+                    #[cfg(target_os = "linux")]
+                    let footer = match work.and_then(crate::workstation::Run::entry_notice) {
+                        Some(notice) => Some(match footer {
+                            Some(line) => format!("{line}\n{notice}"),
+                            None => notice,
+                        }),
+                        None => footer,
+                    };
                     // Reserve the maximum footer size, including an additional
                     // message if there is no target.
                     let footer_tokens = footer
@@ -2470,8 +2481,24 @@ impl AgentLoop {
                                         display_tool_arguments(&call.name, &call.arguments);
                                 }
                             }
+                            // Text next to the calls joins the same new
+                            // message. Its own transcript role keeps it apart
+                            // from a final answer. Blank text is dropped:
+                            // Anthropic refuses a blank text block.
+                            let text = if direct {
+                                String::new()
+                            } else {
+                                adapter.take_partial().trim().to_owned()
+                            };
+                            if !text.is_empty() {
+                                if let (Some(sessions), Some(id)) = (wiring.sessions, &session_id) {
+                                    sessions
+                                        .append(id, "assistant_progress", &text)
+                                        .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                }
+                            }
                             messages.push(ModelMessage::Assistant {
-                                text: String::new(),
+                                text,
                                 tool_calls: working_calls,
                             });
                             let mut feedback = Vec::new();

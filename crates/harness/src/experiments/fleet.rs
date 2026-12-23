@@ -2467,6 +2467,9 @@ fn probe_greeting(
         )?;
         return Ok(Greeting::Proceed);
     };
+    if remembered.is_terminal() && remembered.attempt != job.id {
+        fetch_older_result(store, effects, job, drive, &remembered.attempt)?;
+    }
     if remembered.attempt.is_empty() || remembered.attempt != job.id {
         // Nothing to reconcile for this attempt: an empty report, or
         // another attempt's report. Acknowledge and carry on.
@@ -2577,6 +2580,51 @@ fn probe_greeting(
     Err(format!(
         "Attempt {} already exists on worker {} with an unknown outcome; escalate to a person. The reservation is retained and it is never replayed.",
         job.id, job.worker
+    ))
+}
+
+/// The worker reports only its newest attempt, so a new bundle would hide the
+/// result of an older one for good. If the older attempt was sent to this
+/// worker and has no result, fetch it now. This dispatch then ends before any
+/// bundle or run is sent, so the same job can be sent again.
+fn fetch_older_result(
+    store: &Store,
+    effects: &std::sync::Arc<crate::effect::EffectLedger>,
+    job: &Job,
+    drive: &mut Drive,
+    older: &str,
+) -> Result<(), String> {
+    if !safe_id(older) {
+        return Ok(());
+    }
+    let Some(mut state) = store.load_attempt(older)? else {
+        return Ok(());
+    };
+    if state.worker != job.worker || !state.started || state.is_terminal() {
+        return Ok(());
+    }
+    drive.send(&Msg::Ack {
+        note: "refetch".into(),
+    })?;
+    let until = Instant::now() + RECONCILE_WINDOW;
+    let mut chan = DriveChannel { drive };
+    let fetched = refetch_and_finalize(
+        store,
+        effects,
+        &job.worker,
+        older,
+        &mut state,
+        &mut chan,
+        until,
+    );
+    let outcome = match fetched {
+        Ok(()) if state.is_terminal() => "The controller recorded it".to_string(),
+        Ok(()) => "The worker did not send all of it".to_string(),
+        Err(err) => format!("The controller could not record it ({err})"),
+    };
+    Err(format!(
+        "Worker {} held the result of attempt {older}. {outcome}. Attempt {} did not start; send it again. If this repeats, close attempt {older}.",
+        job.worker, job.id
     ))
 }
 
@@ -3105,6 +3153,67 @@ mod security_tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// A dispatch that takes the session of a reconnecting worker first fetches
+    /// the result of an older attempt that the worker still holds.
+    #[test]
+    fn a_dispatch_does_not_hide_the_result_of_an_older_attempt() {
+        let c = std::sync::Arc::new(listener("shadow", "shadow-w", None));
+        register_worker(
+            &c,
+            &json!({"id":"shadow-w","kind":"outbound","queue":"/usr/bin/queue",
+                "token":"fixture-credential-private","verifiers":{"loom":"a".repeat(64)}}),
+        )
+        .unwrap();
+        let job = |id: &str| {
+            json!({"id":id,"project":"p","card":"c","variant":"v","revision":"r","patch":"",
+                "contract":{"worker":"shadow-w","workload":"w","baseline":"b","verifier":"loom",
+                    "gpu_seconds":10,"deadline":now_epoch() + 600}})
+        };
+        let store = Store::open(&c.dir);
+        store.save_job(&job("a1")).unwrap();
+        let mut older = state("a1");
+        older.worker = "shadow-w".into();
+        std::fs::create_dir_all(store.attempt_dir("a1")).unwrap();
+        store.save_attempt(&older).unwrap();
+
+        let dispatched = |value: Value| {
+            let c = c.clone();
+            let thread = std::thread::spawn(move || dispatch(&c, &value, &mut || Ok(())));
+            while !parked().lock().unwrap().contains_key("shadow-w") {
+                assert!(!thread.is_finished(), "the dispatch did not park");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            thread
+        };
+        let second = job("a2");
+        let thread = dispatched(second.clone());
+        let (mut reader, mut writer) = sealed(&c, "shadow-w").unwrap();
+        writer.send(&claim("a1", vec![])).unwrap();
+        assert_eq!(ack(&mut reader).as_deref(), Some("refetch"));
+        writer.send(&done()).unwrap();
+        let error = thread.join().unwrap().unwrap_err();
+        assert!(error.contains("a1") && error.contains("again"), "{error}");
+        assert!(store.load_attempt("a1").unwrap().unwrap().is_terminal());
+        let unsent = store.load_attempt("a2").unwrap().unwrap();
+        assert!(!unsent.started && !unsent.is_terminal(), "{}", unsent.phase);
+
+        // The same attempt can be sent again, and now the bundle leaves.
+        let thread = dispatched(second);
+        let (mut reader, mut writer) = sealed(&c, "shadow-w").unwrap();
+        writer
+            .send(&Msg::Reconcile {
+                state: Default::default(),
+            })
+            .unwrap();
+        assert_eq!(ack(&mut reader).as_deref(), Some("done"));
+        assert!(matches!(
+            reader.recv(),
+            Ok(Some(Msg::BundleFile { attempt, .. })) if attempt == "a2"
+        ));
+        drop((reader, writer));
+        assert!(thread.join().unwrap().is_err());
     }
 
     #[test]
