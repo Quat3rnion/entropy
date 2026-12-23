@@ -355,12 +355,15 @@ export function refreshDetailFor(tab) {
 }
 
 export function selectCard(id, tab) {
-  if ((id !== ui.selected || (tab && tab !== ui.tab)) && !leaveDrafts('card', 'inspector')) return false;
+  // The same card keeps its detail, so the forms around the tabs stay mounted; only another tab removes a form.
+  const same = id === ui.selected;
+  if (!same && !leaveDrafts('card', 'inspector')) return false;
+  if (same && tab && tab !== ui.tab && !leaveDrafts('card')) return false;
   ui.workflowTarget = '';
   // The guard above has already checked the outgoing card. Do not ask
   // again after detaching its detail but before the inspector unmounts.
   if (tab) navigation.tab = tab; else if (!id) navigation.tab = 'overview';
-  ui.selected = id; ui.detail = null;
+  ui.selected = id; if (!same) ui.detail = null;
   if (typeof location !== 'undefined' && new URL(location.href).searchParams.has('card')) {
     const url = new URL(location.href);
     if (id) url.searchParams.set('card', id); else url.searchParams.delete('card');

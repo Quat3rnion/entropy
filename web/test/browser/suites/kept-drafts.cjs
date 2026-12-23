@@ -48,7 +48,7 @@ async function card(t, over = {}) {
   await F.route(['POST /api/cards/{card}/children'], r => {
     const {children} = r.request().postDataJSON(); st.writes.push(['children', children]);
     st.children = children.map((c, i) => ({card_id: `card-child-${i}`, title: c.title, owner: c.owner, deliverable: c.deliverable, status: 'todo'}));
-    return json(r, st.children);
+    return st.lost ? r.abort('connectionreset') : json(r, st.children);
   });
   await F.json('GET /api/agents', {agents: [{name: 'builder', soul_md: '', system_prompt: '', model: '', tool_allow: [], scope: 'global'}], global: {name: 'orchestrator', soul_md: '', system_prompt: '', model: '', tool_allow: [], scope: 'global'}});
   await F.json('GET /api/schedules', []);
@@ -128,6 +128,31 @@ module.exports = suite('kept-drafts', [
     const n = d.seen.length; await drawer(t).getByRole('button', {name: 'Cancel edit'}).click(); await settle(t); assert.equal(d.seen.length, n + 1); assert.equal(await steps.inputValue(), TEXT);
     d.mode = 'accept'; await drawer(t).getByRole('button', {name: 'Cancel edit'}).click(); await settle(t); assert.equal(await steps.count(), 0); await quiet(t, d, 'a discarded plan edit');
   }},
+  {...spec, viewports: ['desktop'], boardMode: 'kanban', name: 'card forms: opening another tab of the same card from the board keeps the plan comment and does not ask', fn: async t => {
+    const st = await card(t, {status: 'plan_ready', plan: {state: 'ready', revision: 1, draft: {steps: ['Change the sum'], files: ['app.rs'], checks: ['Run the tests']}}}), {d} = st;
+    await t.open({view: 'board'}); const tile = t.page.locator(`[data-card="${st.card.id}"]`); await t.revealColumn('plan_ready'); await tile.click();
+    const comment = drawer(t).getByLabel('Decision comment (required to reject)'); await comment.fill(TEXT);
+    await tile.click(); await settle(t); assert.equal(await comment.inputValue(), TEXT, 'a press on the open card removed the comment');
+    // Done needs the Workflow form, so the board opens that tab of the card.
+    await tile.focus(); await t.page.keyboard.press('Space'); const live = t.page.locator('.k-wrap > [role=status]');
+    for (let i = 0; i < 12 && !/status done\./.test(await live.innerText()); i++) { await t.page.keyboard.press('ArrowRight'); await t.page.waitForTimeout(50); }
+    assert.match(await live.innerText(), /status done\./); await t.page.keyboard.press('Enter');
+    await drawer(t).getByRole('tab', {name: /^Workflow/, selected: true}).waitFor({timeout: 3000});
+    assert.deepEqual(d.seen, [], 'the plan stays mounted, but the page asked'); assert.equal(await comment.inputValue(), TEXT);
+    // Another card, or none, still asks.
+    await drawer(t).getByRole('button', {name: 'Close inspector'}).click(); await settle(t); assert.equal(d.seen.length, 1); assert.match(d.seen[0], /card plan/); assert.equal(await comment.inputValue(), TEXT);
+  }},
+  {...spec, name: 'a split without an answer says to check the child cards first and shows the current list', fn: async t => {
+    const st = await card(t); st.lost = true; await st.open();
+    const open = drawer(t).getByRole('button', {name: 'Split into child cards'}); await show(open); await open.click();
+    const title = drawer(t).getByRole('form', {name: 'Child card assignments'}).getByLabel('Title'); await title.fill('One'); await drawer(t).getByLabel('Goal').fill('Goal'); await drawer(t).getByLabel('Deliverable').fill('File');
+    await pick(t, 'Owner', /builder/); await drawer(t).getByRole('button', {name: 'Create child cards'}).click();
+    const note = drawer(t).locator('form [data-row-error]'); await note.waitFor(); const text = await note.innerText();
+    assert.match(text, /^Result not known\./); assert.match(text, /can exist already\. Check the list of child cards of this card first/); assert.doesNotMatch(text, /press Create again/);
+    await drawer(t).getByRole('list', {name: 'Child cards'}).getByText('One', {exact: true}).waitFor({timeout: 3000});
+    assert.equal(st.writes.length, 1); assert.equal(await title.inputValue(), 'One');
+    await show(note); await noOverflow(t); await t.shot(`split-unknown-${t.vpName}.png`);
+  }},
   {...spec, name: 'New card asks before a view change removes its text, and not when it is empty', fn: async t => {
     const d = dialogs(t); await t.open({view: 'board'});
     await t.page.getByRole('button', {name: 'New card', exact: true}).click(); await t.go('queue'); assert.deepEqual(d.seen, []);
@@ -175,7 +200,7 @@ module.exports = suite('kept-drafts', [
     // Clearing a limit that was never set is not an edit; clearing a set one stays until it is saved.
     await minutes.fill(''); st.settings.max_cost_usd = 5; await st.poll(); assert.equal(await minutes.inputValue(), ''); assert.equal(await run.getByLabel('Cost (USD)').inputValue(), '5');
     await run.getByRole('button', {name: 'Save run budget'}).click(); await run.getByText('Saved', {exact: true}).waitFor();
-    assert.deepEqual(st.writes, [{repo_map_budget: 1234}, {max_turns: 150, max_minutes: null, max_cost_usd: 5}]);
+    assert.deepEqual(st.writes, [{repo_map_budget: 1234}, {max_minutes: null}]);
   }},
   {...spec, name: 'session naming: another saved model is shown, keeps the edit, and is not replaced without a second press', fn: async t => {
     const st = await project(t), puts = []; let model = {provider_id: 'local', model: 'small'};

@@ -22,7 +22,7 @@ async function openSettings(t, {role = 'admin', settings = {}, ignore = false} =
   await t.page.getByRole('button', {name: 'Project workflow', exact: true}).click();
   const region = t.page.getByRole('region', {name: 'Run budget', exact: true});
   return {
-    region, writes, reads,
+    region, writes, reads, state,
     turns: region.getByRole('spinbutton', {name: 'Model turns'}),
     minutes: region.getByRole('spinbutton', {name: 'Minutes'}),
     cost: region.getByRole('spinbutton', {name: 'Cost (USD)'}),
@@ -194,7 +194,13 @@ module.exports = suite('run-budget', [
     await cost.fill('');
     await save.click();
     await t.page.getByText(/Run budget saved\./).first().waitFor();
-    assert.deepEqual(writes[1], {max_turns: 40, max_minutes: null, max_cost_usd: null});
+    assert.deepEqual(writes[1], {max_minutes: null, max_cost_usd: null});
+  }},
+  {name: 'a changed limit is saved alone, so it does not write over another limit that changed meanwhile', needs: ['project'], fn: async t => {
+    const {region, turns, minutes, save, writes, state} = await openSettings(t, {settings: {unlimited_run_budget: false, max_minutes: 60}});
+    await turns.fill('90'); state.max_minutes = 15; await save.click();
+    await region.getByText('Saved', {exact: true}).waitFor();
+    assert.deepEqual(writes, [{max_turns: 90}]); assert.equal(state.max_minutes, 15); assert.equal(await minutes.inputValue(), '15');
   }},
   {name: 'run budget keeps unsaved edits when the board polls again', needs: ['project'], fn: async t => {
     const {turns, minutes, reads, region} = await openSettings(t, {settings: {unlimited_run_budget: false}});

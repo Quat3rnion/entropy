@@ -346,7 +346,7 @@ export const atBottom = (el, slack = 32) => !!el && el.scrollHeight - el.scrollT
 /** The answer text of a streamed turn so far: every text part, in order. */
 export const answerText = turn => (turn?.parts ?? []).filter(p => p.kind === 'text').map(p => p.text).join('');
 
-const INPUTS = ['user', 'steer', 'queued'];
+const INPUTS = ['user', 'steer', 'queued', 'forge_event'];
 /**
  * What a cut-off stream showed and the record does not show yet. The controller records the text next to tool calls when the calls arrive, so
  * that part of the partial reply is already in the entries.
@@ -362,6 +362,9 @@ export function unrecordedReply(partial, entries) {
   }
   return rest;
 }
+
+/** True when the record has an input after the one with this index: that turn is closed, so the record has the text of its reply. */
+export const hasNewerInput = (entries, index) => Number.isInteger(index) && (entries ?? []).some(e => !e?.reverted && INPUTS.includes(e?.role) && e.index > index);
 
 /** Recorded entries without the turn that the page still draws from its stream: its message and all that it recorded so far. */
 export function withoutLiveTurn(entries, input) {

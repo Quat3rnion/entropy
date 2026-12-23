@@ -83,7 +83,11 @@
       return created;
     }, 'Child cards created.', card.title);
     if (saved) close();
-    else error = ui.failure;
+    else {
+      error = ui.failure;
+      // The cards can exist: read the list again, so that the operator can look before another press.
+      if (outcomeUnknown(error)) refreshDetail();
+    }
   }
 </script>
 
@@ -134,7 +138,7 @@
           <p class="note bad slim" role="alert">{ownerError.message}</p>
           <button type="button" class="btn small" onclick={loadOwners}>Retry profiles</button>
         {/if}
-        {#if error}<p class="note bad slim" role="alert" data-row-error>{outcomeUnknown(error) ? 'Result not known.' : 'Child cards were not created:'} {error} Your rows are kept; correct them or press Create again.</p>{/if}
+        {#if error}<p class="note bad slim" role="alert" data-row-error>{#if outcomeUnknown(error)}Result not known. {error} The child cards can exist already. Check the list of child cards of this card first: a second Create can make duplicates. Your rows are kept.{:else}Child cards were not created: {error} Your rows are kept; correct them or press Create again.{/if}</p>{/if}
         {#if missing}<p class="hint" id="{uid}-missing" data-split-problem aria-live="polite">{missing}</p>{/if}
         <div class="cluster">
           <button type="button" class="btn" bind:this={addButton} onclick={add} disabled={ui.busy || rows.length >= MAX_CHILDREN}>Add child card</button>

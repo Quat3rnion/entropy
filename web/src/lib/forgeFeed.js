@@ -1,4 +1,5 @@
 import {safeUrl} from './forge.js';
+import {mergeEdit} from './editConflict.js';
 
 function itemUrl(value) {
   const url = safeUrl(value);
@@ -36,6 +37,37 @@ export const FEED_MODES = [
 export const FEED_FORGES = 'Entropy reads this activity from GitHub and GitLab only.';
 export const ANYONE_WARNING = 'A stranger can start paid runs. A comment or a review from any account can send text to an agent and return a card to Ready.';
 export const feedForm = s => ({enabled: s.enabled, interval_seconds: s.interval_seconds, mode: s.mode ?? (s.allowlist_enabled ? 'listed' : 'collaborators'), people: s.people});
+export const personId = person => `${person.host}:${person.username.toLowerCase()}`;
+// The order of the people has no meaning, so forms are compared with the sorted ids.
+const flat = form => ({...form, people: form.people.map(personId).sort()});
+export const feedText = form => JSON.stringify(flat(form));
+
+/**
+ * Another person can save these settings while the form is open. form is what the user sees, original what it started from, newer the
+ * stored settings as a form. Fields without an edit take the newer value. The people merge one by one, so a person who was removed
+ * meanwhile stays removed. Returns the merged form and one text for each change in the stored settings.
+ */
+export function adoptFeed(form, original, newer) {
+  const merged = mergeEdit(flat(form), flat(original), flat(newer));
+  const ids = value => new Set(value.people.map(personId)), before = ids(original), mine = ids(form), now = ids(newer);
+  const people = [...newer.people.filter(p => mine.has(personId(p)) || !before.has(personId(p))),
+    ...form.people.filter(p => !before.has(personId(p)) && !now.has(personId(p)))];
+  const names = (list, other) => list.filter(p => !other.has(personId(p))).map(p => p.username).join(', ');
+  const added = names(newer.people, before), removed = names(original.people, now);
+  const text = {
+    enabled: value => [`polling ${value ? 'on' : 'off'}`],
+    interval_seconds: value => [`polling interval ${value} seconds`],
+    mode: value => [`who can guide runs: ${FEED_MODES.find(m => m.id === value)?.label ?? value}`],
+    people: () => [added && `people added: ${added}`, removed && `people removed: ${removed}`].filter(Boolean)
+  };
+  return {form: {...merged.form, people}, changes: merged.changes.flatMap(c => text[c.field](c.value))};
+}
+
+/** The body of a save. The controller keeps the stored mode when the body has none, so a mode without an edit is left out. */
+export function feedBody(form, original) {
+  const {mode, ...rest} = form;
+  return mode === original.mode ? rest : {...rest, mode};
+}
 // The mark on an event dates from when the event arrived; the mode can be different now.
 export const guideReason = mode => (mode === 'listed' ? 'In this project only listed people can guide runs, and the author was not on the list.'
   : mode === 'anyone' ? 'This event arrived before the project let everyone guide runs.'

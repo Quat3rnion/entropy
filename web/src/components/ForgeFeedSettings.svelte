@@ -5,25 +5,24 @@
   import InfoNote from './InfoNote.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import {api, enc, post} from '../lib/api.js';
-  import {pollIntervalValid, FEED_MODES, FEED_FORGES, ANYONE_WARNING, feedForm} from '../lib/forgeFeed.js';
+  import {pollIntervalValid, FEED_MODES, FEED_FORGES, ANYONE_WARNING, adoptFeed, feedBody, feedForm, feedText, personId as id} from '../lib/forgeFeed.js';
   import {redactText} from '../lib/format.js';
   import {need, submit, ui} from '../lib/store.svelte.js';
 
   let {project} = $props();
   const uid = $props.id();
-  let form = $state(null), options = $state(null), loadError = $state(''), peopleError = $state(''), actionError = $state('');
+  let form = $state(null), options = $state(null), loadError = $state(''), peopleError = $state(''), actionError = $state(''), changed = $state('');
   let host = $state(''), username = $state(''), pick = $state('');
-  let serial = 0, original = '';
+  let serial = 0, original = '', checking = false;
   const base = $derived(`/projects/${enc(project)}/forge`);
   const restricted = $derived(need('PUT', `${base}/activity`));
-  const id = person => `${person.host}:${person.username.toLowerCase()}`;
   const people = $derived((options?.people ?? []).filter(p => !form?.people.some(q => id(p) === id(q))));
   const hostOptions = $derived((options?.hosts ?? []).map(value => ({value, label: value})));
   const invalid = $derived(form && !pollIntervalValid(form.interval_seconds));
 
   onMount(() => { load(); return () => { serial++; }; });
-  onMount(() => registerDraft({scope: 'view', label: 'forge activity settings', dirty: () => !!form && !restricted && (JSON.stringify(form) !== original || !!username.trim()), discard: () => { form = JSON.parse(original); username = ''; }}));
-  function take(value) { form = feedForm(value); original = JSON.stringify(form); }
+  onMount(() => registerDraft({scope: 'view', label: 'forge activity settings', dirty: () => !!form && !restricted && (feedText(form) !== feedText(JSON.parse(original)) || !!username.trim()), discard: () => { form = JSON.parse(original); username = ''; changed = ''; }}));
+  function take(value) { form = feedForm(value); original = JSON.stringify(form); changed = ''; }
   async function load() {
     const token = ++serial;
     loadError = '';
@@ -61,11 +60,21 @@
     }, 'Username verified. Save to add it to the list.', input);
     if (!ok && token === serial) actionError = ui.failure;
   }
+  // The save sends the whole record, so read it again first: settings that changed since the form was read are shown, not written over.
   async function save() {
-    actionError = '';
+    if (checking || ui.busy) return;
     const token = serial;
+    checking = true; actionError = changed = '';
+    try {
+      const newer = feedForm(await api(`${base}/activity`));
+      if (token !== serial) return;
+      const next = adoptFeed($state.snapshot(form), JSON.parse(original), newer);
+      if (next.changes.length) { form = next.form; original = JSON.stringify(newer); changed = next.changes.join('; '); return; }
+    } catch (e) { if (token === serial) actionError = e.message; return; }
+    finally { checking = false; }
+    if (invalid) return;
     const ok = await submit(async () => {
-      const saved = await api(`${base}/activity`, {method: 'PUT', body: JSON.stringify(form), timeout: 60000});
+      const saved = await api(`${base}/activity`, {method: 'PUT', body: JSON.stringify(feedBody(form, JSON.parse(original))), timeout: 60000});
       if (token === serial) take(saved);
     }, 'Forge activity settings saved.', 'Forge activity');
     if (!ok && token === serial) actionError = ui.failure;
@@ -113,6 +122,7 @@
           <div><button class="btn small" disabled={!host || !username.trim() || ui.busy} onclick={validate}>Verify and add username</button></div>
         {/if}
       {/if}
+      {#if changed}<p class="note warn wrap-any" role="status" data-draft-conflict>The saved settings changed while you edited them: {redactText(changed)}. Nothing was saved. Fields that you did not change show the new values. Check the settings, then save again to use the values in this form.</p>{/if}
       <div><button class="btn primary" disabled={!!restricted || invalid || ui.busy} onclick={save}>Save forge activity</button></div>
       {#if actionError}<p class="note bad" role="alert" data-row-error>{actionError}</p>{/if}
     {/if}

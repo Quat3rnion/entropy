@@ -31,3 +31,21 @@ test('feed settings use the mode; older boolean settings map to it and the boole
   assert.equal(FEED_FORGES, 'Entropy reads this activity from GitHub and GitLab only.'); assert.doesNotMatch(JSON.stringify(FEED_MODES), /Gitea|Forgejo/); assert.match(ANYONE_WARNING, /stranger can start paid runs/);
   assert.match(guideReason('collaborators'), /write access/); assert.match(guideReason('listed'), /not on the list/); assert.ok(guideReason('').length);
 });
+
+test('a stale feed form takes over the stored values that the user did not change, and does not put a removed person back', async () => {
+  const {adoptFeed, feedBody, feedText} = await import('../src/lib/forgeFeed.js');
+  const p = username => ({host: 'github.com', username}), names = f => f.people.map(x => x.username);
+  const was = {enabled: true, interval_seconds: 60, mode: 'anyone', people: [p('Rae'), p('Kim')]};
+  const now = {...was, mode: 'collaborators', people: [p('Kim'), p('Ola')]};
+  const a = adoptFeed({...was, interval_seconds: 120}, was, now);
+  assert.deepEqual(a.form, {...now, interval_seconds: 120});
+  assert.deepEqual(a.changes, ['who can guide runs: Accounts with write access', 'people added: Ola', 'people removed: Rae']);
+  assert.deepEqual(feedBody(a.form, now), {enabled: true, interval_seconds: 120, people: now.people}, 'a mode without an edit is sent');
+  // Edits of the same fields stay: the added person, the removed person and the chosen mode.
+  const b = adoptFeed({...was, mode: 'listed', people: [p('Rae'), p('New')]}, was, now);
+  assert.deepEqual(names(b.form), ['Ola', 'New']); assert.equal(b.form.mode, 'listed'); assert.equal(feedBody(b.form, now).mode, 'listed');
+  // The people are a set, and a user name has no case.
+  assert.deepEqual(adoptFeed(was, was, {...was, people: [p('kim'), p('rae')]}).changes, []);
+  assert.equal(feedText(was), feedText({...was, people: [p('kim'), p('RAE')]}));
+  assert.deepEqual(adoptFeed(was, was, {...was, enabled: false, interval_seconds: 300}).changes, ['polling off', 'polling interval 300 seconds']);
+});

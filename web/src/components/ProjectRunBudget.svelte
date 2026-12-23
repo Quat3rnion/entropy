@@ -38,7 +38,9 @@
   const badMinutes = $derived(!blank(minutes) && (!Number.isInteger(minutes) || minutes < 0 || minutes > 10080));
   const badCost = $derived(!blank(cost) && (!Number.isFinite(cost) || cost < 0 || cost > 1000000 || Number(cost.toFixed(2)) !== cost));
   const next = $derived({max_turns: turns, max_minutes: blank(minutes) || minutes === 0 ? null : minutes, max_cost_usd: blank(cost) || cost === 0 ? null : cost});
-  const limitsChanged = $derived(next.max_turns !== savedTurns || next.max_minutes !== (savedMinutes ?? null) || next.max_cost_usd !== (savedCost ?? null));
+  // The controller keeps a limit that a save does not name, so only the changed limits are sent.
+  const changedLimits = $derived(Object.fromEntries(Object.entries(next).filter(([key, value]) => value !== (settings?.[key] ?? null))));
+  const limitsChanged = $derived(Object.keys(changedLimits).length > 0);
   const modeChanged = $derived(supported && unlimited !== savedUnlimited);
   const unchanged = $derived(!modeChanged && !limitsChanged);
   const locked = $derived(ui.busy || !!role || unlimited);
@@ -46,7 +48,7 @@
   async function save() {
     if (role || ui.busy || badTurns || badMinutes || badCost || unchanged) return;
     saving = true; error = '';
-    const body = limitsChanged ? {...next} : {}, project = ui.project;
+    const body = {...changedLimits}, project = ui.project;
     // 0 also means "not used", and the controller stores it as null.
     if (limitsChanged) { draft.minutes.value = next.max_minutes; draft.cost.value = next.max_cost_usd; }
     if (modeChanged) body.unlimited_run_budget = unlimited;

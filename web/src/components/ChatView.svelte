@@ -49,7 +49,7 @@
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
-  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText, streamOutcome, answerText, unrecordedReply, withoutLiveTurn} from '../lib/chatstream.js';
+  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText, streamOutcome, answerText, hasNewerInput, unrecordedReply, withoutLiveTurn} from '../lib/chatstream.js';
   import {liveStream, liveSid, trackStream, noteStreamSession, releaseStream} from '../lib/chatLive.js';
   import {deliveredRole} from '../lib/steering.js';
   import ApprovalChoices from './ApprovalChoices.svelte';
@@ -83,7 +83,7 @@
   let listHeight = $state(0);
   // Streaming (M7.26): the turn being streamed, its AbortController, whether the list follows the stream, operator choices per thinking block and per approval.
   let reading = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
-  let recovering = $state(''), recoveryError = $state(''), partial = $state('');
+  let recovering = $state(''), recoveryError = $state(''), partial = $state(''), lostIndex;
   const detached = $derived(!!recovering && recovering === eff && !reading);
   const streaming = $derived(reading || detached);
   let approvalAuth;
@@ -208,7 +208,7 @@
     const last = turns.at(-1);
     if (!eff || streaming || sending || acp || parentOf || cardRun || reviewerSession) return;
     if (last?.lostSession === eff) {
-      partial = answerText(last);
+      partial = answerText(last); lostIndex = last.messageIndex;
       last.lostSession = '';
       recovering = eff;
     }
@@ -244,7 +244,7 @@
           if (!liveSession(session)) {
             recovering = ''; stopping = false;
           }
-          if (!detached || !unanswered(entries)) partial = '';
+          if (!detached || !unanswered(entries) || hasNewerInput(entries, lostIndex)) partial = '';
         }
         if (!sameEntries(history, entries)) {
           history = entries;

@@ -100,3 +100,12 @@ test('a cut-off reply shows only what the record does not have; a live turn is n
   const old = [u, {role: 'assistant', text: 'a'}];
   assert.deepEqual(withoutLiveTurn([...old, u, p('First.'), tool], 'go'), old); assert.deepEqual(withoutLiveTurn(old, 'go'), old); assert.deepEqual(withoutLiveTurn([...old, u], 'go'), old);
 });
+
+test('a newer recorded input closes the lost turn, so its partial reply is not drawn again', async () => {
+  const {hasNewerInput} = await import('../src/lib/chatstream.js');
+  const row = (index, role, text = 'go') => ({index, role, text}), lost = [row(1, 'user'), row(4, 'user'), row(5, 'assistant_progress', 'First.')];
+  assert.equal(hasNewerInput(lost, 4), false); assert.equal(hasNewerInput(null, 4), false);
+  for (const role of ['user', 'queued', 'steer', 'forge_event']) assert.equal(hasNewerInput([...lost, row(7, role)], 4), true, role);
+  assert.equal(hasNewerInput([...lost, {...row(7, 'queued'), reverted: true}], 4), false);
+  assert.equal(hasNewerInput([...lost, row(7, 'assistant')], 4), false); assert.equal(hasNewerInput([...lost, row(7, 'queued')], undefined), false, 'without an index the partial reply stays');
+});

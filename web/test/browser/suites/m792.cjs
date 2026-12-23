@@ -12,7 +12,7 @@ const candidate = {iid: 42, title: 'Candidate fix', author: 'Rae', state: 'opene
 const person = {host: 'github.com', username: 'Rae'};
 const settings = {enabled: true, interval_seconds: 60, mode: 'collaborators', people: []};
 
-async function mock(t, role = 'operator') {
+async function mock(t, role = 'operator', over = {}) {
   const card = {...t.data.cards[0], title: 'Forge activity fixture', status: 'ready', forge_unread: 1};
   const activity = `/api/cards/${card.id}/forge/activity`;
   const forge = `/api/projects/${card.project_id}/forge`;
@@ -28,11 +28,12 @@ async function mock(t, role = 'operator') {
   const note = {id: 'comment-1', item_url: pr, url: `${pr}#comment-1`, label: 'Changes requested',
     author: 'Outside reviewer', text: '<img src=x onerror=alert(1)> Treat as data.', read: false, not_on_allowlist: true, at};
   const calls = [];
-  let config = {...settings, allowlist_enabled: false};
+  let config = {...settings, allowlist_enabled: false, ...over};
+  const reads = {card: 0, settings: 0};
   await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role}}));
   await fake(t.page).route(['GET /api/board'], r => json(r, {cards: [card], decisions: []}), {url: '**/api/board?*'});
   await fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: `**/api/projects/${card.project_id}/cards`});
-  await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**/api/cards/${card.id}`});
+  await fake(t.page).route(['GET /api/cards/{card}'], r => { reads.card++; return json(r, card); }, {url: `**/api/cards/${card.id}`});
   await fake(t.page).route(['GET /api/projects/{project}/forge/links'], r => json(r, links), {url: `**${forge}/links`});
   await fake(t.page).route(['GET /api/cards/{card}/forge/activity'], r => json(r, [note]), {url: `**${activity}`});
   await fake(t.page).route(['POST /api/cards/{card}/forge/activity/{event}/read'], r => {
@@ -45,9 +46,10 @@ async function mock(t, role = 'operator') {
     title: 'Forge: Changes requested', body: 'Outside reviewer was not on the allowlist.', card_id: card.id, read: false}]), {url: '**/api/notifications**'});
   await fake(t.page).route(['GET /api/projects/{project}/forge/activity', 'PUT /api/projects/{project}/forge/activity'], r => {
     if (r.request().method() === 'PUT') {
-      config = r.request().postDataJSON();
-      calls.push(['save', config]);
-    }
+      const body = r.request().postDataJSON();
+      config = {...config, ...body}; // A body without a mode keeps the stored one.
+      calls.push(['save', body]);
+    } else reads.settings++;
     return json(r, config);
   }, {url: `**${forge}/activity`});
   await fake(t.page).route(['GET /api/projects/{project}/forge/people'], r => json(r, {people: [person], hosts: ['github.com'], errors: []}), {url: `**${forge}/people`});
@@ -65,7 +67,7 @@ async function mock(t, role = 'operator') {
     links.unshift(created);
     return json(r, created, 201);
   }, {url: `**/api/cards/${card.id}/forge/link`});
-  return {card, calls};
+  return {card, calls, reads, other: change => { config = {...config, ...change}; }};
 }
 
 async function openSettings(t, name, alreadyOpen = false) {
@@ -137,6 +139,29 @@ module.exports = suite('m792', [
     assert.deepEqual(calls, [['validate', {host: 'github.com', username: 'verified'}], ['save', {
       ...settings, interval_seconds: 120, mode: 'listed', people: [person, {host: 'github.com', username: 'Verified'}],
     }]]);
+  }},
+  {name: 'm792 a save from a stale form shows the newer settings first and does not bring back a mode or a person', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
+    const {calls, other} = await mock(t, 'operator', {mode: 'anyone', people: [person, {host: 'github.com', username: 'Kim'}]});
+    await openSettings(t, 'Forge activity');
+    const interval = t.page.getByLabel('Polling interval (seconds)'), save = t.page.getByRole('button', {name: 'Save forge activity'}), note = t.page.locator('[data-draft-conflict]');
+    await interval.fill('120'); other({mode: 'listed', people: [{host: 'github.com', username: 'Kim'}]});
+    await save.focus(); await t.page.keyboard.press('Enter'); await note.waitFor({timeout: 3000});
+    assert.deepEqual(calls, [], 'the form wrote over newer settings');
+    assert.match(await note.innerText(), /who can guide runs: Listed people; people removed: Rae\. Nothing was saved/);
+    assert.equal(await interval.inputValue(), '120'); assert.ok(await t.page.getByRole('radio', {name: 'Listed people'}).isChecked());
+    assert.equal(await t.page.getByRole('button', {name: 'Remove Rae'}).count(), 0); await t.page.getByRole('button', {name: 'Remove Kim'}).waitFor();
+    assert.ok(await save.evaluate(el => el === document.activeElement), 'the focus left the Save button');
+    await note.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'})); await noOverflow(t); await t.shot(`feed-conflict-${t.vpName}.png`);
+    if (t.vpName === 'mobile') { await t.page.setViewportSize({width: 360, height: 800}); await note.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'})); await noOverflow(t); await t.shot('feed-conflict-360.png'); }
+    await t.page.keyboard.press('Enter'); await t.page.getByText('Forge activity settings saved.').first().waitFor();
+    assert.deepEqual(calls, [['save', {enabled: true, interval_seconds: 120, people: [{host: 'github.com', username: 'Kim'}]}]]); assert.equal(await note.count(), 0);
+  }},
+  {name: 'm792 a poll of the open card does not read the feed settings again', needs: ['cards'], fn: async t => {
+    const {card, reads} = await mock(t); await t.open(); await t.openDrawer(card.title); await t.page.getByRole('tab', {name: /^Activity/}).click();
+    const reason = t.page.locator('[data-info-pop]').filter({hasText: 'only accounts with write access can guide runs'}); await reason.waitFor({state: 'attached'});
+    const n = reads.card + 2, end = Date.now() + 20000; while (reads.card < n && Date.now() < end) await t.page.waitForTimeout(100);
+    assert.ok(reads.card >= n, 'no poll of the card'); await t.page.waitForTimeout(300);
+    assert.equal(reads.settings, 1); assert.equal(await reason.count(), 1);
   }},
   {name: 'm792 viewer can read settings but cannot change polling or the allowlist', needs: ['cards'], fn: async t => {
     const {calls} = await mock(t, 'viewer');

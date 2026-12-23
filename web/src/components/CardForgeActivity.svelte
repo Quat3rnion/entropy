@@ -29,12 +29,14 @@
     return () => { serial++; };
   });
   // The reason for the mark depends on who can guide runs in this project. A failed read leaves the general reason.
+  // A detail poll makes a new card object: the id keeps the effect below from another read.
   let mode = $state('');
+  const project = $derived(card.project_id);
   const marked = $derived(!!events?.some(event => event.not_on_allowlist));
   $effect(() => {
     if (!marked) return;
     let active = true; mode = '';
-    api(`/projects/${enc(card.project_id)}/forge/activity`).then(r => { if (active) mode = feedForm(r).mode; }).catch(() => {});
+    api(`/projects/${enc(project)}/forge/activity`).then(r => { if (active) mode = feedForm(r).mode; }).catch(() => {});
     return () => { active = false; };
   });
   async function mark(event) {
