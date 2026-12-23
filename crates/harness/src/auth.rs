@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, types::Type, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::OnceLock, time::Duration};
 use uuid::Uuid;
 
 pub(crate) const LAST_OWNER_DEMOTION: &str = "The last Owner cannot change to a lower role.";
@@ -21,6 +21,60 @@ pub(crate) const USER_EXISTS: &str = "A user with this name already exists.";
 pub(crate) const USER_GONE: &str = "That user no longer exists; reload the user list.";
 pub(crate) const ROLE_CHANGED: &str =
     "The role changed after this form loaded; reload the user list.";
+
+/// A sign-in ends after this time without use.
+const IDLE_SECONDS: i64 = 30 * 24 * 60 * 60;
+/// A use is recorded at most this often.
+const TOUCH_SECONDS: i64 = 10 * 60;
+/// Applies to new passwords only. Stored passwords keep working.
+const MIN_PASSWORD_CHARS: usize = 12;
+pub(crate) const SHORT_PASSWORD: &str = "A new password must have at least 12 characters.";
+
+pub(crate) fn check_new_password(password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(SHORT_PASSWORD.into());
+    }
+    Ok(())
+}
+
+/// The hash that an unknown name is checked against, so that it costs the
+/// same work as a known name.
+fn unknown_name_hash() -> Result<&'static str, String> {
+    static HASH: OnceLock<String> = OnceLock::new();
+    if let Some(hash) = HASH.get() {
+        return Ok(hash);
+    }
+    let hash = Argon2::default()
+        .hash_password(b"no such user")
+        .map_err(|_| "Could not hash the password.".to_string())?
+        .to_string();
+    Ok(HASH.get_or_init(|| hash))
+}
+
+/// Add the time of the last use. A session without one, such as from an
+/// earlier release, starts its idle time now.
+fn ensure_session_use(db: &Connection) -> Result<(), String> {
+    let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let present = any(
+        &tx,
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('auth_sessions')
+                       WHERE name = 'last_used_at')",
+    )?;
+    if !present {
+        tx.execute(
+            "ALTER TABLE auth_sessions ADD COLUMN last_used_at INTEGER",
+            [],
+        )
+        .map_err(storage_error)?;
+    }
+    tx.execute(
+        "UPDATE auth_sessions SET last_used_at = ?1 WHERE last_used_at IS NULL",
+        [Utc::now().timestamp()],
+    )
+    .map_err(storage_error)?;
+    tx.commit().map_err(storage_error)
+}
 
 /// Optional precondition of a guarded password change. A stale form must not
 /// overwrite a concurrent change: `Absent` refuses to overwrite an existing
@@ -109,6 +163,7 @@ impl AuthStore {
              );",
         )
         .map_err(storage_error)?;
+        ensure_session_use(&db)?;
         push::ensure_schema(&db)?;
         links::ensure_schema(&db)?;
         Ok(Self {
@@ -170,6 +225,7 @@ impl AuthStore {
         if name.trim().is_empty() || password.trim().is_empty() {
             return Err("Name and password must not be blank.".into());
         }
+        check_new_password(password)?;
         // Argon2 generates a random salt and includes it in the PHC string.
         let hash = Argon2::default()
             .hash_password(password.as_bytes())
@@ -268,7 +324,8 @@ impl AuthStore {
     }
 
     pub fn authenticate(&self, name: &str, password: &str) -> Result<Option<Session>, String> {
-        let Some((principal, hash)) = self
+        let unknown = unknown_name_hash()?;
+        let found = self
             .conn()
             .query_row(
                 "SELECT id, name, role, password_hash FROM auth_principals WHERE name = ?1",
@@ -276,15 +333,18 @@ impl AuthStore {
                 |row| Ok((read_principal(row)?, row.get::<_, String>(3)?)),
             )
             .optional()
-            .map_err(storage_error)?
-        else {
+            .map_err(storage_error)?;
+        let stored = found.as_ref().map_or(unknown, |(_, hash)| hash.as_str());
+        let verified = Argon2::default().verify_password(password.as_bytes(), stored);
+        let Some((principal, hash)) = found else {
             return Ok(None);
         };
-        match Argon2::default().verify_password(password.as_bytes(), hash.as_str()) {
+        match verified {
             Ok(()) => {}
             Err(PasswordError::PasswordInvalid) => return Ok(None),
             Err(_) => return Err("Could not verify the password hash.".into()),
         }
+        self.prune_sessions()?;
 
         // Two independent UUIDv4 values give the bearer token 244 random bits.
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -293,15 +353,16 @@ impl AuthStore {
         let inserted = self
             .conn()
             .execute(
-                "INSERT INTO auth_sessions (token_hash, principal_id, created_at)
-                 SELECT ?1, id, ?2 FROM auth_principals
+                "INSERT INTO auth_sessions (token_hash, principal_id, created_at, last_used_at)
+                 SELECT ?1, id, ?2, ?6 FROM auth_principals
                  WHERE id = ?3 AND password_hash = ?4 AND role = ?5",
                 params![
                     token_hash(&token).as_slice(),
                     created_at.to_rfc3339(),
                     principal.id,
                     hash,
-                    principal.role.key()
+                    principal.role.key(),
+                    created_at.timestamp()
                 ],
             )
             .map_err(storage_error)?;
@@ -312,17 +373,53 @@ impl AuthStore {
         }))
     }
 
+    /// The principal of a live session. The call counts as a use.
     pub fn session(&self, token: &str) -> Result<Option<Principal>, String> {
-        self.conn()
+        let hash = token_hash(token);
+        let conn = self.conn();
+        let Some((principal, last_used)) = conn
             .query_row(
-                "SELECT p.id, p.name, p.role
+                "SELECT p.id, p.name, p.role, s.last_used_at
                  FROM auth_sessions AS s JOIN auth_principals AS p ON p.id = s.principal_id
                  WHERE s.token_hash = ?1",
-                [token_hash(token).as_slice()],
-                read_principal,
+                [hash.as_slice()],
+                |row| Ok((read_principal(row)?, row.get::<_, Option<i64>>(3)?)),
             )
             .optional()
-            .map_err(storage_error)
+            .map_err(storage_error)?
+        else {
+            return Ok(None);
+        };
+        let now = Utc::now().timestamp();
+        if last_used.is_some_and(|used| used <= now - IDLE_SECONDS) {
+            conn.execute(
+                "DELETE FROM auth_sessions WHERE token_hash = ?1",
+                [hash.as_slice()],
+            )
+            .map_err(storage_error)?;
+            return Ok(None);
+        }
+        // A time in the future comes from a clock that went back.
+        if !last_used.is_some_and(|used| (now - TOUCH_SECONDS..=now).contains(&used)) {
+            conn.execute(
+                "UPDATE auth_sessions SET last_used_at = ?2 WHERE token_hash = ?1",
+                params![hash.as_slice(), now],
+            )
+            .map_err(storage_error)?;
+        }
+        Ok(Some(principal))
+    }
+
+    /// Remove the sessions that ended without use, with their push
+    /// registrations.
+    pub(crate) fn prune_sessions(&self) -> Result<(), String> {
+        self.conn()
+            .execute(
+                "DELETE FROM auth_sessions WHERE last_used_at <= ?1",
+                [Utc::now().timestamp() - IDLE_SECONDS],
+            )
+            .map_err(storage_error)?;
+        Ok(())
     }
 
     pub fn revoke(&self, token: &str) -> Result<(), String> {
@@ -433,6 +530,10 @@ impl AuthStore {
 
     /// Create the first owner and sign it in. Refused once any user exists.
     pub fn setup_owner(&self, name: &str, password: &str) -> Result<Option<Session>, String> {
+        // Refuse before the password costs any work.
+        if self.has_users()? {
+            return Ok(None);
+        }
         let first = |tx: &Connection| {
             if any(tx, "SELECT EXISTS(SELECT 1 FROM auth_principals)")? {
                 return Err(USER_EXISTS.to_string());

@@ -1,13 +1,24 @@
 //! Bounds for the reads that the panel repeats on a timer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Polled reads that can run at the same time. One panel tab starts about
 /// twelve of them together.
 pub(super) const POLLED_READS: usize = 32;
+
+/// Password hashes that can run at the same time.
+pub(super) const PASSWORD_CHECKS: usize = 4;
+
+/// Wrong passwords from one address count for this long.
+const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Failures before a try from that address waits.
+const FREE_FAILURES: usize = 5;
+/// Tries from one address that can wait at the same time.
+const WAITING_TRIES: usize = 4;
 
 /// Whether the panel repeats this read on a timer. Every other request, such
 /// as health, sign-in, streams, writes and worker or phone control, is never
@@ -65,6 +76,95 @@ impl Drop for Permit<'_> {
     }
 }
 
+#[derive(Default)]
+struct Peer {
+    /// The newest failures, oldest first. No more are needed for the delay.
+    failures: VecDeque<Instant>,
+    waiting: usize,
+}
+
+impl Peer {
+    fn expire(&mut self, now: Instant) {
+        self.failures
+            .retain(|at| now.saturating_duration_since(*at) < FAILURE_WINDOW);
+    }
+
+    /// The delay of the next try, in units: 0, then 1, 2 and 4.
+    fn delay(&self) -> u32 {
+        match self.failures.len().checked_sub(FREE_FAILURES) {
+            None => 0,
+            Some(over) => 1 << over.min(2),
+        }
+    }
+}
+
+/// A delay for an address after wrong passwords. It never locks a name or an
+/// address.
+#[derive(Default)]
+pub(super) struct Throttle(Mutex<HashMap<IpAddr, Peer>>);
+
+impl Throttle {
+    fn peers(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Peer>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One IPv6 client can use each address of its /64 network.
+    fn key(address: IpAddr) -> IpAddr {
+        match address {
+            IpAddr::V6(ip) => {
+                let network = u128::from(ip) & !u128::from(u64::MAX);
+                std::net::Ipv6Addr::from(network).into()
+            }
+            v4 => v4,
+        }
+    }
+
+    /// Wait for the delay of this address. False at once when too many tries
+    /// from it wait already.
+    pub(super) fn wait(&self, address: IpAddr, unit: Duration) -> bool {
+        let address = Self::key(address);
+        let delay = {
+            let mut peers = self.peers();
+            let Some(peer) = peers.get_mut(&address) else {
+                return true;
+            };
+            peer.expire(Instant::now());
+            let delay = peer.delay();
+            if delay == 0 {
+                return true;
+            }
+            if peer.waiting >= WAITING_TRIES {
+                return false;
+            }
+            peer.waiting += 1;
+            delay
+        };
+        std::thread::sleep(unit * delay);
+        if let Some(peer) = self.peers().get_mut(&address) {
+            peer.waiting -= 1;
+        }
+        true
+    }
+
+    pub(super) fn failed(&self, address: IpAddr) {
+        self.failed_at(address, Instant::now());
+    }
+
+    fn failed_at(&self, address: IpAddr, now: Instant) {
+        let address = Self::key(address);
+        let mut peers = self.peers();
+        peers.retain(|_, peer| {
+            peer.expire(now);
+            peer.waiting > 0 || !peer.failures.is_empty()
+        });
+        let failures = &mut peers.entry(address).or_default().failures;
+        failures.push_back(now);
+        if failures.len() > FREE_FAILURES + 2 {
+            failures.pop_front();
+        }
+    }
+}
+
 type Slot<T> = Arc<Mutex<Option<(Instant, T)>>>;
 
 /// One slow read for each key at a time. A caller takes the result of another
@@ -113,6 +213,38 @@ mod tests {
         assert!(gate.enter().is_none());
         drop(first);
         assert!(gate.enter().is_some());
+    }
+
+    #[test]
+    fn the_delay_grows_after_five_failures_and_ends_with_the_window() {
+        let throttle = Throttle::default();
+        let address = IpAddr::from([192, 0, 2, 1]);
+        let start = Instant::now();
+        let mut delays = Vec::new();
+        for _ in 0..10 {
+            delays.push(throttle.peers().get(&address).map_or(0, Peer::delay));
+            throttle.failed_at(address, start);
+        }
+        assert_eq!(delays, [0, 0, 0, 0, 0, 1, 2, 4, 4, 4]);
+        let other = IpAddr::from([192, 0, 2, 2]);
+        throttle.failed_at(other, start + FAILURE_WINDOW);
+        assert!(!throttle.peers().contains_key(&address));
+    }
+
+    #[test]
+    fn one_ipv6_network_counts_as_one_address() {
+        let throttle = Throttle::default();
+        for host in 0..6u16 {
+            throttle.failed(IpAddr::from([0x2001, 0xdb8, 0, 1, 0, 0, 0, host]));
+        }
+        throttle.failed(IpAddr::from([0x2001, 0xdb8, 0, 2, 0, 0, 0, 1]));
+        let mut counts: Vec<_> = throttle
+            .peers()
+            .values()
+            .map(|p| p.failures.len())
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 6]);
     }
 
     #[test]

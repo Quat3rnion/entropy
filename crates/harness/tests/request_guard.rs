@@ -47,7 +47,7 @@ fn send(address: SocketAddr, line: &str, headers: &[(&str, &str)], body: &str) -
         .unwrap()
 }
 
-const OWNER: &str = r#"{"name":"support","role":"owner","password":"x"}"#;
+const OWNER: &str = r#"{"name":"support","role":"owner","password":"fixture-password"}"#;
 
 #[test]
 fn open_controller_refuses_foreign_hosts_and_cross_site_requests() {
@@ -426,4 +426,170 @@ fn provider_credentials_stay_with_admin_and_off_the_wire() {
             Some("fixture-key")
         );
     }
+}
+
+/// The status and head of one request. The body write can fail when the
+/// controller answers before it reads all of a large body.
+fn exchange(
+    address: SocketAddr,
+    line: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut request = format!(
+        "{line} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    let _ = stream.write_all(request.as_bytes());
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    let response = String::from_utf8_lossy(&response);
+    let head = response.split("\r\n\r\n").next().unwrap().to_string();
+    (head[9..12].parse().unwrap(), head)
+}
+
+const JSON: (&str, &str) = ("Content-Type", "application/json");
+const PASSWORD: &str = "fixture-password";
+
+fn signed_in(name: &str) -> (Arc<Controller>, String) {
+    let ctl = controller(name);
+    let owner = ctl.auth.setup_owner("owner", PASSWORD).unwrap().unwrap();
+    ctl.auth.set_required(true).unwrap();
+    (ctl, owner.token)
+}
+
+fn login(address: SocketAddr, password: &str) -> (u16, String) {
+    let body = json!({"name": "owner", "password": password}).to_string();
+    exchange(address, "POST /api/auth/login", &[JSON], &body)
+}
+
+#[test]
+fn wrong_passwords_slow_one_address_down_and_never_lock_it() {
+    let (ctl, _) = signed_in("guard-throttle");
+    let unit = Duration::from_millis(500);
+    let address = serve(Api::new(ctl).with_sign_in_delay_unit(unit), "127.0.0.1:0");
+    for _ in 0..5 {
+        assert_eq!(login(address, "wrong").0, 401);
+    }
+    // Only a few tries wait at a time. The others are refused at once.
+    let answers: Vec<_> = std::thread::scope(|scope| {
+        let tries: Vec<_> = (0..12)
+            .map(|_| scope.spawn(move || login(address, "wrong")))
+            .collect();
+        tries.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    let refused: Vec<_> = answers.iter().filter(|answer| answer.0 == 429).collect();
+    assert!(!refused.is_empty(), "no try was refused");
+    assert!(refused[0].1.contains("Retry-After"), "{}", refused[0].1);
+    assert!(answers.iter().all(|answer| answer.0 != 200));
+
+    // The correct password gets through, after the delay.
+    let start = std::time::Instant::now();
+    assert_eq!(login(address, PASSWORD).0, 200);
+    assert!(start.elapsed() >= unit * 4, "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_bearer_token_wins_over_the_cookie() {
+    let (ctl, owner) = signed_in("guard-bearer");
+    ctl.auth
+        .set_password("viewer", Role::Viewer, PASSWORD)
+        .unwrap();
+    let viewer = ctl
+        .auth
+        .authenticate("viewer", PASSWORD)
+        .unwrap()
+        .unwrap()
+        .token;
+    let address = serve(Api::new(ctl.clone()), "127.0.0.1:0");
+    let status =
+        |line: &str, headers: &[(&str, &str)], body: &str| exchange(address, line, headers, body).0;
+
+    // An old cookie does not hide a good token.
+    let token = format!("Bearer {owner}");
+    let stale = [
+        ("Cookie", "entropy_session=stale"),
+        ("Authorization", token.as_str()),
+    ];
+    assert_eq!(status("GET /api/auth/users", &stale, ""), 200);
+
+    // The request from another site uses the token that excused it.
+    let token = format!("Bearer {viewer}");
+    let cookie = format!("entropy_session={owner}");
+    let mixed = [
+        ("Cookie", cookie.as_str()),
+        ("Authorization", token.as_str()),
+        ("Sec-Fetch-Site", "cross-site"),
+        JSON,
+    ];
+    assert_eq!(
+        status("PUT /api/auth/settings", &mixed, r#"{"required":true}"#),
+        403
+    );
+    // An empty token excuses nothing.
+    let empty = [
+        ("Cookie", cookie.as_str()),
+        ("Authorization", "Bearer "),
+        ("Sec-Fetch-Site", "cross-site"),
+        JSON,
+    ];
+    assert_eq!(
+        status("PUT /api/auth/settings", &empty, r#"{"required":true}"#),
+        403
+    );
+}
+
+#[test]
+fn a_declared_https_proxy_sets_the_origin_scheme_and_a_secure_cookie() {
+    let (ctl, owner) = signed_in("guard-https");
+    let address = serve(Api::new(ctl), "127.0.0.1:0");
+    let cookie = format!("entropy_session={owner}");
+    let write = |scheme: &str, proto: Option<&str>| {
+        let origin = format!("{scheme}://{address}");
+        let mut headers = vec![("Cookie", cookie.as_str()), ("Origin", &origin), JSON];
+        headers.extend(proto.map(|proto| ("X-Forwarded-Proto", proto)));
+        exchange(
+            address,
+            "PUT /api/auth/settings",
+            &headers,
+            r#"{"required":true}"#,
+        )
+        .0
+    };
+    assert_eq!(write("http", Some("https")), 403);
+    assert_eq!(write("https", Some("https")), 200);
+    assert_eq!(write("http", None), 200);
+    // A TLS proxy that states nothing stays usable.
+    assert_eq!(write("https", None), 200);
+
+    let body = json!({"name": "owner", "password": PASSWORD}).to_string();
+    for (proto, secure) in [(Some("https"), true), (Some("http"), false), (None, false)] {
+        let mut headers = vec![JSON];
+        headers.extend(proto.map(|proto| ("X-Forwarded-Proto", proto)));
+        let (status, head) = exchange(address, "POST /api/auth/login", &headers, &body);
+        assert_eq!(status, 200);
+        assert!(head.contains("entropy_session="), "{head}");
+        assert_eq!(head.contains("; Secure"), secure, "{proto:?}: {head}");
+    }
+}
+
+#[test]
+fn an_ended_session_with_a_large_body_is_asked_to_sign_in() {
+    let (ctl, _) = signed_in("guard-large");
+    let address = serve(Api::new(ctl), "127.0.0.1:0");
+    let body = format!("\"{}\"", "a".repeat(300 * 1024));
+    let ended = [("Authorization", "Bearer ended"), JSON];
+    assert_eq!(
+        exchange(address, "POST /api/projects", &ended, &body).0,
+        401
+    );
 }

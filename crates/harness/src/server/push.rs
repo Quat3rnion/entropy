@@ -261,8 +261,16 @@ mod tests {
     fn foreground_install_needs_no_relay_and_is_not_a_delivery_binding() {
         let c = Arc::new(Controller::open_fixture(&Controller::scratch("foreground"), 1).unwrap());
         let api = Api::new(c.clone());
-        c.auth.set_password("owner", Role::Viewer, "pw").unwrap();
-        let login = || c.auth.authenticate("owner", "pw").unwrap().unwrap().token;
+        c.auth
+            .set_password("owner", Role::Viewer, "fixture-password")
+            .unwrap();
+        let login = || {
+            c.auth
+                .authenticate("owner", "fixture-password")
+                .unwrap()
+                .unwrap()
+                .token
+        };
         let (a, b) = (login(), login());
         let call = |token: &str, method: &str, path: &str, body: &str, expected| {
             let (status, data) = api.handle_with_auth(method, path, body, Some(token));
@@ -342,11 +350,11 @@ mod tests {
         );
         other
             .auth
-            .set_password("owner", Role::Viewer, "pw")
+            .set_password("owner", Role::Viewer, "fixture-password")
             .unwrap();
         let token = other
             .auth
-            .authenticate("owner", "pw")
+            .authenticate("owner", "fixture-password")
             .unwrap()
             .unwrap()
             .token;
@@ -435,11 +443,11 @@ mod tests {
                     .unwrap(),
             });
             c.auth
-                .set_password("owner", Role::Viewer, "signed in")
+                .set_password("owner", Role::Viewer, "signed in again")
                 .unwrap();
             let login = || {
                 c.auth
-                    .authenticate("owner", "signed in")
+                    .authenticate("owner", "signed in again")
                     .unwrap()
                     .unwrap()
                     .token

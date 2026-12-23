@@ -374,12 +374,23 @@ fn checkpoint_reads_and_writes_require_operator() {
     use harness::auth::Role;
     let (api, _, _, session) = fixture("m66-auth");
     let auth = &api.controller.auth;
-    auth.set_password("owner", Role::Owner, "pw").unwrap();
-    auth.set_password("viewer", Role::Viewer, "pw").unwrap();
-    auth.set_password("operator", Role::Operator, "pw").unwrap();
+    auth.set_password("owner", Role::Owner, "fixture-password")
+        .unwrap();
+    auth.set_password("viewer", Role::Viewer, "fixture-password")
+        .unwrap();
+    auth.set_password("operator", Role::Operator, "fixture-password")
+        .unwrap();
     auth.set_required(true).unwrap();
-    let viewer = auth.authenticate("viewer", "pw").unwrap().unwrap().token;
-    let operator = auth.authenticate("operator", "pw").unwrap().unwrap().token;
+    let viewer = auth
+        .authenticate("viewer", "fixture-password")
+        .unwrap()
+        .unwrap()
+        .token;
+    let operator = auth
+        .authenticate("operator", "fixture-password")
+        .unwrap()
+        .unwrap()
+        .token;
     let stats = "/api/checkpoints/stats";
     for (method, path) in [
         ("GET", stats.to_string()),

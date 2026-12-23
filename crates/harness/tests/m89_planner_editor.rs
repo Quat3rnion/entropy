@@ -341,10 +341,13 @@ fn only_operators_can_change_phase_settings_and_card_selection_overrides_the_pro
     );
     assert_eq!(status, 201);
     let auth = &f.controller.auth;
-    auth.setup_owner("owner", "secret").unwrap();
+    auth.setup_owner("owner", "secret-password").unwrap();
     let token = |name, role| {
-        auth.set_password(name, role, "secret").unwrap();
-        auth.authenticate(name, "secret").unwrap().unwrap().token
+        auth.set_password(name, role, "secret-password").unwrap();
+        auth.authenticate(name, "secret-password")
+            .unwrap()
+            .unwrap()
+            .token
     };
     let viewer = token("viewer", Role::Viewer);
     let operator = token("operator", Role::Operator);

@@ -80,7 +80,7 @@ fn credential_changes_require_an_owner_session() {
         .unwrap()
         .unwrap();
     let api = Api::new(controller);
-    let body = json!({"name":"new-admin","role":"admin","password":"pw"}).to_string();
+    let body = json!({"name":"new-admin","role":"admin","password":"fixture-password"}).to_string();
 
     let (status, _) = api.handle_with_auth("POST", "/api/auth/password", &body, None);
     assert_eq!(status, 401);

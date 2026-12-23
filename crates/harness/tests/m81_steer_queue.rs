@@ -427,10 +427,13 @@ fn only_an_operator_can_inject_or_change_a_pending_message() {
     use harness::auth::Role;
     let f = Fixture::new();
     let auth = &f.controller.auth;
-    auth.setup_owner("owner", "secret").unwrap();
+    auth.setup_owner("owner", "secret-password").unwrap();
     let token = |name, role| {
-        auth.set_password(name, role, "secret").unwrap();
-        auth.authenticate(name, "secret").unwrap().unwrap().token
+        auth.set_password(name, role, "secret-password").unwrap();
+        auth.authenticate(name, "secret-password")
+            .unwrap()
+            .unwrap()
+            .token
     };
     let viewer = token("viewer", Role::Viewer);
     let operator = token("operator", Role::Operator);

@@ -206,17 +206,17 @@ fn activity_endpoint_bounds_limits_validates_input_and_holds_the_viewer_role() {
     use harness::auth::Role;
     let owner = controller
         .auth
-        .setup_owner("owner", "feed-pass")
+        .setup_owner("owner", "feed-password")
         .unwrap()
         .unwrap();
     controller
         .auth
-        .set_password("viewer", Role::Viewer, "feed-pass")
+        .set_password("viewer", Role::Viewer, "feed-password")
         .unwrap();
     controller.auth.set_required(true).unwrap();
     let viewer = controller
         .auth
-        .authenticate("viewer", "feed-pass")
+        .authenticate("viewer", "feed-password")
         .unwrap()
         .unwrap();
     let path = format!("/api/projects/{project}/events");

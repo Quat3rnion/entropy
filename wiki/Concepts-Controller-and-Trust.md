@@ -15,7 +15,9 @@ also run without the sandbox if isolation is unavailable and the controller
 permits it. **Required** refuses to fall back. When a command runs without
 the sandbox, do not rely on the sandbox's filesystem or network restrictions.
 
-Keep the controller on a trusted host. Protect its state directory because it can contain credentials, session records, and project data. Set up the first owner on loopback and turn sign-in on in **Control Center → Access**. Check that a signed-out browser asks you to sign in. Only then expose the controller through a trusted HTTPS reverse proxy.
+Keep the controller on a trusted host. Protect its state directory because it can contain credentials, session records, and project data. Set up the first owner on loopback and turn sign-in on in **Control Center → Access**. Check that a signed-out browser asks you to sign in. Only then expose the controller through a trusted HTTPS reverse proxy. Let the proxy send `X-Forwarded-Proto: https`, so that the browser sends the session cookie over HTTPS only.
+
+A new password has at least 12 characters. A session ends after 30 days without use. After 5 wrong passwords from one address, each new try from that address waits some seconds; no account is locked.
 
 A signed-in Owner can open **Access** and select **Change role or password** for a user. The role and the password are two separate operations.
 

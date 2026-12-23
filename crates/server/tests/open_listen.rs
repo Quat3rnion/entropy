@@ -94,6 +94,9 @@ fn open_network_listener_needs_an_explicit_setting() {
         .unwrap();
     assert!(error.contains("ENTROPY_REQUIRE_AUTH=1"), "{error}");
     assert!(error.contains("ENTROPY_ALLOW_OPEN_LISTEN=1"), "{error}");
+    // A refused start does not open the state, so it recovers nothing.
+    assert!(!server.root.join("controller.lock").exists());
+    assert!(!server.root.join("board.db").exists());
 }
 
 #[test]

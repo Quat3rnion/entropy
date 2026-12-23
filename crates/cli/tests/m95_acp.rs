@@ -64,7 +64,7 @@ impl Scratch {
         let (code, body) = api.handle(
             "POST",
             "/api/auth/setup",
-            r#"{"name":"m95","password":"m95-fixture"}"#,
+            r#"{"name":"m95","password":"m95-fixture-password"}"#,
         );
         assert_eq!(code, 200);
         let token = serde_json::from_str::<Value>(&body).unwrap()["token"]

@@ -241,13 +241,17 @@ fn operator_upload_and_viewer_download_and_list_respect_auth_and_scope() {
     use harness::auth::Role;
     let f = Fixture::new();
     let auth = &f.controller.auth;
-    auth.setup_owner("owner", "test").unwrap().unwrap();
+    auth.setup_owner("owner", "test-password").unwrap().unwrap();
     for (name, role) in [("viewer", Role::Viewer), ("operator", Role::Operator)] {
-        auth.set_password(name, role, "test").unwrap();
+        auth.set_password(name, role, "test-password").unwrap();
     }
-    let viewer = auth.authenticate("viewer", "test").unwrap().unwrap().token;
+    let viewer = auth
+        .authenticate("viewer", "test-password")
+        .unwrap()
+        .unwrap()
+        .token;
     let operator = auth
-        .authenticate("operator", "test")
+        .authenticate("operator", "test-password")
         .unwrap()
         .unwrap()
         .token;

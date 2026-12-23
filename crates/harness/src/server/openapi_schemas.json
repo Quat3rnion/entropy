@@ -784,6 +784,7 @@
       "allowed"
     ]
   },
+  "AuthSettings": {"type":"object","required":["required"],"additionalProperties":false,"properties":{"required":{"type":"boolean"}}},
   "UserRoleUpdate": {
     "type": "object",
     "additionalProperties": false,

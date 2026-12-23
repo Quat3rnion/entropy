@@ -3,6 +3,7 @@
 
 use super::Api;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use tiny_http::Request;
 
 const FOREIGN_HOST: &str =
@@ -18,6 +19,26 @@ fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
         .iter()
         .find(|header| header.field.equiv(name))
         .map(|header| header.value.as_str())
+}
+
+/// The session token of an `Authorization: Bearer` header. It wins over the
+/// session cookie.
+pub(super) fn bearer(request: &Request) -> Option<&str> {
+    request
+        .headers()
+        .iter()
+        .filter(|header| header.field.equiv("Authorization"))
+        .filter_map(|header| header.value.as_str().strip_prefix("Bearer "))
+        .map(str::trim)
+        .find(|token| !token.is_empty())
+}
+
+/// A proxy states that the client reached it by HTTPS. A web page cannot add
+/// this header to a request of another user.
+pub(super) fn forwarded_https(request: &Request) -> bool {
+    header(request, "X-Forwarded-Proto")
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|scheme| scheme.trim().eq_ignore_ascii_case("https"))
 }
 
 /// A request that a proxy passed on. Its peer is the proxy, not the client. A
@@ -69,6 +90,8 @@ fn same_origin(request: &Request, forwarded_host: bool) -> bool {
         return false;
     };
     let default_port = match scheme {
+        // The plain page of a host is not the origin of its HTTPS controller.
+        "http" if forwarded_https(request) => return false,
         "http" => ":80",
         "https" => ":443",
         _ => return false,
@@ -101,9 +124,45 @@ impl Api {
         self
     }
 
+    /// Refuse an open network listener before the controller opens its state
+    /// and recovers work. State that cannot be read here passes, and
+    /// `check_listen` decides after the open.
+    pub fn check_listen_before_open(state: &Path, address: SocketAddr) -> Result<(), String> {
+        let Some(refusal) = Self::refusal_for(Self::allow_open_listen(), address) else {
+            return Ok(());
+        };
+        let holds = |file: &str, query: &str| {
+            let path = state.join(file);
+            if matches!(path.try_exists(), Ok(false)) {
+                return false;
+            }
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|db| {
+                    db.busy_timeout(std::time::Duration::from_secs(5))?;
+                    db.query_row(query, [], |row| row.get::<_, bool>(0))
+                })
+                .unwrap_or(true)
+        };
+        let signed_in = Self::require_auth_setting()
+            || holds(
+                "auth.db",
+                "SELECT EXISTS(SELECT 1 FROM auth_settings WHERE key = 'required' AND value = '1')",
+            )
+            || holds("hosts.db", "SELECT EXISTS(SELECT 1 FROM hosts)");
+        if signed_in {
+            Ok(())
+        } else {
+            Err(refusal)
+        }
+    }
+
     /// Why this listener cannot serve with sign-in off, if it cannot.
     pub(super) fn open_listen_refusal(&self, address: SocketAddr) -> Option<String> {
-        (!self.open_listen && !address.ip().to_canonical().is_loopback()).then(|| {
+        Self::refusal_for(self.open_listen, address)
+    }
+
+    fn refusal_for(open_listen: bool, address: SocketAddr) -> Option<String> {
+        (!open_listen && !address.ip().to_canonical().is_loopback()).then(|| {
             format!(
                 "Sign-in is off and {address} is not a loopback address. Set \
                  ENTROPY_REQUIRE_AUTH=1 to turn sign-in on, or set \
@@ -144,9 +203,8 @@ impl Api {
         if self.auth_required() {
             // Another site cannot add a bearer token. A browser adds cookies
             // and cached proxy credentials itself.
-            let bearer =
-                header(request, "Authorization").is_some_and(|value| value.starts_with("Bearer "));
-            return (!safe && !bearer && !same_origin(request, true)).then_some((403, CROSS_SITE));
+            let excused = bearer(request).is_some();
+            return (!safe && !excused && !same_origin(request, true)).then_some((403, CROSS_SITE));
         }
         let loopback_peer = request
             .remote_addr()

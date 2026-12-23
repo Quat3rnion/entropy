@@ -252,10 +252,13 @@ impl Drop for Fixture {
 fn environment_management_requires_operator_and_is_project_scoped() {
     let f = Fixture::new();
     let auth = &f.api().controller.auth;
-    auth.setup_owner("owner", "password").unwrap();
+    auth.setup_owner("owner", "fixture-password").unwrap();
     let login = |name, role| {
-        auth.set_password(name, role, "password").unwrap();
-        auth.authenticate(name, "password").unwrap().unwrap().token
+        auth.set_password(name, role, "fixture-password").unwrap();
+        auth.authenticate(name, "fixture-password")
+            .unwrap()
+            .unwrap()
+            .token
     };
     let viewer = login("viewer", Role::Viewer);
     let operator = login("operator", Role::Operator);

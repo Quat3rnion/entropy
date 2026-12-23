@@ -461,17 +461,20 @@ fn snapshot_separates_unknown_delivery_from_rejection_and_keeps_429_backoff() {
 fn management_requires_operator_and_never_accepts_platform_credentials() {
     let f = GatewayFixture::new();
     f.connect(Platform::Telegram);
-    f.c.auth.setup_owner("owner", "test-pass").unwrap().unwrap();
     f.c.auth
-        .set_password("viewer", Role::Viewer, "test-pass")
+        .setup_owner("owner", "test-password")
+        .unwrap()
         .unwrap();
     f.c.auth
-        .set_password("operator", Role::Operator, "test-pass")
+        .set_password("viewer", Role::Viewer, "test-password")
+        .unwrap();
+    f.c.auth
+        .set_password("operator", Role::Operator, "test-password")
         .unwrap();
     f.c.auth.set_required(true).unwrap();
     let login = |name| {
         f.c.auth
-            .authenticate(name, "test-pass")
+            .authenticate(name, "test-password")
             .unwrap()
             .unwrap()
             .token
@@ -512,13 +515,17 @@ fn management_requires_operator_and_never_accepts_platform_credentials() {
 fn signed_in_admin_can_write_and_remove_messaging_credentials_without_connecting() {
     let f = GatewayFixture::new();
     let api = Api::new(f.c.clone());
-    let owner = f.c.auth.setup_owner("owner", "test-pass").unwrap().unwrap();
+    let owner =
+        f.c.auth
+            .setup_owner("owner", "test-password")
+            .unwrap()
+            .unwrap();
     f.c.auth
-        .set_password("admin", Role::Admin, "test-pass")
+        .set_password("admin", Role::Admin, "test-password")
         .unwrap();
     let admin =
         f.c.auth
-            .authenticate("admin", "test-pass")
+            .authenticate("admin", "test-password")
             .unwrap()
             .unwrap();
     let path = "/api/messaging/discord/credentials/token";
@@ -595,7 +602,11 @@ fn signed_in_admin_can_write_and_remove_messaging_credentials_without_connecting
 fn messaging_credentials_require_explicit_admin_and_refuse_connected_changes() {
     let f = GatewayFixture::new();
     let api = Api::new(f.c.clone());
-    let owner = f.c.auth.setup_owner("owner", "test-pass").unwrap().unwrap();
+    let owner =
+        f.c.auth
+            .setup_owner("owner", "test-password")
+            .unwrap()
+            .unwrap();
     f.c.auth.set_required(false).unwrap();
     let path = "/api/messaging/discord/credentials/token";
     let replacement = "fixture-discord-refused_285713";
@@ -610,8 +621,12 @@ fn messaging_credentials_require_explicit_admin_and_refuse_connected_changes() {
     }
     for role in [Role::Viewer, Role::Operator] {
         let name = role.key();
-        f.c.auth.set_password(name, role, "test-pass").unwrap();
-        let user = f.c.auth.authenticate(name, "test-pass").unwrap().unwrap();
+        f.c.auth.set_password(name, role, "test-password").unwrap();
+        let user =
+            f.c.auth
+                .authenticate(name, "test-password")
+                .unwrap()
+                .unwrap();
         for (method, data) in [("PUT", body.as_str()), ("DELETE", "")] {
             assert_eq!(
                 api.handle_with_auth(method, path, data, Some(&user.token))
@@ -686,7 +701,11 @@ fn messaging_credentials_require_explicit_admin_and_refuse_connected_changes() {
 #[test]
 fn messaging_credentials_use_existing_http_session_and_origin_gates() {
     let f = GatewayFixture::new();
-    let owner = f.c.auth.setup_owner("owner", "test-pass").unwrap().unwrap();
+    let owner =
+        f.c.auth
+            .setup_owner("owner", "test-password")
+            .unwrap()
+            .unwrap();
     let socket = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let address = socket.server_addr().to_ip().unwrap();
     let origin = format!("http://{address}");
@@ -1216,7 +1235,11 @@ fn platform_row(f: &GatewayFixture, token: &str, platform: &str) -> Value {
 
 // The credential routes are signed_in: they need a session even while sign-in is off (CC-2).
 fn web_session(f: &GatewayFixture) -> String {
-    let owner = f.c.auth.setup_owner("owner", "test-pass").unwrap().unwrap();
+    let owner =
+        f.c.auth
+            .setup_owner("owner", "test-password")
+            .unwrap()
+            .unwrap();
     f.c.auth.set_required(false).unwrap();
     owner.token
 }

@@ -455,13 +455,18 @@ fn only_operators_can_split_a_card() {
     use harness::auth::Role;
     let f = Fixture::new();
     let auth = &f.api.controller.auth;
-    auth.setup_owner("owner", "password").unwrap();
-    auth.set_password("viewer", Role::Viewer, "password")
+    auth.setup_owner("owner", "fixture-password").unwrap();
+    auth.set_password("viewer", Role::Viewer, "fixture-password")
         .unwrap();
-    auth.set_password("operator", Role::Operator, "password")
+    auth.set_password("operator", Role::Operator, "fixture-password")
         .unwrap();
     auth.set_required(true).unwrap();
-    let token = |name| auth.authenticate(name, "password").unwrap().unwrap().token;
+    let token = |name| {
+        auth.authenticate(name, "fixture-password")
+            .unwrap()
+            .unwrap()
+            .token
+    };
     let payload = json!({"children":[{"title":"Summarize","goal":"Read the card","deliverable":"A summary","owner":"builder"}]});
     assert_eq!(
         f.request("POST", payload.clone(), Some(&token("viewer"))).0,

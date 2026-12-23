@@ -297,10 +297,13 @@ fn rejecting_a_plan_reruns_it_with_feedback_and_only_operators_can_decide() {
     assert_eq!(job.join().unwrap().1["status"], "plan_ready");
     let revision = f.card(None)["plan"]["revision"].clone();
     let auth = &f.controller.auth;
-    auth.setup_owner("owner", "secret").unwrap();
+    auth.setup_owner("owner", "secret-password").unwrap();
     let token = |name, role| {
-        auth.set_password(name, role, "secret").unwrap();
-        auth.authenticate(name, "secret").unwrap().unwrap().token
+        auth.set_password(name, role, "secret-password").unwrap();
+        auth.authenticate(name, "secret-password")
+            .unwrap()
+            .unwrap()
+            .token
     };
     let viewer = token("viewer", Role::Viewer);
     let operator = token("operator", Role::Operator);

@@ -443,9 +443,14 @@ fn timeline_accepts_only_branch_names_and_object_ids_from_a_viewer() {
     );
     let project = project_with_repo(&controller, &repo);
     let auth = &controller.auth;
-    auth.setup_owner("owner", "test").unwrap().unwrap();
-    auth.set_password("viewer", Role::Viewer, "test").unwrap();
-    let viewer = auth.authenticate("viewer", "test").unwrap().unwrap().token;
+    auth.setup_owner("owner", "test-password").unwrap().unwrap();
+    auth.set_password("viewer", Role::Viewer, "test-password")
+        .unwrap();
+    let viewer = auth
+        .authenticate("viewer", "test-password")
+        .unwrap()
+        .unwrap()
+        .token;
     auth.set_required(true).unwrap();
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let url = format!(

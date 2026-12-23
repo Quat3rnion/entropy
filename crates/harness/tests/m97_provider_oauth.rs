@@ -1118,12 +1118,12 @@ fn model_echoes_cannot_put_oauth_credentials_in_chat_or_the_transcript() {
     let admin = api
         .controller
         .auth
-        .set_password("admin", Role::Admin, "m97-admin")
+        .set_password("admin", Role::Admin, "m97-admin-password")
         .unwrap();
     let session_admin = api
         .controller
         .auth
-        .authenticate(&admin.name, "m97-admin")
+        .authenticate(&admin.name, "m97-admin-password")
         .unwrap()
         .unwrap();
     let mut spoofed = json!(api.controller.providers.get(id).unwrap().unwrap());

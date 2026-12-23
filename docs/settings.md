@@ -116,12 +116,26 @@ To turn sign-in on:
 3. Add the other users with a role: `viewer`, `operator`, `admin` or `owner`.
 4. Push "Turn sign-in on", then push the confirm button.
 
+A new password has at least 12 characters. A shorter password that you set
+before this rule continues to work.
+
 When sign-in is on:
 
 - The panel shows a sign-in screen until you sign in. The view and the project
   stay in the address, so you go back to the same place after sign-in.
+- A session ends after 30 days without use. There is no other time limit. A
+  token in `ENTROPY_TOKEN` follows the same rule. A push registration ends with
+  the session that made it.
 - When a session ends (expired or revoked), the next request returns 401 and
   the panel shows the sign-in screen again.
+- After 5 wrong passwords in 10 minutes from one network address, each new try
+  from that address waits 1, 2 and then 4 seconds. Only 4 tries from one
+  address wait at the same time; the controller refuses the others (429). No
+  account is locked. All clients behind one reverse proxy have the same
+  address, so they share the delay.
+- Behind an HTTPS reverse proxy, let the proxy send `X-Forwarded-Proto: https`.
+  Then the session cookie has the `Secure` attribute. After that, use HTTPS for
+  that host name: a browser does not replace a `Secure` cookie over plain HTTP.
 - The header shows your name and role. Its menu has "Access settings" and
   "Sign out".
 - The panel disables the actions that your role cannot use. A popup note

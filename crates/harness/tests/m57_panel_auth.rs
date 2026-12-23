@@ -190,9 +190,9 @@ fn an_owner_switches_sign_in_on_and_it_persists() {
     let (status, body) = api.handle_with_auth("PUT", "/api/auth/settings", &on, None);
     assert_eq!(status, 409, "{body}");
 
-    let setup = json!({"name": "ada", "password": "pw"}).to_string();
+    let setup = json!({"name": "ada", "password": "fixture-password"}).to_string();
     api.handle_with_auth("POST", "/api/auth/setup", &setup, None);
-    let owner = login(&api, "ada", "pw");
+    let owner = login(&api, "ada", "fixture-password");
     let (status, body) = api.handle_with_auth("PUT", "/api/auth/settings", &on, Some(&owner));
     assert_eq!(status, 200, "{body}");
 
@@ -292,15 +292,15 @@ fn roles_limit_actions_when_sign_in_is_on() {
     api.handle_with_auth(
         "POST",
         "/api/auth/setup",
-        &json!({"name": "ada", "password": "pw"}).to_string(),
+        &json!({"name": "ada", "password": "fixture-password"}).to_string(),
         None,
     );
-    let owner = login(&api, "ada", "pw");
+    let owner = login(&api, "ada", "fixture-password");
     for (name, role) in [("vic", "viewer"), ("opal", "operator"), ("adam", "admin")] {
         let (status, body) = api.handle_with_auth(
             "POST",
             "/api/auth/password",
-            &json!({"name": name, "password": "pw", "role": role}).to_string(),
+            &json!({"name": name, "password": "fixture-password", "role": role}).to_string(),
             Some(&owner),
         );
         assert_eq!(status, 200, "{body}");
@@ -311,9 +311,9 @@ fn roles_limit_actions_when_sign_in_is_on() {
         &json!({"required": true}).to_string(),
         Some(&owner),
     );
-    let viewer = login(&api, "vic", "pw");
-    let operator = login(&api, "opal", "pw");
-    let admin = login(&api, "adam", "pw");
+    let viewer = login(&api, "vic", "fixture-password");
+    let operator = login(&api, "opal", "fixture-password");
+    let admin = login(&api, "adam", "fixture-password");
 
     let project = json!({"name": "demo"}).to_string();
     // Viewer: reads only.
@@ -361,7 +361,7 @@ fn roles_limit_actions_when_sign_in_is_on() {
             .0,
         403
     );
-    let user = json!({"name": "z", "password": "pw", "role": "viewer"}).to_string();
+    let user = json!({"name": "z", "password": "fixture-password", "role": "viewer"}).to_string();
     assert_eq!(
         api.handle_with_auth("POST", "/api/auth/password", &user, Some(&admin))
             .0,
@@ -400,7 +400,7 @@ fn only_an_owner_can_change_a_role_without_a_password() {
         .unwrap();
     let user = controller
         .auth
-        .set_password("Bo / Ops", Role::Admin, "bo-password")
+        .set_password("Bo / Ops", Role::Admin, "bo-password-1")
         .unwrap();
     let api = Api::new(Arc::new(controller));
     let name = "Bo%20%2F%20Ops";
@@ -408,8 +408,8 @@ fn only_an_owner_can_change_a_role_without_a_password() {
     let change = |path: &str, payload: &str, token: Option<&str>| {
         api.handle_with_auth("PATCH", path, payload, token)
     };
-    let bo1 = login(&api, &user.name, "bo-password");
-    let bo2 = login(&api, &user.name, "bo-password");
+    let bo1 = login(&api, &user.name, "bo-password-1");
+    let bo2 = login(&api, &user.name, "bo-password-1");
 
     // The new operation requires a signed-in Owner even in local mode.
     assert_eq!(change(&path, r#"{"role":"owner"}"#, None).0, 401);
@@ -486,7 +486,7 @@ fn only_an_owner_can_change_a_role_without_a_password() {
             .0,
         200
     );
-    let bo3 = login(&api, &user.name, "bo-password");
+    let bo3 = login(&api, &user.name, "bo-password-1");
 
     assert_eq!(
         change(&path, r#"{"role":"viewer"}"#, Some(&owner.token)).0,
@@ -499,7 +499,7 @@ fn only_an_owner_can_change_a_role_without_a_password() {
             401
         );
     }
-    let bo = login(&api, &user.name, "bo-password");
+    let bo = login(&api, &user.name, "bo-password-1");
     assert_eq!(
         api.handle_with_auth("GET", "/api/auth/users", "", Some(&bo))
             .0,
@@ -539,7 +539,7 @@ fn self_changes_end_the_caller_session_and_last_owner_is_kept() {
 
     // A new password for yourself ends your session, also with the same role.
     let ada = login(&api, "ada", "ada-password");
-    let body = json!({"name": "ada", "role": "owner", "password": "ada-next"}).to_string();
+    let body = json!({"name": "ada", "role": "owner", "password": "ada-next-password"}).to_string();
     assert_eq!(
         api.handle_with_auth("POST", "/api/auth/password", &body, Some(&ada))
             .0,
@@ -548,7 +548,7 @@ fn self_changes_end_the_caller_session_and_last_owner_is_kept() {
     assert_eq!(users(&ada), 401);
 
     // Demoting yourself ends your session; promoting does not.
-    let ada = login(&api, "ada", "ada-next");
+    let ada = login(&api, "ada", "ada-next-password");
     let (status, body) = api.handle_with_auth(
         "PATCH",
         "/api/auth/users/ada/role",
@@ -592,7 +592,7 @@ fn a_stale_password_form_cannot_revert_a_concurrent_role_change() {
         .unwrap();
     controller
         .auth
-        .set_password("bo", Role::Viewer, "bo-password")
+        .set_password("bo", Role::Viewer, "bo-password-1")
         .unwrap();
     controller
         .auth
@@ -662,14 +662,14 @@ fn a_stale_password_form_cannot_revert_a_concurrent_role_change() {
         "the stale password landed"
     );
     assert!(
-        credential_works("bo", "bo-password"),
+        credential_works("bo", "bo-password-1"),
         "the old password stopped working"
     );
 
     // A deleted user is not recreated by a stale form.
     let (status, body) = api.handle_with_auth("DELETE", "/api/auth/users/bo", "", Some(&owner));
     assert_eq!(status, 200, "{body}");
-    let (status, body) = set("bo", "admin", "reborn", Some("role-unchanged"));
+    let (status, body) = set("bo", "admin", "reborn-password", Some("role-unchanged"));
     assert_eq!(status, 409, "{body}");
     assert!(
         !listed(&api).iter().any(|(name, _)| name == "bo"),
@@ -678,10 +678,10 @@ fn a_stale_password_form_cannot_revert_a_concurrent_role_change() {
 
     // Names match exactly: the guarded write reaches the name it was given and never creates a
     // trimmed lookalike.
-    let (status, body) = set(" bo ", "viewer", "bo-space-next", Some("role-unchanged"));
+    let (status, body) = set(" bo ", "viewer", "bo-space-next-1", Some("role-unchanged"));
     assert_eq!(status, 200, "{body}");
     assert_eq!(parsed(&body)["name"], " bo ");
-    let (status, body) = set("bo", "viewer", "lookalike", Some("role-unchanged"));
+    let (status, body) = set("bo", "viewer", "lookalike-password", Some("role-unchanged"));
     assert_eq!(status, 409, "{body}");
     assert!(
         !listed(&api).iter().any(|(name, _)| name == "bo"),
@@ -692,14 +692,14 @@ fn a_stale_password_form_cannot_revert_a_concurrent_role_change() {
     // The new-user form cannot overwrite an existing user.
     let (status, body) = set("newguy", "viewer", "first-password", Some("absent"));
     assert_eq!(status, 200, "{body}");
-    let (status, body) = set("newguy", "admin", "overwrite", Some("absent"));
+    let (status, body) = set("newguy", "admin", "overwrite-password", Some("absent"));
     assert_eq!(status, 409, "{body}");
     assert!(
         credential_works("newguy", "first-password"),
         "the overwrite landed"
     );
     assert!(
-        !credential_works("newguy", "overwrite"),
+        !credential_works("newguy", "overwrite-password"),
         "the refused password landed"
     );
 
@@ -711,7 +711,7 @@ fn a_stale_password_form_cannot_revert_a_concurrent_role_change() {
     assert_eq!(parsed(&body)["role"], "admin");
 
     // An unknown precondition is refused, not silently ignored.
-    let (status, body) = set("legacy", "admin", "sideways", Some("sideways"));
+    let (status, body) = set("legacy", "admin", "sideways-password", Some("sideways"));
     assert_eq!(status, 400, "{body}");
 }
 
@@ -721,10 +721,10 @@ fn logout_revokes_the_session() {
     api.handle_with_auth(
         "POST",
         "/api/auth/setup",
-        &json!({"name": "ada", "password": "pw"}).to_string(),
+        &json!({"name": "ada", "password": "fixture-password"}).to_string(),
         None,
     );
-    let owner = login(&api, "ada", "pw");
+    let owner = login(&api, "ada", "fixture-password");
     api.handle_with_auth(
         "PUT",
         "/api/auth/settings",
@@ -738,4 +738,34 @@ fn logout_revokes_the_session() {
             .0,
         401
     );
+}
+
+#[test]
+fn a_malformed_settings_body_does_not_change_sign_in() {
+    let api = api("m57-settings-body");
+    let (status, body) = api.handle_with_auth(
+        "POST",
+        "/api/auth/setup",
+        &json!({"name": "ada", "password": "example password"}).to_string(),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let owner = parsed(&body)["token"].as_str().unwrap().to_string();
+    let put = |body: &str| {
+        api.handle_with_auth("PUT", "/api/auth/settings", body, Some(&owner))
+            .0
+    };
+    assert_eq!(put(r#"{"required":true}"#), 200);
+    for body in [
+        r#"{"required":"true"}"#,
+        r#"{"require":true}"#,
+        r#"{"required":false,"extra":1}"#,
+        "{}",
+        "",
+        "nope",
+    ] {
+        assert_eq!(put(body), 400, "{body}");
+    }
+    let (_, state) = api.handle_with_auth("GET", "/api/auth/state", "", None);
+    assert_eq!(parsed(&state)["required"], true);
 }

@@ -25,7 +25,7 @@ fn content_routes_require_auth_and_serve_only_safe_types_inline() {
     let controller = controller("m59-content");
     let owner = controller
         .auth
-        .setup_owner("owner", "m59-test")
+        .setup_owner("owner", "m59-test-password")
         .unwrap()
         .unwrap();
     controller.auth.set_required(true).unwrap();

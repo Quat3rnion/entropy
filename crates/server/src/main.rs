@@ -161,6 +161,11 @@ fn run(
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGINT,
     ])?;
+    // The open recovers stopped work, so a refused start must end before it.
+    // The bundled controller always requires sign-in.
+    if !local {
+        Api::check_listen_before_open(&dir, address)?;
+    }
     let controller = Controller::open_for_platform(&dir, capacity, platform)
         .map_err(|err| format!("Cannot open controller state {}: {err}", dir.display()))?;
     #[cfg(target_os = "linux")]

@@ -1450,7 +1450,7 @@ group! {
         ("POST", "/api/auth/logout", Viewer),
     }
     PutAuthSettings {
-        ("PUT", "/api/auth/settings", Owner),
+        ("PUT", "/api/auth/settings", Owner, Json("AuthSettings"), "200", "AuthSettings"; max_body_bytes [1024]),
     }
     GetAuthUsers {
         ("GET", "/api/auth/users", Owner; signed_in),

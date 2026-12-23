@@ -8,20 +8,23 @@ const ROUTE: &str = "/api/export/trajectories";
 fn export_filters_redacts_and_requires_an_operator() {
     let root = Controller::scratch("m100-export");
     let controller = Arc::new(Controller::open_fixture(&root, 1).unwrap());
-    controller.auth.setup_owner("owner", "fixture").unwrap();
     controller
         .auth
-        .set_password("op", Role::Operator, "fixture")
+        .setup_owner("owner", "fixture-password")
         .unwrap();
     controller
         .auth
-        .set_password("viewer", Role::Viewer, "fixture")
+        .set_password("op", Role::Operator, "fixture-password")
+        .unwrap();
+    controller
+        .auth
+        .set_password("viewer", Role::Viewer, "fixture-password")
         .unwrap();
     controller.auth.set_required(true).unwrap();
     let token = |name| {
         controller
             .auth
-            .authenticate(name, "fixture")
+            .authenticate(name, "fixture-password")
             .unwrap()
             .unwrap()
             .token

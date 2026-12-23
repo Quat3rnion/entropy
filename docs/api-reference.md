@@ -610,17 +610,22 @@ Response rules:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/auth/state` | Public. Returns `{required, env_forced, has_users, principal}`. `principal` is `{id, name, role}` or `null`. |
-| POST | `/api/auth/setup` | Public, only while no user exists. Body `{name, password}`. Creates the first owner, signs it in and returns `{token, principal, created_at}`. A second call returns 409. |
-| POST | `/api/auth/login` | Body `{name, password}`. Returns `{token, principal, created_at}`. A wrong name or password returns 401 `{"error": "invalid credentials"}`. |
+| POST | `/api/auth/setup` | Public, only while no user exists. Body `{name, password}`; the password has at least 12 characters. Creates the first owner, signs it in and returns `{token, principal, created_at}`. A second call returns 409. |
+| POST | `/api/auth/login` | Body `{name, password}`. Returns `{token, principal, created_at}`. A wrong name or password returns 401 `{"error": "invalid credentials"}`. After 5 wrong passwords in 10 minutes from one address, each new try from that address waits 1, 2 and then 4 seconds. When 4 tries from the address wait already, the answer is 429 with `Retry-After`. |
 | POST | `/api/auth/logout` | Revokes the session and clears the cookie. |
-| PUT | `/api/auth/settings` | Owner. Body `{required}`. Returns `{required}`. To turn sign-in off, an Owner session is necessary if an owner exists. Returns 409 when you turn sign-in on and no owner exists. Returns 409 when you turn it off while `ENTROPY_REQUIRE_AUTH` is set, while hosts are enrolled, or on a network listener without `ENTROPY_ALLOW_OPEN_LISTEN=1`. |
+| PUT | `/api/auth/settings` | Owner. Body `{required}`, a boolean and no other field; any other body returns 400. Returns `{required}`. To turn sign-in off, an Owner session is necessary if an owner exists. Returns 409 when you turn sign-in on and no owner exists. Returns 409 when you turn it off while `ENTROPY_REQUIRE_AUTH` is set, while hosts are enrolled, or on a network listener without `ENTROPY_ALLOW_OPEN_LISTEN=1`. |
 | GET | `/api/auth/users` | Signed-in Owner, even when sign-in is optional. Returns `[{id, name, role}]`. It never returns password data. |
 | DELETE | `/api/auth/users/:name` | Signed-in Owner, even when sign-in is optional. Removes one user. Removal of the last owner returns 409. |
 | PATCH | `/api/auth/users/:name/role` | Signed-in Owner, even when sign-in is optional. Body `{role}`. Returns `{id, name, role}`. The password does not change. A lower role ends the user's sessions. A promotion or the same role keeps them. Returns 404 if the user does not exist and 409 if the user is the last Owner and the new role is lower. |
-| POST | `/api/auth/password` | Signed-in Owner after the first owner exists, even when sign-in is optional. Body `{name, password, role}`. Creates a user or changes the password and role of a user. Changes end the user's sessions. The last Owner cannot change to a lower role. |
+| POST | `/api/auth/password` | Signed-in Owner after the first owner exists, even when sign-in is optional. Body `{name, password, role}`; the password has at least 12 characters. Creates a user or changes the password and role of a user. Changes end the user's sessions. The last Owner cannot change to a lower role. |
 | GET | `/api/auth/session?token=` | Public. Returns the principal for the token, or 401. |
 | POST | `/api/auth/revoke` | Body `{token}`. Revokes that token and returns `{revoked: true}`. |
 | GET | `/api/health` | Public health check. |
+
+A new password has at least 12 characters, also through an account link
+(`POST /api/auth/redeem`). Stored passwords are not changed. The controller
+checks at most 4 passwords at the same time. When all places are in use, the
+sign-in, setup, password and redeem routes return 503 with `Retry-After`.
 
 ### Sessions
 
@@ -628,7 +633,11 @@ Response rules:
 `entropy_session` (`HttpOnly`, `SameSite=Strict`, `Path=/`). The web panel
 uses this cookie. Same-origin requests send it automatically, and scripts in the
 page cannot read it. Other clients, such as the CLI, send the `token` from the
-JSON body in the header `Authorization: Bearer <token>`.
+JSON body in the header `Authorization: Bearer <token>`. When a request has
+both, the controller uses the bearer token.
+
+A session ends after 30 days without use. The cookie has the `Secure`
+attribute when a proxy sends `X-Forwarded-Proto: https`.
 
 ### Roles
 
@@ -699,7 +708,8 @@ other hosts, and a `Host` that is an IP address or the host name in
 While sign-in is on, `Host` can be any name. A request that changes state
 without an `Authorization: Bearer` header must be same-origin. A reverse proxy
 must pass `Host` or send `X-Forwarded-Host`, if the browser does not send
-`Sec-Fetch-Site`.
+`Sec-Fetch-Site`. When the proxy sends `X-Forwarded-Proto: https`, an `Origin`
+that starts with `http://` is not the same origin.
 
 The service does not start on a non-loopback address while sign-in is off. Set
 `ENTROPY_REQUIRE_AUTH=1`, or set `ENTROPY_ALLOW_OPEN_LISTEN=1` to let every

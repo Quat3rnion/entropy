@@ -179,6 +179,9 @@ pub struct Api {
     editor_requests: crate::editor_chat::Requests,
     provider_sign_ins: Arc<crate::provider_oauth::Attempts>,
     polled_reads: load::Gate,
+    password_checks: load::Gate,
+    sign_in_delay: load::Throttle,
+    sign_in_delay_unit: std::time::Duration,
     repo_reads: load::SharedReads<Result<Value, String>>,
     #[cfg(test)]
     connected_forge_fixture:
@@ -193,9 +196,7 @@ impl Api {
         controller
             .naming_owner
             .get_or_init(|| Arc::downgrade(&controller));
-        let require_auth = std::env::var("ENTROPY_REQUIRE_AUTH")
-            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let require_auth = Self::require_auth_setting();
         Self {
             push_relay: std::env::var("ENTROPY_PUSH_RELAY_ORIGIN")
                 .ok()
@@ -213,10 +214,19 @@ impl Api {
             editor_requests: Default::default(),
             provider_sign_ins: Default::default(),
             polled_reads: load::Gate::new(load::POLLED_READS),
+            password_checks: load::Gate::new(load::PASSWORD_CHECKS),
+            sign_in_delay: Default::default(),
+            sign_in_delay_unit: std::time::Duration::from_secs(1),
             repo_reads: Default::default(),
             #[cfg(test)]
             connected_forge_fixture: None,
         }
+    }
+
+    /// `ENTROPY_REQUIRE_AUTH` forces sign-in on.
+    fn require_auth_setting() -> bool {
+        std::env::var("ENTROPY_REQUIRE_AUTH")
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
     }
 
     /// Enable the panel on the same listener as the API.
@@ -246,6 +256,12 @@ impl Api {
     #[doc(hidden)]
     pub fn with_provider_oauth_mock(self, origin: &str) -> Self {
         crate::provider_oauth::use_mock(&self.controller.providers, origin);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_sign_in_delay_unit(mut self, unit: std::time::Duration) -> Self {
+        self.sign_in_delay_unit = unit;
         self
     }
 
@@ -470,6 +486,9 @@ impl Api {
                         return bad("Supply only these preconditions: absent or role-unchanged.");
                     }
                 };
+                let Some(_check) = self.password_checks.enter() else {
+                    return password_checks_busy();
+                };
                 // An owner can appear after the route check. Without an owner
                 // session, only a controller without an owner accepts the write.
                 let owner = call
@@ -502,6 +521,9 @@ impl Api {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
+                };
+                let Some(_check) = self.password_checks.enter() else {
+                    return password_checks_busy();
                 };
                 match self.controller.auth.authenticate(
                     payload["name"].as_str().unwrap_or(""),
@@ -1585,6 +1607,9 @@ impl Api {
             })),
             PostAuthSetup => {
                 let payload = payload();
+                let Some(_check) = self.password_checks.enter() else {
+                    return password_checks_busy();
+                };
                 match auth.setup_owner(
                     payload["name"].as_str().unwrap_or(""),
                     payload["password"].as_str().unwrap_or(""),
@@ -1625,8 +1650,12 @@ impl Api {
                 else {
                     return bad("Expected a link and a new password.");
                 };
+                let Some(_check) = self.password_checks.enter() else {
+                    return password_checks_busy();
+                };
                 match self.controller.redeem_account_link(link, password) {
                     Ok(()) => ok(json!({"redeemed":true})),
+                    Err(error) if error == crate::auth::SHORT_PASSWORD => bad(&error),
                     Err(_) => bad("This link or password is not valid."),
                 }
             }
@@ -1654,7 +1683,14 @@ impl Api {
                 ok(json!({"signed_out": true}))
             }
             PutAuthSettings => {
-                let required = payload()["required"].as_bool().unwrap_or(false);
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Settings {
+                    required: bool,
+                }
+                let Ok(Settings { required }) = serde_json::from_str(body) else {
+                    return bad("Supply only required: true or false.");
+                };
                 if !required && self.require_auth {
                     return (
                         409,
@@ -2155,6 +2191,11 @@ impl Api {
                 }
             });
             timer.pass(controller, || {
+                if let Err(err) = controller.auth.prune_sessions() {
+                    eprintln!("session sweep failed: {err}");
+                }
+            });
+            timer.pass(controller, || {
                 if let Err(err) = controller.messaging.prune_transfers(chrono::Utc::now()) {
                     eprintln!("transfer sweep failed: {err}");
                 }
@@ -2262,45 +2303,22 @@ impl Api {
                 return;
             }
         }
-        let token = request
-            .headers()
-            .iter()
-            .find(|header| {
-                header
-                    .field
-                    .as_str()
-                    .as_str()
-                    .eq_ignore_ascii_case("cookie")
-            })
-            .and_then(|header| {
-                header.value.as_str().split(';').find_map(|part| {
-                    let (name, value) = part.trim().split_once('=')?;
-                    if name.eq_ignore_ascii_case("entropy_session") {
-                        Some(value.to_string())
-                    } else {
-                        None
-                    }
+        // Scripts and the CLI send the token as a bearer header; the panel
+        // sends the cookie.
+        let token = guard::bearer(&request).map(str::to_string).or_else(|| {
+            request
+                .headers()
+                .iter()
+                .find(|header| header.field.equiv("Cookie"))
+                .and_then(|header| {
+                    header.value.as_str().split(';').find_map(|part| {
+                        let (name, value) = part.trim().split_once('=')?;
+                        name.eq_ignore_ascii_case("entropy_session")
+                            .then(|| value.to_string())
+                    })
                 })
-            })
-            .filter(|token| !token.is_empty())
-            .or_else(|| {
-                // Scripts and the CLI send the token as a bearer header.
-                request.headers().iter().find_map(|header| {
-                    if !header
-                        .field
-                        .as_str()
-                        .as_str()
-                        .eq_ignore_ascii_case("authorization")
-                    {
-                        return None;
-                    }
-                    header
-                        .value
-                        .as_str()
-                        .strip_prefix("Bearer ")
-                        .map(|token| token.trim().to_string())
-                })
-            });
+                .filter(|token| !token.is_empty())
+        });
         // The interactive proof travels in its own SameSite=Strict cookie, so
         // a cross-site request never carries it and an attacker cannot read
         // it back out of a forged response.
@@ -2405,7 +2423,15 @@ impl Api {
                 .take(max as u64 + 1)
                 .read_to_end(&mut bytes);
             if bytes.len() > max {
-                let (status, text) = body_too_large();
+                // A caller whose session ended must learn that, not the size.
+                // Without a token the answer stays the size refusal.
+                let refusal = entry
+                    .filter(|entry| token.is_some() && !known && !entry.allows_anonymous(&route))
+                    .and_then(|entry| {
+                        self.authorize_route(Some(entry), &route, token.as_deref())
+                            .err()
+                    });
+                let (status, text) = refusal.unwrap_or_else(body_too_large);
                 let _ = request.respond(json_response(status, text));
                 return;
             }
@@ -2520,6 +2546,19 @@ impl Api {
         } else {
             None
         };
+        // The delay after wrong passwords. It takes no password check place.
+        let sign_in_from = (method == "POST" && request_parts == ["api", "auth", "login"])
+            .then(|| request.remote_addr())
+            .flatten()
+            .map(|peer| peer.ip().to_canonical());
+        if let Some(address) = sign_in_from {
+            if !self.sign_in_delay.wait(address, self.sign_in_delay_unit) {
+                let text = json!({"error": "Too many sign-in attempts. Try again."}).to_string();
+                let _ = request
+                    .respond(json_response(429, text).with_header(http_header("Retry-After", "4")));
+                return;
+            }
+        }
         let (status, text) = self.handle_with_proof(
             &method,
             &path,
@@ -2530,6 +2569,9 @@ impl Api {
         );
         // A slow client must not keep the place while it takes the answer.
         drop(permit);
+        if let Some(address) = sign_in_from.filter(|_| status == 401) {
+            self.sign_in_delay.failed(address);
+        }
         if route.trim_matches('/') == "api/export/trajectories" {
             let dry_run = parse_json(&body)["dry_run"] == true;
             let response = Response::from_string(text)
@@ -2594,19 +2636,30 @@ impl Api {
                 .with_header(http_header("Cache-Control", "no-store"))
                 .with_header(http_header("Referrer-Policy", "no-referrer"));
         }
+        if status == 503 && route.starts_with("/api/auth/") {
+            response = response.with_header(http_header("Retry-After", "1"));
+        }
+        // A browser does not send a Secure cookie over plain HTTP.
+        let secure = if guard::forwarded_https(&request) {
+            "; Secure"
+        } else {
+            ""
+        };
         // The panel keeps its session in an HttpOnly cookie; the token in the
         // JSON body stays for CLI clients. SameSite=Strict blocks cross-site
         // requests from carrying it.
         if status == 200 && (route == "/api/auth/login" || route == "/api/auth/setup") {
             if let Some(token) = parse_json(&text)["token"].as_str() {
-                let cookie = format!("entropy_session={token}; Path=/; HttpOnly; SameSite=Strict");
+                let cookie =
+                    format!("entropy_session={token}; Path=/; HttpOnly; SameSite=Strict{secure}");
                 if let Ok(header) = Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes()) {
                     response = response.with_header(header);
                 }
             }
         }
         if route == "/api/auth/logout" {
-            let cookie = "entropy_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
+            let cookie =
+                format!("entropy_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}");
             if let Ok(header) = Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes()) {
                 response = response.with_header(header);
             }
@@ -3239,6 +3292,11 @@ fn conflict(message: &str) -> (u16, String) {
     (409, json!({"error": message}).to_string())
 }
 
+fn password_checks_busy() -> (u16, String) {
+    let text = "The controller is busy with other password checks. Try again.";
+    (503, json!({ "error": text }).to_string())
+}
+
 /// The largest body of a route that declares no limit of its own.
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ANONYMOUS_BODY_BYTES: usize = 256 * 1024;
@@ -3498,6 +3556,20 @@ mod approval_preview_tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn password_checks_have_a_limit() {
+        let api = api();
+        let held: Vec<_> = std::iter::from_fn(|| api.password_checks.enter()).collect();
+        assert_eq!(held.len(), 4);
+        let body = json!({"name":"a","password":"fixture-password",
+            "link":"1.a","role":"viewer"})
+        .to_string();
+        for path in ["login", "setup", "redeem", "password"] {
+            let (status, text) = api.handle("POST", &format!("/api/auth/{path}"), &body);
+            assert_eq!(status, 503, "{path}: {text}");
+        }
     }
 
     #[test]

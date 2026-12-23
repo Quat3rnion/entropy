@@ -302,6 +302,7 @@ impl AuthStore {
         if password.trim().is_empty() {
             return Err(BLANK_PASSWORD.into());
         }
+        super::check_new_password(password)?;
         let (expiry_text, secret) = link
             .split_once('.')
             .ok_or_else(|| LINK_NOT_USABLE.to_string())?;
@@ -637,7 +638,7 @@ mod tests {
 
         // Broken link strings never take effect.
         for broken in ["", "no-dot", "1234567890", "9999999999.zzz"] {
-            assert!(store.redeem_link(broken, "whatever").is_err());
+            assert!(store.redeem_link(broken, "a long password").is_err());
         }
 
         // A rejected blank password leaves the link redeemable.
@@ -919,7 +920,7 @@ mod tests {
             .authenticate("alice", "the new password")
             .unwrap()
             .is_none());
-        let expired = reopened.redeem_link(&reset, "whatever").unwrap_err();
+        let expired = reopened.redeem_link(&reset, "a long password").unwrap_err();
         assert!(expired.contains("expired"));
         // Bob still signs in with the original password.
         assert!(reopened
