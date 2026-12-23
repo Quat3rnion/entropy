@@ -310,7 +310,7 @@ module.exports = suite('forge', [
       const tv = process.env.SCRATCH_GITLAB_TOKEN_VAR || 'ENTROPY_SCRATCH_GITLAB_TOKEN';
       assert.equal((await call('PUT', `/projects/${P(t)}/forge`, {token_var: tv})).status, 200);
       await gl(t); await t.page.getByRole('button', {name: 'Edit settings'}).click();
-      await t.page.locator('[data-token-input]').fill('M717_NO_SUCH_TOKEN'); await t.page.locator('[data-save-settings]').click(); await t.page.locator('[data-save-error]').waitFor(); assert.match(await t.page.locator('[data-save-error]').innerText(), /did not confirm the settings/);
+      await t.page.locator('[data-token-input]').fill('M717_NO_SUCH_GITLAB_TOKEN'); await t.page.locator('[data-save-settings]').click(); await t.page.locator('[data-save-error]').waitFor(); assert.match(await t.page.locator('[data-save-error]').innerText(), /did not confirm the settings/);
       await t.page.locator('[data-token-input]').fill(tv); await t.page.locator('[data-save-settings]').click(); await t.page.locator('[data-saved]').waitFor({timeout: 30000});
       await t.page.locator('[data-test-connection]').click(); await t.page.locator('[data-whoami-ok]').waitFor(); await t.page.getByRole('button', {name: 'Edit settings'}).click(); await pick(t, 'GitLab project', /^scratch\/app/); await pick(t, 'Default branch', /^main/); await t.page.locator('[data-save-settings]').click(); await t.page.locator('[data-saved]').waitFor();
       const saved = (await call('GET', `/projects/${P(t)}/forge`)).body; assert.equal(saved.gitlab_project, '77'); assert.equal(saved.token_var, tv); assert.equal(saved.account, 'scratch-bot'); assert.equal(saved.default_branch, 'main'); assert.ok(!JSON.stringify(saved).includes('scratch-secret'), 'the token value leaked');
