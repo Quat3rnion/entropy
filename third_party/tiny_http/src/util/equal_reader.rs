@@ -77,9 +77,10 @@ where
     fn drop(&mut self) {
         let mut remaining_to_read = self.size;
         let mut allowed = super::MAX_DISCARD;
+        let start = std::time::Instant::now();
         let mut buf = [0; 8 * 1024];
 
-        while remaining_to_read > 0 && allowed > 0 {
+        while remaining_to_read > 0 && allowed > 0 && start.elapsed() < super::MAX_DISCARD_TIME {
             let len = buf.len().min(remaining_to_read).min(allowed);
 
             match self.reader.read(&mut buf[..len]) {

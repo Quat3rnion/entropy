@@ -14,6 +14,8 @@ const MAX_TRAILERS: usize = 8 * 1024;
 pub struct ChunkedReader<R: Read> {
     reader: R,
     state: State,
+    /// Bytes of the lines around the data.
+    overhead: usize,
     incomplete: Arc<AtomicBool>,
 }
 
@@ -30,6 +32,7 @@ impl<R: Read> ChunkedReader<R> {
         ChunkedReader {
             reader,
             state: State::Size,
+            overhead: 0,
             incomplete,
         }
     }
@@ -37,6 +40,7 @@ impl<R: Read> ChunkedReader<R> {
     fn byte(&mut self) -> Result<u8> {
         let mut byte = [0];
         self.reader.read_exact(&mut byte)?;
+        self.overhead += 1;
         Ok(byte[0])
     }
 
@@ -124,7 +128,12 @@ impl<R: Read> Drop for ChunkedReader<R> {
     fn drop(&mut self) {
         let mut buf = [0; 8 * 1024];
         let mut discarded = 0;
-        while self.state != State::End && discarded < super::MAX_DISCARD {
+        let start = std::time::Instant::now();
+        self.overhead = 0;
+        while self.state != State::End
+            && discarded + self.overhead < super::MAX_DISCARD
+            && start.elapsed() < super::MAX_DISCARD_TIME
+        {
             match self.read(&mut buf) {
                 Ok(read) => discarded += read,
                 Err(_) => break,

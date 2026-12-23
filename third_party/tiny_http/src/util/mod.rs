@@ -21,6 +21,8 @@ mod task_pool;
 
 /// The most unread body bytes that a dropped reader discards.
 const MAX_DISCARD: usize = 64 * 1024 * 1024;
+/// The longest time that a dropped reader spends on the rest of a body.
+const MAX_DISCARD_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Parses a the value of a header.
 /// Suitable for `Accept-*`, `TE`, etc.

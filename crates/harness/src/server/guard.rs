@@ -8,6 +8,7 @@ use tiny_http::Request;
 const FOREIGN_HOST: &str =
     "Sign-in is off. Use a loopback address of this controller, or turn sign-in on.";
 const FOREIGN_PEER: &str = "Sign-in is off. Connect from the controller host, or turn sign-in on.";
+const PROXIED: &str = "Sign-in is off. Turn sign-in on before you use a reverse proxy.";
 const CROSS_SITE: &str = "The controller refused a request from another site.";
 const NOT_JSON: &str = "Send the request body as application/json.";
 
@@ -17,6 +18,23 @@ fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
         .iter()
         .find(|header| header.field.equiv(name))
         .map(|header| header.value.as_str())
+}
+
+/// A request that a proxy passed on. Its peer is the proxy, not the client. A
+/// proxy that adds no header cannot be found this way.
+pub(super) fn forwarded(request: &Request) -> bool {
+    const HEADERS: [&str; 7] = [
+        "Forwarded",
+        "X-Forwarded-For",
+        "X-Forwarded-Host",
+        "X-Forwarded-Proto",
+        "X-Forwarded-Server",
+        "X-Real-IP",
+        "Via",
+    ];
+    HEADERS
+        .into_iter()
+        .any(|name| header(request, name).is_some())
 }
 
 /// The name part of a `Host` value, without the port.
@@ -135,6 +153,9 @@ impl Api {
             .is_some_and(|peer| peer.ip().to_canonical().is_loopback());
         if !self.open_listen && !loopback_peer {
             return Some((403, FOREIGN_PEER));
+        }
+        if !self.open_listen && forwarded(request) {
+            return Some((403, PROXIED));
         }
         let mut hosts = request
             .headers()

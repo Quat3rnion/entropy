@@ -621,3 +621,30 @@ fn an_output_flood_is_bounded() {
         assert!(stream.windows(marker.len()).any(|part| part == marker));
     }
 }
+
+#[test]
+fn a_build_directory_that_is_a_link_gets_no_write_access() {
+    let root = plain_clone("target-link");
+    let outside = temp_root("target-outside");
+    std::fs::write(outside.join("kept.txt"), "kept").unwrap();
+    let junction = std::process::Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(root.join("target"))
+        .arg(&outside)
+        .status()
+        .unwrap();
+    assert!(junction.success());
+    let kept = [outside.clone(), outside.join("kept.txt")];
+    let before = dacls(&kept);
+    let result = run_confined(
+        &root,
+        "sh",
+        &["-c", "exit 0"],
+        harness::sandbox::Network::None,
+        false,
+        None,
+    );
+    assert!(result.is_err(), "the run must be refused");
+    assert_eq!(before, dacls(&kept));
+    std::fs::remove_dir(root.join("target")).unwrap();
+}

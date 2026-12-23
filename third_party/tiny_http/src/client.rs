@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::common::{HTTPVersion, Method};
 use crate::util::RefinedTcpStream;
@@ -17,6 +18,8 @@ use crate::Request;
 /// The largest request line with all headers, and the most headers.
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_HEADERS: usize = 128;
+/// The longest time from the first byte of a head to its end.
+const MAX_HEAD_TIME: Duration = Duration::from_secs(60);
 
 /// A ClientConnection is an object that will store a socket to a client
 /// and return Request objects.
@@ -90,14 +93,22 @@ impl ClientConnection {
     ///
     /// Reads until `CRLF` is reached. The next read will start
     ///  at the first byte of the new line. The length is taken from `allowed`.
-    fn read_next_line(&mut self, allowed: &mut usize) -> Result<AsciiString, ReadError> {
-        self.read_bounded_line(allowed)
+    fn read_next_line(
+        &mut self,
+        allowed: &mut usize,
+        start: &mut Option<Instant>,
+    ) -> Result<AsciiString, ReadError> {
+        self.read_bounded_line(allowed, start)
             .map_err(ReadError::ReadIoError)?
             .ok_or(ReadError::HeadTooLarge)
     }
 
     /// `None` when the line is longer than `allowed`.
-    fn read_bounded_line(&mut self, allowed: &mut usize) -> IoResult<Option<AsciiString>> {
+    fn read_bounded_line(
+        &mut self,
+        allowed: &mut usize,
+        start: &mut Option<Instant>,
+    ) -> IoResult<Option<AsciiString>> {
         let mut buf = Vec::new();
         let mut prev_byte_was_cr = false;
 
@@ -116,6 +127,10 @@ impl ClientConnection {
                 Some(b) => b?,
                 None => return Err(IoError::new(ErrorKind::ConnectionAborted, "Unexpected EOF")),
             };
+
+            if start.get_or_insert_with(Instant::now).elapsed() > MAX_HEAD_TIME {
+                return Err(IoError::new(ErrorKind::TimedOut, "Slow request head"));
+            }
 
             if byte == b'\n' && prev_byte_was_cr {
                 buf.pop(); // removing the '\r'
@@ -138,10 +153,11 @@ impl ClientConnection {
     /// Blocks until the header has been read.
     fn read(&mut self) -> Result<Request, ReadError> {
         let mut allowed = MAX_HEAD;
+        let mut start = None;
         let (method, path, version, headers) = {
             // reading the request line
             let (method, path, version) = {
-                let line = self.read_next_line(&mut allowed)?;
+                let line = self.read_next_line(&mut allowed, &mut start)?;
 
                 parse_request_line(
                     line.as_str().trim(), // TODO: remove this conversion
@@ -152,7 +168,7 @@ impl ClientConnection {
             let headers = {
                 let mut headers = Vec::new();
                 loop {
-                    let line = self.read_next_line(&mut allowed)?;
+                    let line = self.read_next_line(&mut allowed, &mut start)?;
 
                     if line.is_empty() {
                         break;

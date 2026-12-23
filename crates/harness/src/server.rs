@@ -470,13 +470,23 @@ impl Api {
                         return bad("Supply only these preconditions: absent or role-unchanged.");
                     }
                 };
-                match self.controller.auth.set_password_guarded(
+                // An owner can appear after the route check. Without an owner
+                // session, only a controller without an owner accepts the write.
+                let owner = call
+                    .token
+                    .and_then(|token| self.controller.auth.session(token).ok().flatten())
+                    .is_some_and(|principal| principal.role == crate::auth::Role::Owner);
+                match self.controller.auth.set_password_as(
+                    owner,
                     payload["name"].as_str().unwrap_or(""),
                     role,
                     payload["password"].as_str().unwrap_or(""),
                     precondition,
                 ) {
                     Ok(principal) => ok(json!(principal)),
+                    Err(err) if err == crate::auth::OWNER_EXISTS => {
+                        (401, json!({"error": "sign in required"}).to_string())
+                    }
                     Err(err)
                         if err == crate::auth::LAST_OWNER_DEMOTION
                             || err == crate::auth::USER_EXISTS
@@ -756,18 +766,7 @@ impl Api {
         let loopback = request
             .remote_addr()
             .is_some_and(|peer| peer.ip().is_loopback());
-        let forwarded = [
-            "Forwarded",
-            "X-Forwarded-For",
-            "X-Forwarded-Host",
-            "X-Forwarded-Proto",
-            "X-Forwarded-Server",
-            "Via",
-        ];
-        let forwarded = request
-            .headers()
-            .iter()
-            .any(|header| forwarded.iter().any(|name| header.field.equiv(name)));
+        let forwarded = guard::forwarded(request);
         let direct_authority = !forwarded
             && self.listen_address.get().is_some_and(|address| {
                 let port = address.port();

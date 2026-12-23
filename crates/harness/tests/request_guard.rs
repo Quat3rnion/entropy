@@ -138,6 +138,15 @@ fn open_controller_refuses_foreign_hosts_and_cross_site_requests() {
         "a refused write took effect"
     );
 
+    // A proxy on this host passes on the requests of other hosts.
+    for header in ["X-Forwarded-For", "X-Real-IP", "Forwarded", "Via"] {
+        assert_eq!(
+            get(&[("Host", host), (header, "203.0.113.9")]),
+            403,
+            "{header}"
+        );
+    }
+
     // Loopback spellings, the panel and a dev proxy still work.
     for name in [
         format!("localhost:{port}"),

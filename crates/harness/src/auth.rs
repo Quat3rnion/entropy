@@ -15,6 +15,8 @@ use std::{path::Path, time::Duration};
 use uuid::Uuid;
 
 pub(crate) const LAST_OWNER_DEMOTION: &str = "The last Owner cannot change to a lower role.";
+/// The write needs an owner session because an owner exists.
+pub(crate) const OWNER_EXISTS: &str = "An owner exists.";
 pub(crate) const USER_EXISTS: &str = "A user with this name already exists.";
 pub(crate) const USER_GONE: &str = "That user no longer exists; reload the user list.";
 pub(crate) const ROLE_CHANGED: &str =
@@ -135,6 +137,36 @@ impl AuthStore {
         password: &str,
         precondition: Option<PasswordPrecondition>,
     ) -> Result<Principal, String> {
+        self.set_password_as(true, name, role, password, precondition)
+    }
+
+    /// As `set_password_guarded`. When `owner` is false the caller has no owner
+    /// session, and the write is refused if an owner exists.
+    pub(crate) fn set_password_as(
+        &self,
+        owner: bool,
+        name: &str,
+        role: Role,
+        password: &str,
+        precondition: Option<PasswordPrecondition>,
+    ) -> Result<Principal, String> {
+        self.write_password(name, role, password, precondition, |tx| {
+            let exists = "SELECT EXISTS(SELECT 1 FROM auth_principals WHERE role = 'owner')";
+            if !owner && any(tx, exists)? {
+                return Err(OWNER_EXISTS.into());
+            }
+            Ok(())
+        })
+    }
+
+    fn write_password(
+        &self,
+        name: &str,
+        role: Role,
+        password: &str,
+        precondition: Option<PasswordPrecondition>,
+        allowed: impl FnOnce(&Connection) -> Result<(), String>,
+    ) -> Result<Principal, String> {
         if name.trim().is_empty() || password.trim().is_empty() {
             return Err("Name and password must not be blank.".into());
         }
@@ -147,6 +179,7 @@ impl AuthStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
+        allowed(&tx)?;
         let principal = match precondition {
             Some(PasswordPrecondition::Absent) => tx
                 .query_row(
@@ -400,11 +433,17 @@ impl AuthStore {
 
     /// Create the first owner and sign it in. Refused once any user exists.
     pub fn setup_owner(&self, name: &str, password: &str) -> Result<Option<Session>, String> {
-        if self.has_users()? {
-            return Ok(None);
+        let first = |tx: &Connection| {
+            if any(tx, "SELECT EXISTS(SELECT 1 FROM auth_principals)")? {
+                return Err(USER_EXISTS.to_string());
+            }
+            Ok(())
+        };
+        match self.write_password(name, Role::Owner, password, None, first) {
+            Err(error) if error == USER_EXISTS => Ok(None),
+            Err(error) => Err(error),
+            Ok(_) => self.authenticate(name, password),
         }
-        self.set_password(name, Role::Owner, password)?;
-        self.authenticate(name, password)
     }
 
     pub fn require(&self, token: &str, minimum: Role) -> Result<Principal, String> {
@@ -416,6 +455,11 @@ impl AuthStore {
         }
         Ok(principal)
     }
+}
+
+fn any(conn: &Connection, exists: &str) -> Result<bool, String> {
+    conn.query_row(exists, [], |row| row.get(0))
+        .map_err(storage_error)
 }
 
 fn principal_by_name(conn: &Connection, name: &str) -> Result<Option<Principal>, String> {

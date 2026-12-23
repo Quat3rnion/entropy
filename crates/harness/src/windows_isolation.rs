@@ -432,8 +432,19 @@ fn walk_entries(dir: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
 }
 
 /// Grant one path, walking per the item's mode and leaving out the excluded
-/// entries.
+/// entries. A writable path must not be a link: the entry would go to its
+/// target, which can be `.git` or lie outside the workspace.
 fn apply_grant(item: &GrantItem, sid: &[u8]) -> std::io::Result<()> {
+    if item.decision == (Decision::Allow { write: true })
+        && std::fs::symlink_metadata(&item.path)?
+            .file_type()
+            .is_symlink()
+    {
+        return Err(std::io::Error::other(format!(
+            "{} is a link and cannot be writable",
+            item.path.display()
+        )));
+    }
     append_ace(&item.path, sid, item.decision)?;
     if item.walk == Walk::None || !item.path.is_dir() {
         return Ok(());

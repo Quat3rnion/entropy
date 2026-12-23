@@ -168,6 +168,12 @@ fn removal_refuses_uncommitted_files_and_an_unreadable_state() {
     assert_eq!(status, 400, "{body}");
     assert!(body["error"].as_str().unwrap().contains("1 uncommitted"));
 
+    // A Git setting that hides new files does not make them safe to delete.
+    git(&path, &["config", "status.showUntrackedFiles", "no"]);
+    let (status, body) = f.request("DELETE", "");
+    assert_eq!(status, 400, "{body}");
+    assert!(path.join("draft.txt").exists());
+
     // The state of the files is not known, so they are not deleted.
     let link = std::fs::read(path.join(".git")).unwrap();
     std::fs::write(path.join(".git"), "gitdir: /nonexistent\n").unwrap();

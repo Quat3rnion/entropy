@@ -2092,7 +2092,7 @@ impl Controller {
         if !root.join(".git").exists() {
             return Err("the worktree has no Git data, so its files are not checked; pass force to delete it".into());
         }
-        let dirty = Self::worktree_git(root, &["status", "--porcelain"])?
+        let dirty = Self::worktree_git(root, &["status", "--porcelain", "--untracked-files=all"])?
             .lines()
             .count();
         if dirty > 0 {

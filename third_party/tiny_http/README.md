@@ -24,7 +24,9 @@ each request.
   `chunked`. `src/client.rs` also refuses folded headers.
 - `src/client.rs` answers an unsupported HTTP version without a deadlock.
 - `src/lib.rs` closes a connection that sends nothing for 180 seconds, and
-  continues after an error of `accept`.
+  continues after an error of `accept`. A head must be complete 60 seconds
+  after its first byte, and the discard of a body ends after 30 seconds.
+- `src/util/task_pool.rs` drops a connection when no thread is available.
 
 The original tests, benchmarks, examples and TLS dependencies are not included.
 The tests are
