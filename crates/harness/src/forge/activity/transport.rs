@@ -103,6 +103,17 @@ fn outside_pull(item: &Item, pull: &Value, identity: &str) -> bool {
         && association(pull) != Some(true)
 }
 
+/// A workflow run of another repository than the linked pull request. Someone
+/// can open a second pull request from a fork with the same head commit, and
+/// its checks then show on that commit too.
+fn outside_run(item: &Item, pull: &Value, run: &Value, identity: &str) -> bool {
+    let from = text(run, "/head_repository/full_name");
+    !from.is_empty()
+        && !from.eq_ignore_ascii_case(&item.repo)
+        && !from.eq_ignore_ascii_case(text(pull, "/head/repo/full_name"))
+        && !text(run, "/triggering_actor/login").eq_ignore_ascii_case(identity)
+}
+
 fn required(value: &Value, field: &str) -> Result<String, ForgeError> {
     value[field]
         .as_str()
@@ -358,6 +369,9 @@ impl FeedForge for GitHub {
                                 }
                             };
                             (check.author, check.bot) = actor(workflow, "triggering_actor");
+                            if outside_run(item, &pr, workflow, &identity) {
+                                check.write_access = Some(false);
+                            }
                         }
                         events.push(check);
                     }
@@ -944,6 +958,16 @@ mod tests {
         assert!(!outside(pull("Example/Project", "someone", "NONE")));
         assert!(!outside(pull("someone/project", "someone", "COLLABORATOR")));
         assert!(!outside(pull("fork/project", "Entropy", "NONE")));
+
+        // A run on the same commit from another fork is outside.
+        let linked = pull("maintainer/project", "maintainer", "MEMBER");
+        let run = |repo: &str, login: &str| json!({"head_repository": {"full_name": repo}, "triggering_actor": {"login": login}});
+        let outside = |run| outside_run(&item, &linked, &run, "entropy");
+        assert!(outside(run("someone/project", "someone")));
+        assert!(!outside(run("Example/Project", "someone")));
+        assert!(!outside(run("maintainer/project", "maintainer")));
+        assert!(!outside(run("fork/project", "Entropy")));
+        assert!(!outside(json!({})));
     }
 
     #[test]

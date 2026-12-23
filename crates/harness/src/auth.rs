@@ -344,7 +344,7 @@ impl AuthStore {
             Err(PasswordError::PasswordInvalid) => return Ok(None),
             Err(_) => return Err("Could not verify the password hash.".into()),
         }
-        self.prune_sessions()?;
+        let _ = self.prune_sessions();
 
         // Two independent UUIDv4 values give the bearer token 244 random bits.
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -391,21 +391,21 @@ impl AuthStore {
             return Ok(None);
         };
         let now = Utc::now().timestamp();
+        // These writes can fail, for example on a full disk. The operator then
+        // needs the panel, so they do not decide the answer.
         if last_used.is_some_and(|used| used <= now - IDLE_SECONDS) {
-            conn.execute(
+            let _ = conn.execute(
                 "DELETE FROM auth_sessions WHERE token_hash = ?1",
                 [hash.as_slice()],
-            )
-            .map_err(storage_error)?;
+            );
             return Ok(None);
         }
-        // A time in the future comes from a clock that went back.
-        if !last_used.is_some_and(|used| (now - TOUCH_SECONDS..=now).contains(&used)) {
-            conn.execute(
+        // Never record an earlier time: the clock can be wrong for a while.
+        if last_used.is_none_or(|used| used < now - TOUCH_SECONDS) {
+            let _ = conn.execute(
                 "UPDATE auth_sessions SET last_used_at = ?2 WHERE token_hash = ?1",
                 params![hash.as_slice(), now],
-            )
-            .map_err(storage_error)?;
+            );
         }
         Ok(Some(principal))
     }

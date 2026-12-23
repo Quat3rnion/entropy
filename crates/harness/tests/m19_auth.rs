@@ -247,6 +247,22 @@ fn a_session_ends_after_thirty_days_without_use() {
     sign_in();
     assert_eq!(session_rows(&file.0), 2);
 
+    // A session stays valid when its use cannot be recorded.
+    let blocked = sign_in();
+    age_session(&file.0, &blocked, DAY);
+    rusqlite::Connection::open(&file.0)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE ON auth_sessions
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    assert!(store.session(&blocked).unwrap().is_some());
+    rusqlite::Connection::open(&file.0)
+        .unwrap()
+        .execute_batch("DROP TRIGGER full;")
+        .unwrap();
+
     // A clock that goes back does not end a session.
     let ahead = sign_in();
     age_session(&file.0, &ahead, -90 * DAY);

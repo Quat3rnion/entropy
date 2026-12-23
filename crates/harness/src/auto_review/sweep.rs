@@ -90,6 +90,10 @@ impl Controller {
 
     /// Tell the operator once per distinct message and project.
     pub(crate) fn notify_project_once(&self, project: &str, message: &str) {
+        self.notify_once(project, "Automatic dispatch needs attention", message, None);
+    }
+
+    fn notify_once(&self, key: &str, title: &str, message: &str, card: Option<&str>) {
         static SEEN: std::sync::OnceLock<
             std::sync::Mutex<std::collections::HashMap<String, String>>,
         > = std::sync::OnceLock::new();
@@ -97,15 +101,15 @@ impl Controller {
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if seen.get(project).map(String::as_str) == Some(message) {
+        if seen.get(key).map(String::as_str) == Some(message) {
             return;
         }
-        seen.insert(project.to_owned(), message.to_owned());
+        seen.insert(key.to_owned(), message.to_owned());
         let _ = self.notifications.append(
             crate::notifications::NotificationKind::Warning,
-            "Automatic dispatch needs attention",
+            title,
             message,
-            None,
+            card,
             None,
         );
     }
@@ -389,9 +393,18 @@ impl Controller {
     }
 
     fn review_waits(&self, admission: &Admission, cause: &str) {
-        self.notify_project_once(
+        let title = self
+            .board
+            .card(&admission.card_id)
+            .map(|card| card.title)
+            .unwrap_or_default();
+        self.notify_once(
             &format!("review:{}", admission.card_id),
-            &format!("Automatic review of a card waits: {cause} You can also select Run review."),
+            "Automatic review waits",
+            &format!(
+                "Automatic review of \"{title}\" waits: {cause} You can also select Run review."
+            ),
+            Some(&admission.card_id),
         );
     }
 

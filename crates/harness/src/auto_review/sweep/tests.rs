@@ -386,7 +386,10 @@ fn a_review_with_changed_definitions_tells_the_operator() {
         .list(false)
         .unwrap()
         .into_iter()
-        .filter(|n| n.body.starts_with("Automatic review of a card waits"))
+        .filter(|n| {
+            n.title == "Automatic review waits"
+                && n.card_id.as_deref() == Some(admission.card_id.as_str())
+        })
         .count();
     assert_eq!(waits, 1);
     assert_eq!(

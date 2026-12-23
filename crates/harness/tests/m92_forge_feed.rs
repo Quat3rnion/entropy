@@ -251,10 +251,17 @@ fn comment_notifies_once_across_restart_and_marks_the_board_unread() {
     assert!(!events[0]["read"].as_bool().unwrap());
     assert_eq!(f.status(&card), status);
     assert_eq!(f.read(&format!("/api/cards/{card}"))["forge_unread"], 1);
-    let notifications = f.read("/api/notifications");
+    // The second controller of this test opens beside the first one, which
+    // has its own warning. Compare the forge notifications only.
+    let forge_notes = |f: &Fixture| -> Vec<Value> {
+        let all = f.read("/api/notifications");
+        let all = all.as_array().unwrap().iter();
+        all.filter(|n| n["title"].as_str().unwrap().starts_with("Forge:"))
+            .cloned()
+            .collect()
+    };
+    let notifications = forge_notes(&f);
     assert!(notifications
-        .as_array()
-        .unwrap()
         .iter()
         .any(|n| n["title"] == "Forge: Comment" && n["card_id"] == card));
     let path = format!(
@@ -270,7 +277,7 @@ fn comment_notifies_once_across_restart_and_marks_the_board_unread() {
     assert_eq!(events_after[0]["id"], events[0]["id"]);
     assert_eq!(events_after[0]["read"], true);
     assert!(f.read(&format!("/api/cards/{card}"))["forge_unread"].is_null());
-    assert_eq!(f.read("/api/notifications"), notifications);
+    assert_eq!(forge_notes(&f), notifications);
 }
 
 struct RecordingModel {
