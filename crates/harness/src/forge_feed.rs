@@ -265,6 +265,10 @@ impl ForgeGate {
             if event.untrusted_quote() != quoted {
                 continue;
             }
+            // The owner was told that no run read a closed text.
+            if self.store.feed_settled(&event.id)? {
+                continue;
+            }
             let Some((_, project, event)) = self.store.feed_event(&event.id)? else {
                 continue;
             };
@@ -1052,7 +1056,7 @@ impl Controller {
                 event.untrusted_quote()
             ),
         )?;
-        self.forge.forget_feed_access(&event.id)
+        self.forge.settle_feed_event(&event.id)
     }
 
     /// Take back an entry of an older release. One notification for a card
@@ -1064,7 +1068,7 @@ impl Controller {
             "Forge: old text was not read",
             "An earlier release queued forge text that no run read. Entropy took it back and did not move the card. See the card activity.",
         )?;
-        self.forge.forget_feed_access(event)
+        self.forge.settle_feed_event(event)
     }
 
     /// Add the access record of each event of an older release whose text
@@ -1075,7 +1079,9 @@ impl Controller {
         let mut queued = std::collections::HashSet::new();
         let mut kept = Vec::new();
         for (event_card, _, event) in self.forge.unrecorded_feed()? {
+            // A refused event never waits.
             if event.not_on_allowlist {
+                self.forge.settle_feed_event(&event.id)?;
                 continue;
             }
             if event_card != card {
@@ -1109,6 +1115,8 @@ impl Controller {
             {
                 self.forge
                     .add_feed_access(&event.id, &Access::unrecorded(&event))?;
+            } else {
+                self.forge.settle_feed_event(&event.id)?;
             }
         }
         Ok(())
@@ -1183,7 +1191,7 @@ impl Controller {
             let card = match self.board.card(&card_id) {
                 Ok(card) => card,
                 Err(crate::board::BoardError::NotFound(_)) => {
-                    self.forge.forget_feed_access(&event.id)?;
+                    self.forge.settle_feed_event(&event.id)?;
                     continue;
                 }
                 Err(err) => return Err(err.to_string()),
@@ -1219,7 +1227,7 @@ impl Controller {
                     .iter()
                     .rposition(|row| row.kind == "forge.feed_rework" && row.detail == quoted);
                 let Some(kept) = kept else {
-                    self.forge.forget_feed_access(&event.id)?;
+                    self.forge.settle_feed_event(&event.id)?;
                     continue;
                 };
                 let read = self
@@ -1229,7 +1237,7 @@ impl Controller {
                 if consumed(&events[kept..], &read) {
                     // The run that takes the text can still be at its start.
                     if card.status != CardStatus::Running {
-                        self.forge.forget_feed_access(&event.id)?;
+                        self.forge.settle_feed_event(&event.id)?;
                     }
                     continue;
                 }
@@ -1289,12 +1297,13 @@ impl Controller {
             return Ok(false);
         }
         let activity = self.forge.feed_activity(card)?;
-        if kept.reviews.iter().any(|quoted| {
-            activity
-                .iter()
-                .any(|event| !event.not_on_allowlist && event.untrusted_quote() == *quoted)
-        }) {
-            return Ok(false);
+        for event in &activity {
+            if !event.not_on_allowlist
+                && !self.forge.feed_settled(&event.id)?
+                && kept.reviews.contains(&event.untrusted_quote())
+            {
+                return Ok(false);
+            }
         }
         self.board
             .block_forge_text(card, &kept.reviews)

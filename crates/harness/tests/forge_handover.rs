@@ -898,3 +898,49 @@ fn a_change_after_the_goal_is_built_stops_the_send() {
         f.done();
     }
 }
+
+#[test]
+fn closed_text_stays_closed_over_later_starts_and_a_reopen() {
+    for upgraded in [false, true] {
+        let mut f = Fixture::new();
+        let card = f.done_card(1);
+        f.feedback(EventKind::ChangesRequested);
+        f.sweep(0);
+        // No run read the text before the card was finished.
+        let board = &f.c().board;
+        board.mark_running(&card).unwrap();
+        board.request_review(&card).unwrap();
+        board.mark_done(&card).unwrap();
+        if upgraded {
+            f.upgrade();
+        }
+        f.sweep(6);
+        assert_eq!(f.notes().len(), 1, "{:?}", f.notes());
+        for start in [12, 18] {
+            // A notification of a later day has another ID.
+            f.offline(
+                "notifications.db",
+                "UPDATE notifications SET id='earlier-' || id;",
+            );
+            f.sweep(start);
+        }
+        assert_eq!(f.notes().len(), 1, "{upgraded}: {:?}", f.notes());
+        // Each delivered event is examined one time only.
+        let db = rusqlite::Connection::open(f.dir.join("forge.db")).unwrap();
+        let open_rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM forge_activity WHERE NOT pending AND NOT settled",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(open_rows, 0);
+        drop(db);
+        // New feedback reopens the card. It does not get the closed text.
+        f.settings(true, "anyone");
+        let goal = f.goal_with_new_feedback(&card, "r2", 40);
+        assert!(goal.contains("> Feedback r2"), "{goal}");
+        assert!(!goal.contains("> Feedback r1"), "{goal}");
+        f.done();
+    }
+}

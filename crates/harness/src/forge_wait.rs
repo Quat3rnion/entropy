@@ -455,6 +455,8 @@ impl TextRead {
             .record_forge_text_read(&self.attempt)
             .map_err(|error| error.to_string())?;
         sends.0 += 1;
+        // A run whose send was admitted ran: it does not end as unsent.
+        self.stopped.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -721,6 +723,65 @@ mod goal_tests {
                 Ok(Some(true))
             }
         }
+    }
+
+    #[test]
+    fn a_later_send_that_is_admitted_clears_the_stop() {
+        let dir = Controller::scratch("forge-send");
+        let mock = Arc::new(Mock::default());
+        let controller = Controller::open_fixture(&dir, 2)
+            .unwrap()
+            .with_feed_forge(mock.clone());
+        let project = controller.board.create_project("send").unwrap().id;
+        let card = controller
+            .board
+            .create_card(&project, "Change", "Do the work", 1, &[])
+            .unwrap()
+            .id;
+        controller
+            .forge
+            .link(&link_payload(
+                &card,
+                &project,
+                ForgeLinkKind::MergeRequest,
+                "github.com/example/project",
+                &serde_json::json!({"iid":7,"title":"Change","state":"opened",
+                    "web_url":"https://github.com/example/project/pull/7"}),
+            ))
+            .unwrap();
+        controller.board.ready(&card).unwrap();
+        controller.board.mark_running(&card).unwrap();
+        controller.board.request_review(&card).unwrap();
+        controller.sweep_forge_feed(Utc::now()).unwrap();
+        let events = controller.board.events(&card).unwrap();
+        let quoted = events
+            .iter()
+            .find(|event| event.kind == "forge.feed_rework")
+            .unwrap()
+            .detail
+            .clone();
+        let read = TextRead::new(
+            controller.board.clone(),
+            &card,
+            "attempt-send",
+            controller.sessions.shared_forge_gate(),
+        );
+        read.offer(vec![quoted]);
+        *mock.0.lock().unwrap() = true;
+        controller
+            .sweep_forge_feed(Utc::now() + TimeDelta::minutes(6))
+            .unwrap();
+        assert!(read.sending().is_err());
+        assert!(read.stopped());
+        *mock.0.lock().unwrap() = false;
+        controller
+            .sweep_forge_feed(Utc::now() + TimeDelta::minutes(9))
+            .unwrap();
+        read.sending().unwrap();
+        assert!(!read.stopped());
+        drop(read);
+        drop(controller);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

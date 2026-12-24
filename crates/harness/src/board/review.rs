@@ -27,6 +27,8 @@ fn initialize_forge_reads(db: &Connection) -> Result<(), BoardError> {
         "BEGIN IMMEDIATE;
          CREATE TABLE IF NOT EXISTS forge_text_reads (attempt TEXT PRIMARY KEY);
          CREATE TABLE IF NOT EXISTS forge_tracked_attempts (attempt TEXT PRIMARY KEY);
+         CREATE INDEX IF NOT EXISTS events_forge_reserved ON events(kind, detail)
+             WHERE kind='attempt.reserved';
          INSERT OR IGNORE INTO forge_text_reads
          SELECT detail FROM events WHERE kind='attempt.reserved'
          AND detail NOT IN (SELECT attempt FROM forge_tracked_attempts);
@@ -1273,5 +1275,31 @@ mod reopened_handoff_tests {
             .unwrap();
         finish(&board, &card, "new handoff");
         assert!(reopened(&board, &card)[0].contains("old handoff"));
+    }
+}
+
+#[cfg(test)]
+mod forge_index_tests {
+    use super::*;
+
+    #[test]
+    fn the_start_reads_reservations_through_an_index() {
+        let board = Board::open_in_memory().unwrap();
+        let db = board.lock().unwrap();
+        let plan: Vec<String> = db
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT detail FROM events WHERE kind='attempt.reserved'
+                 AND detail NOT IN (SELECT attempt FROM forge_tracked_attempts)",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("events_forge_reserved")),
+            "{plan:?}"
+        );
     }
 }

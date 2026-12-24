@@ -138,8 +138,11 @@ not sent it. Such a run ends without a model request.
 A session that ended cannot read its queue. Review text goes to the next run of
 the card: a card that is Ready or Todo gets it, and a card in Review or Draft
 returns to work if you did not change its state after the text was queued. A
-card that is Done does not move. For all other text, and for a card that is
-Canceled or Archived, you get a notification that no run read it.
+card that is Done does not move. Review text for a card that is Blocked,
+Paused, in Triage or with a ready plan is taken back with a notification. The
+same applies to all other text, and to a card that is Canceled or Archived. A
+notification tells you that no run read the text. Entropy does not give it to a
+later run, also when you reopen the card.
 
 ### First start after an upgrade
 

@@ -2,6 +2,8 @@ use super::{ForgeLink, ForgeStore};
 use crate::forge_feed::{delay, Access, Activity, FeedSettings, Person, PollState};
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -33,13 +35,33 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS forge_activity_card ON forge_activity(card, at);
          CREATE INDEX IF NOT EXISTS forge_activity_pending ON forge_activity(at) WHERE pending;",
     )
+    .map_err(err)?;
+    // Set when nothing of a delivered event waits any more. Rows of an older
+    // release start unset.
+    match conn.execute(
+        "ALTER TABLE forge_activity ADD COLUMN settled INTEGER NOT NULL DEFAULT 0",
+        [],
+    ) {
+        Err(error) if !error.to_string().contains("duplicate column") => return Err(err(error)),
+        _ => {}
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS forge_activity_unsettled ON forge_activity(card)
+         WHERE NOT pending AND NOT settled;",
+    )
     .map_err(err)
 }
 
 /// One row that cannot be read must not stop the others.
 fn parsed(id: &str, payload: &str) -> Option<Activity> {
+    static LOGGED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
     serde_json::from_str(payload)
-        .map_err(|error| eprintln!("Skipped the damaged forge event {id}: {error}"))
+        .map_err(|error| {
+            let mut logged = LOGGED.lock().unwrap_or_else(|err| err.into_inner());
+            if logged.insert(id.to_owned()) {
+                eprintln!("Skipped the damaged forge event {id}: {error}");
+            }
+        })
         .ok()
 }
 
@@ -320,12 +342,13 @@ impl ForgeStore {
         )
     }
 
-    /// Delivered events without an access record.
+    /// Delivered events without an access record that can still have text
+    /// that waits.
     pub(crate) fn unrecorded_feed(&self) -> Result<Vec<(String, String, Activity)>> {
         activity_rows(
             &*self.lock()?,
-            "SELECT card,project,id,payload FROM forge_activity WHERE NOT pending
-             AND id NOT IN (SELECT event FROM forge_access) ORDER BY card",
+            "SELECT card,project,id,payload FROM forge_activity
+             WHERE NOT pending AND NOT settled AND id NOT IN (SELECT event FROM forge_access) ORDER BY card",
             [],
         )
     }
@@ -334,11 +357,27 @@ impl ForgeStore {
         save_access(&*self.lock()?, event, access)
     }
 
-    pub(crate) fn forget_feed_access(&self, event: &str) -> Result<()> {
-        self.lock()?
-            .execute("DELETE FROM forge_access WHERE event=?1", [event])
+    /// Nothing of this event waits any more, and it never will again: a run
+    /// read it, or it was closed.
+    pub(crate) fn settle_feed_event(&self, event: &str) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction().map_err(err)?;
+        tx.execute("DELETE FROM forge_access WHERE event=?1", [event])
             .map_err(err)?;
-        Ok(())
+        tx.execute("UPDATE forge_activity SET settled=1 WHERE id=?1", [event])
+            .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    /// Whether the event is settled. A model never gets its kept text then.
+    pub(crate) fn feed_settled(&self, event: &str) -> Result<bool> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM forge_activity WHERE id=?1 AND settled)",
+                [event],
+                |r| r.get(0),
+            )
+            .map_err(err)
     }
 
     /// Keep a refusal of a handed over event for good.
