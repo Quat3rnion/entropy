@@ -1,5 +1,6 @@
 // Pure helpers for the Chat view, tool permissions and agent scopes (M7.9). No network, no DOM.
 import {shortId} from './format.js';
+import {conflictRows, mergeEdit} from './editConflict.js';
 import {toolSummary, summaryText, parseArgs} from './toolfmt.js';
 import {wildcard} from './toolcatalog.js';
 
@@ -207,6 +208,17 @@ export function evaluatePermission(set, tool, resource = {}) {
 }
 
 export const permissionPayload = (def, rules, order) => ({default: def, rules: rules.map(permissionRule), ...(order ? {order: permissionOrder(rules, order)} : {})});
+export const RULE_ORDER_TEXT = {legacy: 'An exact name wins, then the longest prefix', last_match: 'The last rule that matches wins'};
+/**
+ * Continue an edit from a newer policy. mine is the edited policy, saved what it started from, raw the newer policy. The default, the rules
+ * and their order are one policy: an edited policy stays complete, and parts of two policies are never mixed.
+ */
+export function adoptPolicy(mine, saved, raw) {
+  const whole = set => ({...permissionPayload(set.default, set.rules, permissionOrder(set.rules, set.order))});
+  const {form, changes} = mergeEdit(whole(mine), whole(saved), whole(permissionSet(raw)), [['default', 'rules', 'order']]);
+  return {policy: form, rows: conflictRows(changes, {default: 'Default', rules: 'Rules', order: 'Rule order'}, ({field, value}) =>
+    (field === 'rules' ? value.map((r, i) => `${i + 1}. ${JSON.stringify(r)}`).join('\n') || 'No rules' : field === 'order' ? RULE_ORDER_TEXT[value] : undefined))};
+}
 export const sameSet = (a, b) => !!a && !!b && a.default === b.default && permissionOrder(a.rules, a.order) === permissionOrder(b.rules, b.order) && JSON.stringify(a.rules.map(permissionRule)) === JSON.stringify(b.rules.map(permissionRule));
 
 // Agent names for the permission select: every defined agent, the orchestrator and the implicit card worker. Permissions are keyed

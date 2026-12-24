@@ -22,4 +22,6 @@ export const PREFERENCES = {
 };
 export const pairCommand = pair => `pair ${pair.code}${pair.mail_proof ? ` ${pair.mail_proof}` : ''}`;
 export const userSettings = ({role, allowed, preferences}) => ({role, allowed, preferences: {...preferences}});
+/** The settings of a paired user as one flat form. The controller stores an absent preference as off. */
+export const userForm = ({role, allowed, preferences}) => ({role, allowed, ...Object.fromEntries(Object.keys(PREFERENCES).map(key => [key, preferences?.[key] === true]))});
 export const userOptions = users => users.filter(user => user.allowed).map(user => ({value: user.id, label: user.user}));

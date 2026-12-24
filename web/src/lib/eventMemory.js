@@ -5,6 +5,13 @@ export const eventPath = (project, profile) => profile
   ? `${profilesPath(project)}/${enc(profile)}/event-memory`
   : `/projects/${enc(project)}/event-memory`;
 
+// The controller masks credentials in the text of a fact, so the text of a complete save can differ from the sent text. Use it only after a write.
+export function storedFactText(stored, sent) {
+  const parts = stored.split(/\[redacted\]/i).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return parts.length > 1 && new RegExp(`^${parts.join('[\\s\\S]+')}$`).test(sent) ? sent : stored;
+}
+/** A fact form as the controller stores it: the citations are sorted. */
+export const factNormal = form => ({text: form.text.trim(), citations: [...form.citations].sort((a, b) => a - b)});
 export const eventCost = cost => typeof cost === 'number' && Number.isFinite(cost)
   ? `$${cost.toFixed(cost > 0 && cost < 0.01 ? 5 : 2)}`
   : 'Unknown';

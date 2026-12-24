@@ -142,7 +142,7 @@ export function settingsPayload(p, draft) {
 
 // One comparable shape for a draft and for a stored record: unset values are null, numbers are
 // numbers, row and key order does not matter, and an empty header row counts as no row.
-function canonical(draft) {
+export function canonical(draft) {
   const rows = value => (Array.isArray(value) ? value : []);
   const num = text => (String(text ?? '').trim() === '' ? null : Number(String(text).trim()));
   const key = String(draft.models_dev_provider ?? '').trim();

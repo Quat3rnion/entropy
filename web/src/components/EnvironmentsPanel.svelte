@@ -11,7 +11,7 @@
   import {api, enc, post, put} from '../lib/api.js';
   import {relTime} from '../lib/format.js';
   import {goTo, need, submit, isBusy, ui} from '../lib/store.svelte.js';
-  import {ENVIRONMENT_CACHES, environmentForm, environmentPayload, environmentProblem} from '../lib/environments.js';
+  import {ENVIRONMENT_CACHES, environmentForm, environmentNormal, environmentPayload, environmentProblem} from '../lib/environments.js';
 
   const path = $derived(`/projects/${enc(ui.project)}/environments`);
   const role = $derived(need('POST', path));
@@ -64,7 +64,7 @@
   // The save sends the whole environment without a version, so it is compared with the stored one first.
   async function putEnvironment(collection, id, value) {
     try {
-      await saveOver({what: 'environment', form: environmentForm($state.snapshot(value)), original: JSON.parse(original), write: () => put(`${collection}/${enc(id)}`, value),
+      await saveOver({what: 'environment', form: environmentForm($state.snapshot(value)), original: JSON.parse(original), normal: environmentNormal, write: () => put(`${collection}/${enc(id)}`, value),
         read: async () => { const row = (await api(collection)).find(r => r.id === id); return row ? {form: environmentForm(row)} : null; }});
     } catch (e) {
       if (e.newer && collection === path && edit === id) { form = e.newer.form; original = JSON.stringify(e.newer.original); conflict = conflictRows(e.newer.changes, ENV_LABELS, envText); }

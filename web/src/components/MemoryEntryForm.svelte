@@ -45,7 +45,7 @@
         catch (e) { if (e.status === 404) return null; throw e; }
       };
       try {
-        const done = await saveOver({what: 'entry', form: $state.snapshot(f), original: JSON.parse(original), version: base.updated_at, joined: [['scopeType', 'scopeId']], read,
+        const done = await saveOver({what: 'entry', form: $state.snapshot(f), original: JSON.parse(original), version: base.updated_at, joined: [['scopeType', 'scopeId']], sent: entryToForm(body), read,
           write: () => put(`/memory/entries/${enc(base.id)}`, {...body, expected_updated_at: base.updated_at})});
         return done.result ?? done.stored.entry;
       } catch (e) { if (e.status === 404 || e.gone) deleted(e); if (e.newer) takeNewer(e.newer); throw e; }

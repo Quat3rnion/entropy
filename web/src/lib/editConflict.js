@@ -10,20 +10,21 @@ export const sameForm = (a, b) => [...new Set([...Object.keys(a), ...Object.keys
  * form is what the user sees, original what the form started from, newer the stored version as a form. joined lists fields that only make
  * sense together. Returns the merged form (with the field order of newer, so an unedited form equals newer) and one change for each field
  * that the newer version changed: {field, value, kept}. kept is true when the form still has another value that a save would write.
+ * normal gives a form as the controller stores it (trimmed, sorted, with defaults), so a difference that it does not store is not a change.
  */
-export function mergeEdit(form, original, newer, joined = []) {
-  const merged = {...newer}, changes = [];
+export function mergeEdit(form, original, newer, joined = [], normal = value => value) {
+  const merged = {...newer}, changes = [], mineNow = normal(form), start = normal(original), stored = normal(newer);
   const names = new Set([...Object.keys(newer), ...Object.keys(original), ...Object.keys(form)]);
   const group = name => joined.find(fields => fields.includes(name)) ?? [name];
   for (const name of names) {
-    const mine = group(name).some(field => text(form[field]) !== text(original[field]));
+    const mine = group(name).some(field => text(mineNow[field]) !== text(start[field]));
     if (mine) { if (form[name] === undefined) delete merged[name]; else merged[name] = form[name]; }
-    if (text(newer[name]) !== text(original[name])) changes.push({field: name, value: newer[name], kept: text(merged[name]) !== text(newer[name])});
+    if (text(stored[name]) !== text(start[name])) changes.push({field: name, value: newer[name], kept: mine && text(mineNow[name]) !== text(stored[name])});
   }
   return {form: merged, changes};
 }
 
-const shown = v => (v == null || v === '' ? 'not set' : typeof v === 'boolean' ? (v ? 'on' : 'off') : Array.isArray(v) && v.every(x => typeof x !== 'object') ? v.join(', ')
+const shown = v => (v == null || v === '' ? 'not set' : typeof v === 'boolean' ? (v ? 'on' : 'off') : typeof v === 'object' && !Object.keys(v).length ? 'none' : Array.isArray(v) && v.every(x => typeof x !== 'object') ? v.join(', ')
   : typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v));
 /** Changes as rows for EditConflict. labels names the fields; show returns the text of a value, or undefined for the usual text. */
 export const conflictRows = (changes, labels = {}, show = () => undefined) =>
@@ -38,10 +39,12 @@ export const conflictError = (message, cause, more = {}) => Object.assign(new Er
  * again. Without a version the record is read before the write, because the controller cannot see that the copy is old. A write without an
  * answer is compared with the stored record. Nothing is written after a change was found: the error has `newer` (the read record with the
  * merged form, the new starting point and the changes), and the next press saves.
+ * normal gives a form as the controller stores it. sent is the form that a complete save leaves in the record, when it is not form itself.
+ * unsure is true when the save has a part that the record never shows, such as a new key: then an equal record does not prove the save.
  * Returns {result} after a write, or {stored} when the record already has these values.
  */
-export async function saveOver({what, form, original, version, read, write, joined}) {
-  const versioned = version !== undefined;
+export async function saveOver({what, form, original, version, read, write, joined, normal = value => value, sent = form, unsure = false}) {
+  const versioned = version !== undefined, same = (a, b) => sameForm(normal(a), normal(b));
   async function changed(cause) {
     let now;
     try { now = await read(); }
@@ -53,9 +56,13 @@ export async function saveOver({what, form, original, version, read, write, join
     // The controller answers 404 for a deleted record, so another refusal keeps its own reason.
     if (!now && cause?.status === 400) throw cause;
     if (!now) throw Object.assign(new Error(`The ${what} was deleted after you opened it. Your changes are not saved.`, {cause}), {gone: true});
-    if (versioned ? now.version === version : sameForm(now.form, original)) return null;
-    if (sameForm(now.form, form)) return {stored: now};
-    const merged = mergeEdit(form, original, now.form, joined);
+    if (versioned ? now.version === version : same(now.form, original)) return null;
+    if (same(now.form, sent)) {
+      if (!unsure) return {stored: now};
+      if (cause) throw cause;
+      return null;
+    }
+    const merged = mergeEdit(form, original, now.form, joined, normal);
     throw conflictError(`The ${what} changed after you opened it. Your changes are not saved; the newer version is shown.`, cause,
       {newer: {...now, form: merged.form, original: now.form, changes: merged.changes}});
   }

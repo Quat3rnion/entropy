@@ -18,6 +18,11 @@ export function environmentForm(row) {
   };
 }
 
+/** An environment form as the controller stores it: it keeps variables, secrets and caches sorted. */
+export const environmentNormal = form => {
+  const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  return {...form, name: form.name.trim(), base: form.base.trim(), caches: [...form.caches].sort(), variables: [...form.variables].sort(byName), secrets: [...form.secrets].sort(byName)};
+};
 export function environmentProblem(form) {
   if (!form.name.trim() || form.name.trim().length > 100 || /[\x00-\x1f\x7f]/.test(form.name)) return 'Enter an environment name of 1 to 100 characters.';
   const base = form.base.trim();

@@ -3,6 +3,7 @@
 
 import {shortPassword} from './auth.js';
 import {outcomeUnknown} from './api.js';
+import {sameForm} from './editConflict.js';
 
 // ---- authentication: POST /api/auth/password {name, role, password} ----
 export const ROLES = ['viewer', 'operator', 'admin', 'owner'];
@@ -128,7 +129,8 @@ export function configProblem(kind, v) {
   if (v.url !== undefined && !text(v.url)) return 'The MCP "url" must be non-blank text.';
   return '';
 }
-export const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** True for equal JSON values. The controller can return the fields of an object in another order. */
+export const sameJson = (a, b) => sameForm({a}, {a: b});
 
 // ---- runtime page ----
 // Process-start settings of the controller. None of them has a read endpoint: the page says so instead of guessing.

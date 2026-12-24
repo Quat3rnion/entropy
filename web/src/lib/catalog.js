@@ -220,6 +220,17 @@ export function settingsDraft(fields, config) {
   }
   return {values, configured};
 }
+/** The configuration that the controller has after a save: it keeps absent keys, removes a null and shows a stored secret as a mask. */
+export function storedConfig(fields, before, sent) {
+  const out = {...(before && typeof before === 'object' && !Array.isArray(before) ? before : {})};
+  for (const [key, value] of Object.entries(sent ?? {})) {
+    if (value === null) delete out[key];
+    else out[key] = fields.some(f => f.key === key && f.kind === 'secret') ? SECRET_MASK : value;
+  }
+  return out;
+}
+/** True when a save sends a secret that the controller never shows. */
+export const sendsSecret = (fields, sent) => fields.some(f => f.kind === 'secret' && sent?.[f.key] != null && sent[f.key] !== SECRET_MASK);
 export function settingsPayload(fields, values, configured = {}) {
   const out = {};
   for (const f of fields) {

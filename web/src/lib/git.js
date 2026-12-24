@@ -171,7 +171,10 @@ export function overridePayload(current, {worktree, base}) {
 export const EXECUTION_LABELS = {worktree: 'Run in the worktree', base_branch: 'Base branch', plan_mode: 'Plan mode', planner_model: 'Planner model', editor_model: 'Editor model',
   unlimited_run_budget: 'Card run budget', model: 'Model', provider: 'Provider', skills: 'Skills', tool_allow: 'Tools', credential_scope: 'Credential scope', auto_run: 'Automatic run',
   auto_max_attempts: 'Maximum attempts', max_turns: 'Model turns'};
-const executionForm = row => { const {card_id, revision, ...fields} = row; return fields; };
+// The values of a card without saved settings. The controller then answers with the run budget only (server/cards.rs, overrides.rs).
+const EXECUTION_DEFAULTS = {model: null, provider: null, skills: [], tool_allow: null, credential_scope: null, worktree: false, auto_run: false, plan_mode: null, planner_model: null, editor_model: null,
+  auto_max_attempts: 3, max_turns: null, unlimited_run_budget: null, base_branch: null};
+const executionForm = row => { const {card_id, revision, ...fields} = row; return {...EXECUTION_DEFAULTS, ...fields}; };
 const modeText = {unlimited_run_budget: ['Inherit project', 'Unlimited', 'Use saved limits'], plan_mode: ['Use project setting', 'Require plan approval', 'Do not require a plan']};
 /** Save the changes of one form to the execution settings. The controller refuses an old revision; the newer record is then read, nothing is written, and the error has it in `newer`. */
 export async function saveExecution({row, changes, read, write}) {

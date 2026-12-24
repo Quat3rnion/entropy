@@ -35,7 +35,7 @@ test('extension config: a secret-shaped config is never put in the editor; JSON 
   assert.deepEqual(configDraft({a: 1}, {a: 1}), {text: '{\n  "a": 1\n}', hidden: false}); assert.deepEqual(configDraft({token: 'x'}, {token: '[redacted]'}), {text: '', hidden: true});
   assert.match(configParse('').error, /JSON/); assert.match(configParse('{').error, /Not valid JSON/); assert.match(configParse('[1]').error, /object/); assert.deepEqual(configParse('{"a":1}').value, {a: 1});
   assert.equal(configProblem('skill', {instructions: 'x'}), ''); assert.match(configProblem('skill', {instructions: ' '}), /instructions/); assert.match(configProblem('mcp', {}), /command.*url/); assert.equal(configProblem('mcp', {command: 'docs-mcp', args: ['--x']}), ''); assert.match(configProblem('mcp', {command: 'a b'}), /one program/); assert.match(configProblem('mcp', {command: 'a;b'}), /one program/); assert.equal(configProblem('mcp', {url: 'https://x'}), ''); assert.match(configProblem('mcp', {url: ' '}), /url/);
-  assert.ok(sameJson({a: [1]}, {a: [1]})); assert.ok(!sameJson({a: 1}, {a: 2}));
+  assert.ok(sameJson({a: [1]}, {a: [1]})); assert.ok(!sameJson({a: 1}, {a: 2})); assert.ok(sameJson({b: 1, a: {d: 1, c: 2}}, {a: {c: 2, d: 1}, b: 1}));
 });
 test('runtime list names every process-start setting once and marks secrets', () => {
   const names = RUNTIME.map(r => r.name); assert.equal(new Set(names).size, names.length); for (const n of ['ENTROPY_LISTEN', 'ENTROPY_STATE_DIR', 'ENTROPY_CAPACITY', 'ENTROPY_REQUIRE_AUTH', 'ENTROPY_OTLP_ENDPOINT']) assert.ok(names.includes(n), n); assert.ok(RUNTIME.find(r => r.name === 'ENTROPY_SECRET_KEY').secret); assert.ok(!RUNTIME.find(r => r.name === 'ENTROPY_LISTEN').secret);

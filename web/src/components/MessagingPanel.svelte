@@ -12,7 +12,7 @@
   import {api, del, enc, post, put} from '../lib/api.js';
   import {need, projectRows, submit, ui} from '../lib/store.svelte.js';
   import {redactText} from '../lib/format.js';
-  import {PLATFORMS, PREFERENCES, STATES, pairCommand, userOptions, userSettings} from '../lib/messagingGateway.js';
+  import {PLATFORMS, PREFERENCES, STATES, pairCommand, userForm, userOptions, userSettings} from '../lib/messagingGateway.js';
 
   let rows = $state(null), error = $state(''), absent = $state(false), stale = $state(''), serial = 0, reading = false;
   let tab = $state(''), project = $state(''), role = $state('viewer'), recipient = $state('');
@@ -76,7 +76,6 @@
     if (!ok) { if (ui.failure) actionError = {target, text: ui.failure}; }
     else if (refresh) await load();
   }
-  const flat = ({preferences, ...rest}) => ({...rest, ...preferences});
   const USER_LABELS = {role: 'Account role', allowed: 'Allow this account', ...PREFERENCES};
   function edit(user, change) {
     if (!drafts[user.id]) { bases[user.id] = userSettings(user); conflicts[user.id] = null; }
@@ -86,9 +85,9 @@
     const settings = $state.snapshot(drafts[user.id]), platform = tab, url = `${path}/users/${enc(user.id)}`;
     await write(async () => {
       try {
-        await saveOver({what: 'paired user', form: flat(settings), original: flat($state.snapshot(bases[user.id])), write: () => put(url, settings), read: async () => {
+        await saveOver({what: 'paired user', form: userForm(settings), original: userForm($state.snapshot(bases[user.id])), write: () => put(url, settings), read: async () => {
           const row = (await api('/messaging')).platforms.find(p => p.platform === platform)?.paired_users.find(u => u.id === user.id);
-          return row ? {form: flat(userSettings(row)), row} : null;
+          return row ? {form: userForm(userSettings(row)), row} : null;
         }});
       } catch (e) {
         if (e.newer) {

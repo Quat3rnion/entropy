@@ -12,10 +12,10 @@
   import {api, enc, post, put} from '../lib/api.js';
   import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {ui, need, submit} from '../lib/store.svelte.js';
-  import {profileAssignment, profileNameProblem, profilesPath} from '../lib/profiles.js';
+  import {profileAssignment, profileNameProblem, profileNormal, profilesPath} from '../lib/profiles.js';
   import {targetLabel} from '../lib/phaseModels.js';
   import {eventPath} from '../lib/eventMemory.js';
-  import {PERMISSIONS, PERMISSION_FIELDS, rulesProblem} from '../lib/orchestrator.js';
+  import {PERMISSIONS, PERMISSION_FIELDS, permissionOrder, RULE_ORDER_TEXT, rulesProblem} from '../lib/orchestrator.js';
 
   let {project} = $props();
   const path = $derived(profilesPath(project));
@@ -36,7 +36,11 @@
   const jsonProblem = text => { try { const v = JSON.parse(text); return Array.isArray(v) && v.every(r => r && typeof r === 'object' && !Array.isArray(r)) ? '' : 'Enter tool rules as a JSON array of objects.'; } catch { return 'Enter valid JSON for the tool rules.'; } };
   const permissionProblem = $derived.by(() => {
     if (!draft || cloning) return '';
-    return asJson ? jsonProblem(rules) : rulesProblem(rows, draft.permissions.order);
+    const bad = asJson && jsonProblem(rules), list = bad ? [] : currentRules();
+    if (bad) return bad;
+    // A change of the order would change what the old rules decide. Add rule keeps their priority.
+    if (draft.permissions.order === 'legacy' && list.some(r => typeof r.tool === 'string')) return 'These rules use the old rule order, which has no rules with "tool". Remove that rule, then use Add rule in Rows. It keeps what the old rules decide.';
+    return asJson ? '' : rulesProblem(rows, draft.permissions.order);
   });
   const extras = r => PERMISSION_FIELDS.filter(f => typeof r[f] === 'string' && r[f]).map(f => `${f} ${r[f]}`).concat(r.project ? ['one project'] : [], r.literal ? ['exact approval'] : []);
   function showJson(on) {
@@ -47,7 +51,7 @@
   }
   // Like the Tool permissions page: the first ordered rule turns a legacy set into last-match order without changing what wins.
   function addRule() {
-    const legacy = draft.permissions.order === 'legacy' || (!draft.permissions.order && rows.length && rows.every(r => typeof r.tool !== 'string'));
+    const legacy = draft.permissions.order === 'legacy';
     const priority = r => r.pattern?.endsWith('*') ? Array.from(r.pattern).length : Infinity;
     const prior = legacy ? [...rows].reverse().sort((x, y) => priority(x) - priority(y)) : rows;
     if (legacy) draft.permissions.order = 'last_match';
@@ -92,7 +96,8 @@
       memory_mode: row?.memory_mode ?? 'classic', summary_model: row?.summary_model ?? null,
       context_mode: row?.context_mode ?? 'compaction', turn_meter: row?.turn_meter ?? false,
       skill_ids: [...(row?.skill_ids ?? [])], secret_refs: [...(row?.secret_refs ?? [])],
-      permission: row?.permissions?.default ?? 'deny', order: row?.permissions?.order ?? 'last_match',
+      permission: row?.permissions?.default ?? 'deny', // Older records have no order. The rules then decide it, as in the controller.
+      order: permissionOrder(row?.permissions?.rules ?? [], row?.permissions?.order),
       rules: structuredClone($state.snapshot(row?.permissions?.rules ?? [])), assignmentText: (row?.assignment_rules ?? []).join('\n')
     };
   }
@@ -103,11 +108,11 @@
   const PROFILE_LABELS = {name: 'Name', description: 'Description', avatar: 'Avatar', auto_assign: 'Auto-assign', assignment_required: 'Specialist required', agent: 'Agent', model: 'Model', planner_model: 'Planner model',
     editor_model: 'Editor model', summary_model: 'Summary model', memory_mode: 'Memory mode', context_mode: 'Context mode', turn_meter: 'Turn meter', skill_ids: 'Trusted skills', secret_refs: 'Secret references',
     permission: 'Default tool permission', order: 'Rule order', rules: 'Tool rules', assignmentText: 'Assignment rules'};
-  const profileText = ({field, value}) => field.endsWith('model') ? targetLabel(value) || 'Default' : field === 'skill_ids' ? value.map(skillName).join(', ') || 'None' : undefined;
+  const profileText = ({field, value}) => field.endsWith('model') ? targetLabel(value) || 'Default' : field === 'order' ? RULE_ORDER_TEXT[value] : field === 'skill_ids' ? value.map(skillName).join(', ') || 'None' : undefined;
   // The save sends the whole profile without a version, so it is compared with the stored one first.
   async function putProfile(id, body) {
     const read = async () => { const row = (await api(path)).profiles.find(p => p.id === id); return row ? {form: profileForm(row), row} : null; };
-    try { await saveOver({what: 'profile', form: profileForm(body), original: originalForm, joined: [['permission', 'order', 'rules']], read, write: () => put(`${path}/${enc(id)}`, body)}); }
+    try { await saveOver({what: 'profile', form: profileForm(body), original: originalForm, joined: [['permission', 'order', 'rules']], normal: profileNormal, read, write: () => put(`${path}/${enc(id)}`, body)}); }
     catch (e) {
       if (e.newer && editing === id && draft) {
         showForm(profileForm(e.newer.row)); original = editorState(); originalForm = e.newer.original;
@@ -308,6 +313,7 @@
             <button type="button" aria-pressed={!asJson} onclick={() => asJson && showJson(false)}>Rows</button>
             <button type="button" aria-pressed={asJson} onclick={() => !asJson && showJson(true)}>JSON</button></div>
           {#if jsonErr}<p class="hint bad-t" role="alert">{jsonErr}</p>{/if}
+          <p class="hint xs" data-rule-order={draft.permissions.order}>{RULE_ORDER_TEXT[draft.permissions.order]}.</p>
           {#if asJson}
             <label class="field"><span>Tool rules (JSON array)</span><textarea bind:value={rules} rows="5" spellcheck="false"></textarea></label>
           {:else}

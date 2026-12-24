@@ -23,7 +23,7 @@
     MAX_RETRY_BASE_DELAY_MS, RESERVED_HEADER_NAMES,
     headerNameProblem, headerValueProblem, headerDuplicateProblem,
     timeoutProblem, retriesProblem, retryDelayProblem, contextWindowProblem, modelEntryProblem,
-    settingsDraft, settingsPayload, settingsDirty, stampOf,
+    canonical, settingsDraft, settingsPayload, settingsDirty, stampOf,
   } from '../lib/provider-settings.js';
 
   let {provider, onsaved} = $props();
@@ -93,7 +93,7 @@
       const id = provider.id, form = $state.snapshot(draft);
       let row = null;
       try {
-        const done = await saveOver({what: 'provider', form, original: settingsDraft(base), write: () => put(`/providers/${enc(id)}`, settingsPayload(row, form)),
+        const done = await saveOver({what: 'provider', form, original: settingsDraft(base), normal: canonical, write: () => put(`/providers/${enc(id)}`, settingsPayload(row, form)),
           read: async () => { row = (await api('/providers')).find(p => p.id === id); return row ? {form: settingsDraft(row), row} : null; }});
         restart(done.result ?? done.stored.row);
       } catch (e) {

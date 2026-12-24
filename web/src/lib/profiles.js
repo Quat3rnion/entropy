@@ -1,3 +1,7 @@
+/** A profile form as the controller stores it. The order of the skills and secret references has no meaning. */
+export const profileNormal = form => ({...form, name: form.name.trim(), agent: form.agent ?? '', skill_ids: [...form.skill_ids].sort(), secret_refs: [...form.secret_refs].sort(),
+  assignmentText: form.assignmentText.split('\n').map(line => line.trim()).filter(Boolean).join('\n'),
+  rules: form.rules.map(rule => Object.fromEntries(Object.entries(rule).filter(([key, value]) => value != null && !(key === 'literal' && value === false))))});
 export const profilesPath = project => `/projects/${encodeURIComponent(project)}/profiles`;
 
 export function profileAssignment(profile, text) {

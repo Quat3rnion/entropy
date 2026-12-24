@@ -226,5 +226,33 @@ module.exports = suite('record-conflicts', [
     const f = FORMS.find(x => x.name === 'project note'), st = {writes: []}; await H.agentAuth(t, 'admin'); await f.mock(t, st);
     await fake(t).route(['POST /api/knowledge/notes'], r => { st.writes.push(r.request().postDataJSON()); st.row = {...st.writes.at(-1), revision: 'rev-9'}; return r.abort('connectionreset'); });
     const {scope, field, save} = await f.open(t); await field.fill(TYPED); await save.click(); await scope.getByRole('heading', {name: 'New note'}).waitFor({timeout: 5000}); assert.equal(st.writes.length, 1); assert.equal(await t.page.locator('.fail-banner').count(), 0);
-  }}
+  }},
+  {...spec, name: 'price override: a reload of the list during an edit does not hide the newer record', fn: async t => {
+    const f = FORMS.find(x => x.name === 'price override'), st = {writes: [], put(r) { st.writes.push(r.request().postDataJSON()); st.row = {...st.row, ...st.writes.at(-1)}; }}; await H.agentAuth(t, 'admin'); await f.mock(t, st);
+    const {scope, field, save} = await f.open(t); await field.fill('7'); st.other(); await button(t.page.locator('[data-prices]'), 'Reload').click(); await t.page.locator('[data-prices] [data-override]').getByText(/Output \$5/).waitFor();
+    await save.click(); const note = scope.locator('[data-edit-conflict]'); await note.waitFor({timeout: 5000}).catch(() => {}); assert.deepEqual(st.writes, [], 'the form wrote over the newer record'); assert.equal(await scope.locator('input[data-price=output]').inputValue(), '5');
+    await save.click(); await scope.waitFor({state: 'detached'}); f.check(st.writes[0]);
+  }},
+  {...spec, name: 'profile: old rules without an order keep the old order, and the form names it', fn: async t => {
+    const f = FORMS.find(x => x.name === 'profile'), st = {writes: [], put(r) { st.writes.push(r.request().postDataJSON()); st.row = {...st.row, ...st.writes.at(-1)}; }}; await H.agentAuth(t, 'admin'); await f.mock(t, st);
+    st.row.permissions = {default: 'deny', rules: [{pattern: 'bash', permission: 'deny'}, {pattern: 'b*', permission: 'allow'}]};
+    const {scope, field, save} = await f.open(t); await field.fill(TYPED); const order = scope.locator('[data-rule-order]');
+    if (await order.count()) { assert.equal(await order.innerText(), 'An exact name wins, then the longest prefix.'); await show(order); await noOverflow(t); await t.shot(`profile-rule-order-${t.vpName}.png`); }
+    await save.click(); await scope.waitFor({state: 'detached'}); assert.equal(st.writes[0].permissions.order, 'legacy', 'the rules changed their meaning');
+  }},
+  ...[
+    // The controller stores the same record in its own form: sorted, trimmed, with a mask or with defaults.
+    ['environment', async ({scope}) => { await button(scope, 'Add variable').click(); await scope.locator('form').getByLabel(/Variable \d+ name/).last().fill('AA'); await scope.locator('form').getByLabel(/^Setup/).fill(TYPED); },
+      st => { st.row = {...st.row, variables: Object.fromEntries(Object.entries(st.row.variables).sort())}; }],
+    ['provider request settings', async ({scope, field}) => { await field.fill('77'); for (const [i, name] of ['X-Z', 'X-A'].entries()) { await scope.locator('[data-hdr-add]').click(); await scope.locator(`[data-hdr-name="${i}"]`).fill(name); await scope.locator(`[data-hdr-value="${i}"]`).fill('1'); } },
+      st => { st.row = {...st.row, headers: Object.fromEntries(Object.entries(st.row.headers).sort())}; }],
+    ['plugin configuration', async ({field}) => field.fill(`  ${TYPED}  `), () => {}],
+  ].map(([name, type, store]) => ({...spec, viewports: ['desktop'], name: `${name}: a save that arrived without an answer is complete, also when the controller stores it in another form`, fn: async t => {
+    const f = FORMS.find(x => x.name === name), st = {writes: [], put(r) { st.writes.push(r.request().postDataJSON()); st.row = {...st.row, ...st.writes.at(-1)}; }}; await H.agentAuth(t, 'admin'); await f.mock(t, st);
+    if (name === 'environment') st.row.variables = {Z: '1'};
+    const op = {environment: 'PUT /api/projects/{project}/environments/{id}', 'provider request settings': 'PUT /api/providers/{id}', 'plugin configuration': 'PUT /api/plugins/{id}/config'}[name];
+    await fake(t).route([op], r => { const b = r.request().postDataJSON(); st.writes.push(b); st.row = name === 'plugin configuration' ? {...st.row, config: b.config} : {...st.row, ...b}; store(st); return r.abort('connectionreset'); });
+    const o = await f.open(t); await o.field.waitFor(); await type(o); await o.save.click(); for (let i = 0; i < 50 && !st.writes.length; i++) await t.page.waitForTimeout(100); await t.page.waitForTimeout(400);
+    assert.equal(st.writes.length, 1); assert.equal(await t.page.locator('[data-edit-conflict]').count(), 0, 'a complete save is shown as not saved'); assert.equal(await t.page.locator('.fail-banner').count(), 0);
+  }}))
 ]);

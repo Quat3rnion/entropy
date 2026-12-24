@@ -98,6 +98,30 @@ module.exports = suite('agent-policy', [
     await reload.or(dialog.getByText('Permissions saved for checker.', {exact: true})).waitFor();
     assert.deepEqual(fixture.calls, []);
   }},
+  // The same pattern rules decide differently in the two orders, so a kept rule must keep its own order.
+  ...[['legacy', 'last_match'], ['last_match', 'legacy']].flatMap(([mine, theirs]) => ['rules', 'default'].map(edited => ({
+    name: `agent editor: a kept ${mine} policy (edited ${edited}) stays ${mine} after another user saved a ${theirs} policy`, needs: ['project'], noWaitRows: true, viewports: ['desktop', 'mobile'], fn: async t => {
+      const fixture = await openAgents(t, 'admin');
+      const rules = [{pattern: 'bash', permission: 'deny'}, {pattern: 'b*', permission: 'allow'}];
+      fixture.policy = {default: 'deny', order: mine, rules};
+      await t.page.getByRole('button', {name: 'Edit project agent checker'}).click();
+      const dialog = t.page.getByRole('dialog', {name: 'Edit project agent checker'}), decision = dialog.locator('[data-rule] select');
+      await decision.first().waitFor();
+      if (edited === 'rules') await decision.nth(1).selectOption('ask'); else await dialog.getByLabel('Default when no rule matches').selectOption('ask');
+      const kept = edited === 'rules' ? [rules[0], {pattern: 'b*', permission: 'ask'}] : rules;
+      fixture.policy = {default: 'deny', order: theirs, rules: [{pattern: 'read', permission: 'allow'}]};
+      const save = dialog.getByRole('button', {name: 'Save policy'}), note = dialog.locator('[data-edit-conflict]');
+      await save.click(); await note.waitFor();
+      assert.deepEqual(fixture.calls, []);
+      assert.equal(await note.locator('[data-newer-field="Rule order"]').getAttribute('data-kept'), 'true');
+      assert.match(await dialog.locator('[data-explain]').innerText(), mine === 'legacy' ? /Legacy policy\./ : /Last match wins\./);
+      await note.evaluate(e => e.scrollIntoView({block: 'center', behavior: 'instant'}));
+      await t.shot(`policy-order-${mine}-${edited}-${t.vpName}.png`);
+      await save.press('Enter');
+      await dialog.getByText('Permissions saved for checker.', {exact: true}).waitFor();
+      assert.deepEqual(fixture.policy, {default: edited === 'default' ? 'ask' : 'deny', order: mine, rules: kept});
+    }
+  }))),
   {name: 'agent editor: create checks that the identical deny-all is still unsaved', needs: ['project'], noWaitRows: true, fn: async t => {
     const fixture = await openAgents(t, 'admin');
     fixture.policy = {default: 'deny', rules: []};

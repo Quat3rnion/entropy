@@ -64,7 +64,7 @@
   // "Set price" from the statistics: open the form with the provider and model chosen.
   $effect(() => {
     const p = prefill; if (!p) return;
-    untrack(() => { const have = overrides.find(o => o.provider_id === p.provider_id && o.model_id === p.model_id); f = have ? overrideForm(have) : {...emptyOverride(), provider_id: p.provider_id, model_id: p.model_id}; open = true; saveErr = ''; conflict = null; trigger = opener(); revealEditor('pr-form', PRICE_FIRST); });
+    untrack(() => { const have = overrides.find(o => o.provider_id === p.provider_id && o.model_id === p.model_id); begin(have, have ? overrideForm(have) : {...emptyOverride(), provider_id: p.provider_id, model_id: p.model_id}); trigger = opener(); revealEditor('pr-form', PRICE_FIRST); });
   });
 
   // 2.03: Edit focuses the first price, Add the form heading (its first fields are searchable selects, which open on focus).
@@ -72,26 +72,37 @@
   const PRICE_FIRST = ['input[data-price]:not(:disabled)', '#pr-form-h'];
   let trigger = null;
   function close() { open = false; returnFocus(trigger, '#pr-add'); }
-  function edit(o, event) { trigger = opener(event); f = overrideForm(o); open = true; saveErr = ''; conflict = null; revealEditor('pr-form', PRICE_FIRST); }
-  function startAdd(event) { trigger = opener(event); f = emptyOverride(); open = true; saveErr = ''; conflict = null; revealEditor('pr-form', ['#pr-form-h']); }
+  function edit(o, event) { trigger = opener(event); begin(o, overrideForm(o)); revealEditor('pr-form', PRICE_FIRST); }
+  function startAdd(event) { trigger = opener(event); begin(null, emptyOverride()); revealEditor('pr-form', ['#pr-form-h']); }
+  // The stored override that the form started from, for the chosen provider and model. A reload of the list does not change it.
+  let start = $state.raw(null);
+  function begin(o, form) { start = o && {form: overrideForm(o), known: true}; f = form; open = true; saveErr = ''; conflict = null; }
+  const samePair = (a, b) => a.provider_id === b.provider_id && a.model_id === b.model_id;
+  $effect(() => {
+    const pair = {provider_id: f.provider_id, model_id: f.model_id};
+    untrack(() => {
+      if (start && samePair(start.form, pair)) return;
+      const have = overrides.find(o => samePair(o, pair));
+      start = {form: have ? overrideForm(have) : {...emptyOverride(), ...pair}, known: !!have};
+    });
+  });
   const PRICE_LABELS = {...Object.fromEntries(PRICE_FIELDS), per_call: 'Price per call', free: 'Free'};
   // The save sends the whole override without a version, so it is compared with the stored one first.
   async function putOverride() {
-    const same = o => o.provider_id === f.provider_id && o.model_id === f.model_id, known = overrides.find(same), body = overrideBody(f);
-    const none = {...emptyOverride(), provider_id: f.provider_id, model_id: f.model_id};
+    const {form: original, known} = start, body = overrideBody(f), none = {...emptyOverride(), provider_id: body.provider_id, model_id: body.model_id};
     try {
-      await saveOver({what: 'price override', form: overrideForm(body), original: known ? overrideForm(known) : none, write: () => put('/pricing/overrides', body), read: async () => {
-        const row = await api('/pricing'), now = row.overrides?.find(same);
+      await saveOver({what: 'price override', form: overrideForm(body), original, write: () => put('/pricing/overrides', body), read: async () => {
+        const row = await api('/pricing'), now = row.overrides?.find(o => samePair(o, body));
         return now ? {form: overrideForm(now), row} : known ? null : {form: none, row};
       }});
     } catch (e) {
-      if (e.newer) { pricing = e.newer.row; f = e.newer.form; conflict = conflictRows(e.newer.changes, PRICE_LABELS); }
+      if (e.newer) { pricing = e.newer.row; start = {form: e.newer.original, known: true}; f = e.newer.form; conflict = conflictRows(e.newer.changes, PRICE_LABELS); }
       // The next press makes the override again.
-      else if (e.gone) { conflict = null; await load(); }
+      else if (e.gone) { conflict = null; start = {form: none, known: false}; await load(); }
       throw e;
     }
   }
-  const useNewer = () => { const now = overrides.find(o => o.provider_id === f.provider_id && o.model_id === f.model_id); if (now) f = overrideForm(now); conflict = null; };
+  const useNewer = () => { f = {...start.form}; conflict = null; };
   async function save() {
     saveErr = '';
     const ok = await submit(async () => { try { await putOverride(); } catch (e) { saveErr = e.conflict ? '' : e.message; throw e; } await load(); }, 'Price override saved.', `${f.provider_id}/${f.model_id}`);

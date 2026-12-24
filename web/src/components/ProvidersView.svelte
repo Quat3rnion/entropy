@@ -27,7 +27,7 @@
   import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {redactText, shortId} from '../lib/format.js';
   import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';
-  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, testOutcome, modelList, presetDefaults, presetFlow, presetIsOAuth, plainError} from '../lib/management.js';
+  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, providerNormal, keepAuth, authRef, authInfo, testOutcome, modelList, presetDefaults, presetFlow, presetIsOAuth, plainError} from '../lib/management.js';
 
   let list = $state(null), err = $state(''), auth = $state({}), tests = $state({}), refreshes = $state({}), manualModel = $state(false), conflict = $state.raw(null), editing = $state(''), shown = $state(false);
   let presets = $state(null), presetErr = $state(''), presetId = $state(''), picking = $state(false), signOpen = $state(false), signer = $state(), addBtn = $state();
@@ -153,10 +153,12 @@
     else {
       // A new key is sent once as auth.inline.value; the controller encrypts it and writes it in place, so the provider keeps its id, routes and settings.
       const replacing = f.auth === 'inline', id = editing;
-      const form = {...$state.snapshot(f), name: body.name, model: body.model, endpoint: body.endpoint ?? ''}, keep = f.auth === 'keep';
+      const form = $state.snapshot(f), keep = f.auth === 'keep';
       let stored = null;
       try {
-        await saveOver({what: 'provider', form, original: JSON.parse(opened), joined: [['auth', 'apiKey', 'envVar', 'filePath']],
+        await saveOver({what: 'provider', form, original: JSON.parse(opened), joined: [['auth', 'apiKey', 'envVar', 'filePath']], normal: providerNormal,
+          // A stored key is never shown, so an equal record does not prove that the new key arrived.
+          sent: replacing ? {...form, auth: 'keep', apiKey: ''} : form, unsure: replacing,
           read: async () => { stored = (await api('/providers')).find(p => p.id === id); return stored ? {form: providerForm(stored)} : null; },
           write: () => put(`/providers/${enc(id)}`, {...body, auth: keep ? keepAuth(stored.auth) : body.auth, id, enabled: stored.enabled ?? true, models: stored.models ?? []})});
       } catch (e) {

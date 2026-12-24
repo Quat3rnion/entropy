@@ -4,7 +4,7 @@
   // Providers, projects, agent keys and models are chosen from loaded data; this page types no id. The controller takes the first usable target and
   // answers with an error when none is usable. It stores no secret in a route.
   import InfoNote from './InfoNote.svelte';
-  import {onMount} from 'svelte';
+  import {onMount, untrack} from 'svelte';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import EditConflict from './EditConflict.svelte';
   import {conflictRows, saveOver} from '../lib/editConflict.js';
@@ -74,13 +74,16 @@
   const dropFallback = i => { f.fallbacks = f.fallbacks.filter((_, k) => k !== i); };
   const move = (i, d) => { f.fallbacks = moveItem(f.fallbacks, i, i + d); };
 
+  // A new route for an agent that has one replaces it. This is the route at the time of the choice; a reload of the list does not change it.
+  let replaced = null;
+  $effect(() => { const key = f.key.trim(), adding = !!ed && !ed.key; untrack(() => { if (adding) { const r = (routes ?? []).find(x => x.key === key); replaced = r ? routeToForm(r) : null; } }); });
   const ROUTE_LABELS = {scope: 'Applies in', project_id: 'Project', primary: 'Primary target', fallbacks: 'Fallbacks'};
   const routeText = ({field, value}) => (field === 'primary' ? targetText(value, providers) : field === 'fallbacks' ? value.map(x => targetText(x, providers)).join('\n') || 'none'
     : field === 'scope' ? (value === 'project' ? 'One project' : 'Every project') : field === 'project_id' && value ? projectLabel(value) : undefined);
   const useNewer = () => { if (allowDiscard({...routeDraft, discard: () => {}})) { f = JSON.parse(original); conflict = null; } };
   const save = async () => { if (adminNeed || ui.busy || problem) return; saveError = ''; const key = f.key.trim(); const ok = await submit(async () => {
     // The save sends the whole route without a version, so it is compared with the stored one first.
-    const body = routePayload($state.snapshot(f)), start = ed.key ? JSON.parse(original) : existing ? routeToForm(existing) : null, none = {...blankRoute(), key};
+    const body = routePayload($state.snapshot(f)), start = ed.key ? JSON.parse(original) : replaced, none = {...blankRoute(), key};
     try {
       await saveOver({what: 'model route', form: routeToForm(body), original: start ?? none, joined: [['scope', 'project_id']], write: () => post('/model-routes', body), read: async () => {
         const list = await api('/model-routes'), row = list.find(r => r.key === key);
@@ -89,7 +92,7 @@
     } catch (e) {
       if (e.newer) { routes = e.newer.list; ed = {key}; original = JSON.stringify(e.newer.original); f = e.newer.form; conflict = conflictRows(e.newer.changes, ROUTE_LABELS, routeText); }
       // The next press makes the route again, and the form says so.
-      else if (e.gone) { ed = {key: ''}; original = JSON.stringify(blankRoute()); conflict = null; await loadRoutes(); }
+      else if (e.gone) { ed = {key: ''}; replaced = null; original = JSON.stringify(blankRoute()); conflict = null; await loadRoutes(); }
       throw e;
     }
     close(); await loadRoutes(); return key;

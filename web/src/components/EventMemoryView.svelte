@@ -7,7 +7,7 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import {api, del, enc, post, put} from '../lib/api.js';
-  import {eventPath, eventCost, citationOptions} from '../lib/eventMemory.js';
+  import {eventPath, eventCost, citationOptions, factNormal, storedFactText} from '../lib/eventMemory.js';
   import {profileOptions, profilesPath} from '../lib/profiles.js';
   import {need, submit, ui} from '../lib/store.svelte.js';
   import {relTime, clock} from '../lib/format.js';
@@ -105,10 +105,12 @@
   }
   // The save sends the whole fact without a version, so it is compared with the stored one first.
   async function putFact(body) {
-    const id = edit.id, list = `${base}/facts`, url = editPath;
+    const id = edit.id, before = edit.text, list = `${base}/facts`, url = editPath;
+    let wrote = false;
+    const seen = row => (wrote && row.text !== before ? {...row, text: storedFactText(row.text, body.text)} : row);
     try {
-      await saveOver({what: 'fact', form: factForm(body), original: factForm(edit), write: () => put(url, body),
-        read: async () => { const row = (await api(list)).find(f => f.id === id); return row ? {form: factForm(row), row} : null; }});
+      await saveOver({what: 'fact', form: factForm(body), original: factForm(edit), normal: factNormal, write: () => { wrote = true; return put(url, body); },
+        read: async () => { const row = (await api(list)).find(f => f.id === id); return row ? {form: factForm(seen(row)), row} : null; }});
     } catch (e) {
       if (e.newer && edit?.id === id) { edit = e.newer.row; ({text, citations} = e.newer.form); factConflict = conflictRows(e.newer.changes, {text: 'Fact', citations: 'Cited events'}); }
       throw e;

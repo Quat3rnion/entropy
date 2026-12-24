@@ -43,7 +43,8 @@ async function openCard(t, {role = 'operator', execution = {}, ignore = false} =
       writes.push(body);
       if (lost.mode === 'before') return r.abort('connectionreset');
       if (body.revision !== row.revision) return json(r, {error: 'override error: stale override revision'}, 400);
-      if (!ignore) Object.assign(row, body, {revision: row.revision + 1});
+      // The controller stores every field, also the ones without a value.
+      if (!ignore) Object.assign(row, lost.full && {auto_run: false, auto_max_attempts: 3, plan_mode: null}, body, {revision: row.revision + 1});
       if (lost.mode) return r.abort('connectionreset');
     }
     return json(r, row);
@@ -174,6 +175,13 @@ module.exports = suite('run-budget', [
     await form.getByText('Saved.', {exact: true}).waitFor(); assert.equal(writes.length, 3); assert.equal(row.worktree, true); assert.equal(row.unlimited_run_budget, true);
     await use.uncheck(); lost.mode = 'before'; await form.locator('[data-override-save]').click(); const error = form.locator('[data-override-save-error]'); await error.waitFor(); assert.match(await error.innerText(), /^Result not known\. /); assert.ok(!await use.isChecked());
     await error.evaluate(e => e.scrollIntoView({block: 'center', behavior: 'instant'})); await t.shot(`run-settings-unknown-${t.vpName}.png`);
+  }},
+  {name: 'card settings: the first save of a card without saved settings is complete although no answer came', needs: ['cards'], viewports: ['desktop', 'mobile'], allowResourceErrors: true, fn: async t => {
+    const {writes, row, lost, mode, save} = await openCard(t, {execution: {revision: 0, unlimited_run_budget: null}}), budget = t.page.getByRole('form', {name: 'Card run budget'});
+    lost.full = true; lost.mode = 'after'; await mode.selectOption('on'); await save.click(); await budget.getByText('Saved', {exact: true}).waitFor({timeout: 5000}); assert.equal(writes.length, 1); assert.equal(await budget.locator('[data-edit-conflict]').count(), 0);
+    // A real change of another user names only that change, not the defaults.
+    await t.inspect('Workspace'); const form = t.page.locator('[data-override-form]'), use = form.locator('[data-override-worktree]'); await use.waitFor(); lost.mode = ''; await use.check(); Object.assign(row, {base_branch: 'main', revision: 7});
+    await form.locator('[data-override-save]').click(); const note = form.locator('[data-edit-conflict]'); await note.waitFor(); assert.deepEqual(await note.locator('[data-newer-field]').evaluateAll(all => all.map(e => e.dataset.newerField)), ['Base branch']);
   }},
   {name: 'unlimited project runs keep saved limits for later', needs: ['project'], viewports: ['desktop', 'mobile'], fn: async t => {
     const {region, turns, minutes, cost, save, writes} = await openSettings(t, {settings: {

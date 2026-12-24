@@ -76,3 +76,54 @@ test('a push setting without an answer is marked as unknown, a refusal is not', 
     assert.equal((await client.mute(['a']).catch(e => e)).unknown, unknown);
   }
 });
+
+test('a card without saved settings has the defaults of the controller', async () => {
+  const {saveExecution, executionRows} = await import('../src/lib/git.js');
+  const empty = {card_id: 'c', revision: 0, unlimited_run_budget: null}, full = {card_id: 'c', revision: 1, model: null, provider: null, skills: [], tool_allow: null, credential_scope: null, worktree: false, auto_run: false, plan_mode: null,
+    auto_max_attempts: 3, base_branch: null, unlimited_run_budget: null};
+  const unknown = async () => { throw Object.assign(new Error('no answer'), {unknown: true}); };
+  assert.equal((await saveExecution({row: empty, changes: {unlimited_run_budget: true}, read: async () => ({...full, unlimited_run_budget: true}), write: unknown})).revision, 1);
+  const error = await saveExecution({row: empty, changes: {unlimited_run_budget: true}, read: async () => ({...full, revision: 2, base_branch: 'main'}), write: unknown}).catch(e => e);
+  assert.deepEqual(executionRows(error.newer.changes, ['unlimited_run_budget']).map(r => [r.label, r.value]), [['Base branch', 'main']]);
+  assert.equal(conflicts.conflictRows([{field: 'skills', value: [], kept: false}])[0].value, 'none');
+});
+// What the controller stores for each form. sent is the form of the user, stored the record after the save.
+test('a complete save is recognized in the form that the controller stores', async () => {
+  const {canonical, settingsDraft} = await import('../src/lib/provider-settings.js'), {environmentForm, environmentNormal} = await import('../src/lib/environments.js'), {userForm} = await import('../src/lib/messagingGateway.js');
+  const {providerNormal} = await import('../src/lib/management.js'), {profileNormal} = await import('../src/lib/profiles.js'), {factNormal, storedFactText} = await import('../src/lib/eventMemory.js');
+  const profile = {name: 'a', agent: '', skill_ids: [], secret_refs: [], assignmentText: '', rules: []}, provider = {name: 'a', model: 'm', endpoint: 'http://x', auth: 'none', apiKey: '', envVar: '', filePath: ''};
+  const cases = {
+    provider_settings: [canonical, settingsDraft({headers: {Z: '1', A: '2'}, request_timeout_secs: '5'}), settingsDraft({headers: {A: '2', Z: '1'}, request_timeout_secs: 5}), settingsDraft({})],
+    environment: [environmentNormal, {...environmentForm({name: ' e ', image: 'i', caches: ['pip', 'cargo'], variables: {Z: '1', A: '2'}}), base: 'i '}, environmentForm({name: 'e', image: 'i', caches: ['cargo', 'pip'], variables: {A: '2', Z: '1'}}), environmentForm({name: 'e', image: 'i'})],
+    provider: [providerNormal, {...provider, name: ' b ', endpoint: ' http://y ', envVar: 'LEFT_OVER'}, {...provider, name: 'b', endpoint: 'http://y'}, provider],
+    profile: [profileNormal, {...profile, name: 'b ', skill_ids: ['2', '1'], assignmentText: ' x \n\ny', rules: [{tool: 'read', permission: 'ask', literal: false}]}, {...profile, name: 'b', skill_ids: ['1', '2'], assignmentText: 'x\ny', rules: [{tool: 'read', permission: 'ask'}]}, profile],
+    fact: [factNormal, {text: 'a', citations: ['10', '9']}, {text: 'a', citations: ['9', '10']}, {text: 'b', citations: ['9']}],
+    messaging: [undefined, userForm({role: 'viewer', allowed: true, preferences: {cards: true}}), userForm({role: 'viewer', allowed: true, preferences: {cards: true, forge: false, spending: false, hosts: false, chat: false, requests: false}}), userForm({role: 'viewer', allowed: false, preferences: {}})],
+  };
+  for (const [name, [normal, form, stored, original]] of Object.entries(cases)) {
+    let now = original;
+    const write = async () => { now = stored; throw Object.assign(new Error('no answer'), {unknown: true}); };
+    assert.ok((await conflicts.saveOver({what: name, form, original, normal, read: async () => ({form: now}), write})).stored, name);
+    // The record that the form started from is unchanged, only in another form: the save goes on.
+    now = stored; assert.deepEqual(await conflicts.saveOver({what: name, form: original, original: form, normal, read: async () => ({form: now}), write: async () => 1}), {result: 1}, name);
+  }
+  assert.equal(storedFactText('key [redacted] end', 'key abc end'), 'key abc end'); assert.equal(storedFactText('key [redacted] end', 'other'), 'key [redacted] end');
+});
+test('the part of a save that the record never shows does not prove the save', async () => {
+  const {storedConfig, sendsSecret, settingsDraft} = await import('../src/lib/catalog.js'), fields = [{key: 'token', kind: 'secret'}, {key: 'label', kind: 'text', default: 'd'}];
+  assert.deepEqual(storedConfig(fields, {token: '[configured]', label: 'a', old: 1}, {label: null}), {token: '[configured]', old: 1}); assert.equal(settingsDraft(fields, storedConfig(fields, {label: 'a'}, {label: null})).values.label, 'd');
+  assert.deepEqual([sendsSecret(fields, {token: 'x'}), sendsSecret(fields, {token: '[configured]'}), sendsSecret(fields, {label: 'x'})], [true, false, false]);
+  const form = {token: 'x', label: 'b'}, sent = {token: '', label: 'b'}; let now = {token: '', label: 'a'}, writes = 0;
+  const save = lost => conflicts.saveOver({what: 'c', form, original: {token: '', label: 'a'}, sent, unsure: true, read: async () => ({form: now}), write: async () => { writes++; now = sent; if (lost) throw Object.assign(new Error('no answer'), {unknown: true}); return 1; }});
+  const error = await save(true).catch(e => e); assert.equal(error.unknown, true); assert.ok(!error.conflict); assert.deepEqual(await save(false), {result: 1}); assert.equal(writes, 2);
+});
+test('a kept policy keeps its default, its rules and their order', async () => {
+  const {adoptPolicy} = await import('../src/lib/orchestrator.js'), rules = [{pattern: 'bash', permission: 'deny'}, {pattern: 'b*', permission: 'allow'}], theirs = [{pattern: 'read', permission: 'allow'}];
+  for (const [mine, other] of [['legacy', 'last_match'], ['last_match', 'legacy']]) {
+    const saved = {default: 'deny', rules, order: mine}, raw = {default: 'allow', rules: theirs, order: other}, edited = {...saved, rules: [rules[1], rules[0]]};
+    assert.deepEqual(adoptPolicy(edited, saved, raw).policy, edited); assert.deepEqual(adoptPolicy({...saved, default: 'ask'}, saved, raw).policy, {...saved, default: 'ask'});
+    assert.deepEqual(adoptPolicy(saved, saved, raw).policy, raw);
+  }
+  // Without an order the rules decide it, as in the controller.
+  assert.equal(adoptPolicy({default: 'deny', rules, order: 'legacy'}, {default: 'deny', rules}, {default: 'deny', rules: theirs, order: 'last_match'}).policy.order, 'last_match');
+});

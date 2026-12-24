@@ -2,7 +2,7 @@
   import {registerDraft} from '../lib/unsaved.js';
   // The controller evaluates and enforces the rules. The preview below only mirrors its rule so the operator can see which rule would win.
   import EditConflict from './EditConflict.svelte';
-  import {conflictError, conflictRows, mergeEdit} from '../lib/editConflict.js';
+  import {conflictError} from '../lib/editConflict.js';
   import InfoNote from './InfoNote.svelte';
   import {onMount, tick, untrack} from 'svelte';
   import RulePicker from './RulePicker.svelte';
@@ -11,7 +11,7 @@
   import RoleNeed from './RoleNeed.svelte';
   import {api, put, enc} from '../lib/api.js';
   import {savedState} from '../lib/catalog.js';
-  import {PERMISSIONS, PERMISSION_FIELDS, permissionOrder, permissionSet, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet} from '../lib/orchestrator.js';
+  import {PERMISSIONS, PERMISSION_FIELDS, permissionOrder, permissionSet, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, adoptPolicy} from '../lib/orchestrator.js';
   const fieldNames = {path: 'Path', command: 'Command', host: 'Host', server: 'MCP server', name: 'MCP tool name', skill: 'Skill', agent: 'Subagent'};
   const examples = {path: 'src/**', command: 'git push*', host: '*.github.com', server: 'docs-*', name: 'search', skill: 'deploy-*', agent: 'reviewer'};
 
@@ -25,7 +25,9 @@
   let savedFlag = $state('unknown'), savedErr = $state(''), defSel = $state();
   let conflict = $state.raw(null), blockedSave = $state(''), reloadingDraft = $state(false);
   let probe = $state('');
-  const order = $derived(permissionOrder(rules, saved?.order));
+  // The order belongs to the rules in the form, not to the saved policy: a newer saved policy can have another order.
+  let ruleOrder = $state();
+  const order = $derived(permissionOrder(rules, ruleOrder));
   const draft = $derived({default: def, rules, order});
   const firstSave = $derived(savedFlag === 'unsaved');
   const dirty = $derived(!!saved && !sameSet(saved, draft));
@@ -47,16 +49,14 @@
   function usePolicy(raw) {
     const s = permissionSet(raw);
     basePolicy = policyKey(raw); conflict = null;
-    saved = s; def = s.default; rules = s.rules.map(r => ({...r}));
+    saved = s; showPolicy(s);
   }
-  // Another user or an agent changed the policy first. Keep the edited part and show that policy; the next save replaces it.
-  // The rules and their order are one part: rules from two policies are never mixed.
+  function showPolicy(set) { def = set.default; rules = set.rules.map(r => ({...r})); ruleOrder = set.order; }
+  // Another user or an agent changed the policy first. Keep an edited policy and show the newer one; the next save replaces it.
   function takeNewer(raw, flag) {
-    const now = permissionSet(raw), mine = permissionPayload(def, $state.snapshot(rules), order);
-    const merged = mergeEdit(mine, $state.snapshot(saved), now, [['rules', 'order']]);
+    const {policy, rows} = adoptPolicy(permissionPayload(def, $state.snapshot(rules), order), $state.snapshot(saved), raw);
     usePolicy(raw); savedFlag = flag;
-    def = merged.form.default; rules = merged.form.rules.map(r => ({...r}));
-    conflict = conflictRows(merged.changes, {default: 'Default', rules: 'Rules', order: 'Rule order'}, ({field, value}) => (field === 'rules' ? (value ?? []).map((r, i) => `${i + 1}. ${JSON.stringify(r)}`).join('\n') || 'No rules' : undefined));
+    showPolicy(policy); conflict = rows;
   }
   export async function reload(keepUntilRead = false) {
     const seq = ++request, path = policyPath;
@@ -87,7 +87,7 @@
   });
   $effect(() => { ondirty?.(dirty); });
   // In the agent dialog the dialog owns the question. Here, another agent or section asks before the edited rules are lost.
-  onMount(() => embedded ? undefined : registerDraft({scope: 'policy', get label() { return `tool policy of ${agent}`; }, dirty: () => dirty && !readOnly, discard: () => { def = saved.default; rules = saved.rules.map(r => ({...r})); }}));
+  onMount(() => embedded ? undefined : registerDraft({scope: 'policy', get label() { return `tool policy of ${agent}`; }, dirty: () => dirty && !readOnly, discard: () => showPolicy(saved)}));
 
   async function save() {
     if (!agent || !saved || adminNeed || ui.busy || reloadingDraft || problem || !(dirty || firstSave)) return;
@@ -124,6 +124,8 @@
     // Preserve the old exact/prefix priority when the first ordered rule is added.
     const priority = r => r.pattern?.endsWith('*') ? Array.from(r.pattern).length : Infinity;
     const prior = order === 'legacy' ? [...rules].reverse().sort((a, b) => priority(a) - priority(b)) : rules;
+    // The rules are now in last-match order, also when the new rule is removed again.
+    ruleOrder = 'last_match';
     rules = [...prior, {tool: '', permission: 'ask'}];
   }
   const dropRule = i => (rules = rules.filter((_, j) => j !== i));
