@@ -1078,10 +1078,11 @@ impl Controller {
         let mut card = String::new();
         let mut queued = std::collections::HashSet::new();
         let mut kept = Vec::new();
+        let mut settled = Vec::new();
         for (event_card, _, event) in self.forge.unrecorded_feed()? {
             // A refused event never waits.
             if event.not_on_allowlist {
-                self.forge.settle_feed_event(&event.id)?;
+                settled.push(event.id);
                 continue;
             }
             if event_card != card {
@@ -1116,10 +1117,10 @@ impl Controller {
                 self.forge
                     .add_feed_access(&event.id, &Access::unrecorded(&event))?;
             } else {
-                self.forge.settle_feed_event(&event.id)?;
+                settled.push(event.id);
             }
         }
-        Ok(())
+        self.forge.settle_feed_events(&settled)
     }
 
     /// A queued entry whose session ended. Review text goes to the next run

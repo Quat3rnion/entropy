@@ -144,6 +144,9 @@ same applies to all other text, and to a card that is Canceled or Archived. A
 notification tells you that no run read the text. Entropy does not give it to a
 later run, also when you reopen the card.
 
+Text that waits for the next run of a card is closed with the same notification
+when the card becomes Done, Canceled or Archived before a run reads it.
+
 ### First start after an upgrade
 
 After an upgrade from 0.5.2, also after a return to 0.5.2 and a second upgrade,

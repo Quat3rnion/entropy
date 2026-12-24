@@ -360,12 +360,19 @@ impl ForgeStore {
     /// Nothing of this event waits any more, and it never will again: a run
     /// read it, or it was closed.
     pub(crate) fn settle_feed_event(&self, event: &str) -> Result<()> {
+        self.settle_feed_events(&[event.to_owned()])
+    }
+
+    /// Settle these events in one transaction.
+    pub(crate) fn settle_feed_events(&self, events: &[String]) -> Result<()> {
         let mut db = self.lock()?;
         let tx = db.transaction().map_err(err)?;
-        tx.execute("DELETE FROM forge_access WHERE event=?1", [event])
-            .map_err(err)?;
-        tx.execute("UPDATE forge_activity SET settled=1 WHERE id=?1", [event])
-            .map_err(err)?;
+        for event in events {
+            tx.execute("DELETE FROM forge_access WHERE event=?1", [event])
+                .map_err(err)?;
+            tx.execute("UPDATE forge_activity SET settled=1 WHERE id=?1", [event])
+                .map_err(err)?;
+        }
         tx.commit().map_err(err)
     }
 
