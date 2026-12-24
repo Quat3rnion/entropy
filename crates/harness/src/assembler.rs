@@ -114,12 +114,12 @@ impl FeatureCandidate {
     ) -> Result<(Verification, Option<Output>), String> {
         let dir = scratch_root().join(format!("feature-{}", Uuid::new_v4()));
         let path = dir.to_str().ok_or("invalid verification path")?;
-        git(repo, &["worktree", "add", "--detach", path, &self.base])?;
+        add_checkout(repo, &dir, &self.base)?;
         let result = (|| {
             let base = outcome(check(&dir, regression_command).as_ref());
             // A check can generate files. Use a fresh tree for the candidate.
             git(repo, &["worktree", "remove", "--force", path])?;
-            git(repo, &["worktree", "add", "--detach", path, &self.base])?;
+            add_checkout(repo, &dir, &self.base)?;
             for (file, delta) in &self.files {
                 std::fs::write(dir.join(file), &delta.after).map_err(|err| err.to_string())?;
             }
@@ -363,6 +363,11 @@ fn baseline(repo: &DisposableRepo, base: &str, path: &str) -> Option<Revision> {
     git(repo, &["show", &format!("{base}:{path}")])
         .ok()
         .map(|bytes| revision_of(&bytes))
+}
+
+fn add_checkout(repo: &DisposableRepo, path: &std::path::Path, base: &str) -> Result<(), String> {
+    let git = || crate::execution::checkout_git(&repo.root).map_err(|error| error.to_string());
+    crate::execution::add_worktree(&repo.root, git, None, path, base)
 }
 
 fn git(repo: &DisposableRepo, args: &[&str]) -> Result<Vec<u8>, String> {

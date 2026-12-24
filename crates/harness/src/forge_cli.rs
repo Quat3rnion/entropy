@@ -938,7 +938,11 @@ fn fetch_publish_base(
         args.push("--no-write-fetch-head");
     }
     args.extend([source.as_str(), "refs/heads/base"]);
-    run("git", &args, call_timeout()).map_err(read_error)?;
+    // A fetch reads the list of worktrees.
+    crate::execution::worktree_turn(std::path::Path::new(repo), || {
+        run("git", &args, call_timeout())
+    })
+    .map_err(read_error)?;
     Ok(tip)
 }
 

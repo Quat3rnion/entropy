@@ -36,11 +36,17 @@ impl std::fmt::Display for GitViewError {
 impl std::error::Error for GitViewError {}
 
 fn run(directory: &Path, args: &[&str]) -> Result<String, GitViewError> {
-    let out = crate::execution::controller_git()
-        .args(args)
-        .current_dir(directory)
-        .output()
-        .map_err(|e| GitViewError::Git(e.to_string()))?;
+    let mut command = crate::execution::controller_git();
+    command.args(args).current_dir(directory);
+    // These read the list of worktrees.
+    let out = if matches!(args.first(), Some(&("branch" | "switch" | "for-each-ref")))
+        || args.contains(&"--all")
+    {
+        crate::execution::worktree_turn(directory, || command.output())
+    } else {
+        command.output()
+    }
+    .map_err(|e| GitViewError::Git(e.to_string()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if stderr.contains("not a git repository") {

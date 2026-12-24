@@ -263,7 +263,9 @@ fn fast_forward(
     if operation_in_progress(&top, &local)? {
         return Err("A rebase, merge, cherry-pick, revert or bisect is in progress.".into());
     }
-    let listed = run(&top, &["worktree", "list", "--porcelain", "-z"])?;
+    let listed = crate::execution::worktree_turn(&top, || {
+        run(&top, &["worktree", "list", "--porcelain", "-z"])
+    })?;
     let mut path = "";
     let mut holders = Vec::new();
     for field in listed.split('\0') {

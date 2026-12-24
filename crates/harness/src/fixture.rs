@@ -72,10 +72,13 @@ impl DisposableRepo {
         } else {
             crate::execution::controller_git()
         };
-        git.args(args)
-            .current_dir(&self.root)
-            .output()
-            .expect("run git")
+        git.args(args).current_dir(&self.root);
+        if args.first() == Some(&"worktree") {
+            crate::execution::worktree_turn(&self.root, || git.output())
+        } else {
+            git.output()
+        }
+        .expect("run git")
     }
 
     pub fn git_ok(&self, args: &[&str]) {

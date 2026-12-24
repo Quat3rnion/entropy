@@ -2090,11 +2090,14 @@ impl Controller {
 
     /// Run a Git command and return its output, or the reason of Git.
     fn worktree_git(directory: &Path, args: &[&str]) -> Result<String, String> {
-        let out = crate::execution::controller_git()
-            .args(args)
-            .current_dir(directory)
-            .output()
-            .map_err(|err| err.to_string())?;
+        let mut command = crate::execution::controller_git();
+        command.args(args).current_dir(directory);
+        let out = if args.first() == Some(&"worktree") {
+            crate::execution::worktree_turn(directory, || command.output())
+        } else {
+            command.output()
+        }
+        .map_err(|err| err.to_string())?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }

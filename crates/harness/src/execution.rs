@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use uuid::Uuid;
 
 mod snapshot;
@@ -81,22 +81,20 @@ impl WorktreeGuard {
         base: &str,
         local: bool,
     ) -> Result<Self, String> {
-        let mut command = checkout_git(main_repo).map_err(|e| e.to_string())?;
-        if local {
-            local_git_checkout(&mut command);
-        }
-        let out = command
-            .args(["worktree", "add", "--detach", "--"])
-            .arg(&root)
-            .arg(base)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!(
-                "Could not open a detached worktree: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
+        add_worktree(
+            main_repo,
+            || {
+                let mut command = checkout_git(main_repo).map_err(|e| e.to_string())?;
+                if local {
+                    local_git_checkout(&mut command);
+                }
+                Ok(command)
+            },
+            None,
+            &root,
+            base,
+        )
+        .map_err(|error| format!("Could not open a detached worktree: {error}"))?;
         Ok(Self {
             root,
             main_repo: main_repo.into(),
@@ -146,31 +144,111 @@ impl WorktreeGuard {
         } else {
             format!("entropy/{card}")
         };
-        let out = checkout_git(main_repo)
-            .map_err(|e| ClaimError::Io(format!("git worktree configuration: {e}")))?
-            .args([
-                "worktree",
-                "add",
-                "-b",
-                &branch,
-                "--",
-                root.to_str().unwrap(),
-                base,
-            ])
-            .output()
-            .map_err(|e| ClaimError::Io(format!("git worktree: {e}")))?;
-        if !out.status.success() {
-            return Err(ClaimError::Io(format!(
-                "git worktree add: {}",
-                String::from_utf8_lossy(&out.stderr)
-            )));
-        }
+        add_worktree(
+            main_repo,
+            || checkout_git(main_repo).map_err(|e| format!("git worktree configuration: {e}")),
+            Some(&branch),
+            &root,
+            base,
+        )
+        .map_err(|error| ClaimError::Io(format!("git worktree add: {error}")))?;
         Ok(Self {
             root,
             main_repo: main_repo.to_path_buf(),
             registered: true,
         })
     }
+}
+
+/// Run one Git command that reads or changes the list of worktrees of `repo`.
+/// Git has no lock for that list, so such a command fails when another one has
+/// written only a part of an entry. The turn is one for each repository in this
+/// process. `run` only runs Git: it must not take a turn or another lock.
+pub(crate) fn worktree_turn<T>(repo: &Path, run: impl FnOnce() -> T) -> T {
+    static TURNS: LazyLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> =
+        LazyLock::new(Default::default);
+    let key = common_git_dir(repo);
+    let turn: &Mutex<()> = TURNS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(key)
+        .or_insert_with(|| Box::leak(Box::default()));
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+    run()
+}
+
+/// The Git directory that all worktrees of a repository share.
+fn common_git_dir(repo: &Path) -> PathBuf {
+    let found = controller_git()
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(repo)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            repo.join(String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']))
+        });
+    let found = found.as_deref().unwrap_or(repo);
+    found.canonicalize().unwrap_or_else(|_| found.to_path_buf())
+}
+
+const ADD_TRIES: u64 = 10;
+
+/// Add a worktree of `repo` at `path` and `base`, on the new `branch` or
+/// detached. `git` gives a Git command with the checkout configuration. The turn
+/// covers the checkout of the files too: Git removes a half-made worktree only
+/// while its own `add` runs. The error is that of Git.
+pub(crate) fn add_worktree(
+    repo: &Path,
+    git: impl Fn() -> Result<Command, String>,
+    branch: Option<&str>,
+    path: &Path,
+    base: &str,
+) -> Result<(), String> {
+    let output = |command: &mut Command| command.output().map_err(|e| e.to_string());
+    let resolve = |name: &str| -> Result<Option<String>, String> {
+        let found = output(git()?.args(["rev-parse", "--verify", "--quiet", name]))?;
+        Ok(found
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&found.stdout).trim().to_string()))
+    };
+    let reference = branch.map(|branch| format!("refs/heads/{branch}"));
+    worktree_turn(repo, || {
+        for attempt in 1..=ADD_TRIES {
+            // Only a branch that this call makes can be removed again.
+            let made = match &reference {
+                Some(reference) if resolve(reference)?.is_none() => {
+                    resolve(&format!("{base}^{{commit}}"))?.map(|tip| (reference, tip))
+                }
+                _ => None,
+            };
+            let mut command = git()?;
+            command.args(["worktree", "add"]);
+            match branch {
+                Some(branch) => command.args(["-b", branch]),
+                None => command.arg("--detach"),
+            };
+            let added = output(command.arg("--").arg(path).arg(base))?;
+            if added.status.success() {
+                return Ok(());
+            }
+            let error = String::from_utf8_lossy(&added.stderr).into_owned();
+            // The half-written entry of another process. Git made the branch
+            // before it read the list.
+            if !(error.contains("failed to read") && error.contains("/commondir")) {
+                return Err(error);
+            }
+            if let Some((reference, tip)) = made {
+                output(git()?.args(["update-ref", "-d", reference, &tip]))?;
+            }
+            if attempt == ADD_TRIES {
+                return Err(error);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20 * attempt));
+        }
+        unreachable!("the last attempt returns")
+    })
 }
 
 /// Read actual local objects, never replacement history or lazy fetch.
@@ -204,10 +282,12 @@ impl Drop for WorktreeGuard {
             return;
         }
         if self.registered {
-            let _ = controller_git()
-                .args(["worktree", "remove", "--force", self.root.to_str().unwrap()])
-                .current_dir(&self.main_repo)
-                .output();
+            let _ = worktree_turn(&self.main_repo, || {
+                controller_git()
+                    .args(["worktree", "remove", "--force", self.root.to_str().unwrap()])
+                    .current_dir(&self.main_repo)
+                    .output()
+            });
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -1176,6 +1256,8 @@ mod hold_expiry_tests {
 
 #[cfg(test)]
 mod quarantine_tests;
+#[cfg(test)]
+mod worktree_turn_tests;
 
 #[cfg(test)]
 mod budget_tests {

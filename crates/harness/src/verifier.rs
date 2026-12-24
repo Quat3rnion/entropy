@@ -373,25 +373,15 @@ fn checkout(
     mode: GitMode,
 ) -> Result<PathBuf, String> {
     let path = crate::types::scratch_root().join(format!("{label}-{}", Uuid::new_v4()));
-    let output = mode
-        .command(&repo.root)?
-        .args([
-            "worktree",
-            "add",
-            "--detach",
-            path.to_str().unwrap(),
-            revision,
-        ])
-        .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(path)
-    } else {
-        Err(format!(
-            "create verifier checkout: {}",
-            output_tail(&String::from_utf8_lossy(&output.stderr))
-        ))
-    }
+    crate::execution::add_worktree(
+        &repo.root,
+        || mode.command(&repo.root),
+        None,
+        &path,
+        revision,
+    )
+    .map_err(|error| format!("create verifier checkout: {}", output_tail(&error)))?;
+    Ok(path)
 }
 
 /// Verify a card in two clean checkouts: the untouched base and the base plus
