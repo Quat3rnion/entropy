@@ -78,9 +78,12 @@ module.exports = suite('markdown', [
     const conflict = await response;
     assert.equal(conflict.request().postDataJSON().revision, original.revision);
     assert.match(await conflict.text(), /plan revision conflict/);
-    await page.getByText(/plan revision conflict/).first().waitFor();
+    // The form shows the newer text instead of the error and keeps the draft. Only the next press replaces the newer version.
+    const note = page.locator('[data-edit-conflict]'); await note.waitFor(); assert.match(await note.innerText(), /Other writer/);
     assert.equal((await read()).markdown, 'Other writer');
     assert.equal(await field.inputValue(), 'Local draft');
+    await page.getByRole('button', {name: 'Save plan'}).click(); await field.waitFor({state: 'detached'});
+    assert.equal((await read()).markdown, 'Local draft');
   }},
   {name: 'scope guard: Viewer can read notes but cannot edit', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'u-viewer', name: 'viewer', role: 'viewer'}}));
