@@ -76,14 +76,17 @@
   async function save() {
     if (saveNeed || problem || !dirty || saving || changing || testing) return; saveErr = ''; saved = null; saving = true;
     if (v.tokenVar !== f.tokenVar.trim()) invalidate();
+    const form = {...$state.snapshot(f), tokenVar: f.tokenVar.trim()}, path = `/projects/${enc(project)}/forge`;
     try {
-      const form = {...$state.snapshot(f), tokenVar: f.tokenVar.trim()}, path = `/projects/${enc(project)}/forge`;
       const done = await saveOver({what: 'GitLab settings', form, original: base, joined: [['gitlab', 'branch']], write: () => put(path, settingsPayload(form)),
         read: async () => { const row = await api(path); return {form: blankForm(row), row}; }});
       const r = done.result ?? done.stored.row;
       if (live) { await onsaved?.(); if (live) { saved = r; restart(r); editing = false; } }
     } catch (e) {
       if (live && e.newer) { f = e.newer.form; base = e.newer.original; conflict = conflictRows(e.newer.changes, FORGE_LABELS); await onsaved?.(); return; }
+      // The controller stores the settings before it tests the connection. The stored values are then the ones of this save, not of another user.
+      const now = await api(path).catch(() => null);
+      if (live && now && sameSettings(now, form)) base = blankForm(now);
       if (live) { invalidate(); saveErr = 'The controller did not confirm the settings. Check the saved values and test the connection again.'; await onsaved?.(); } }
     finally { if (live) saving = false; }
   }

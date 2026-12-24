@@ -119,6 +119,22 @@ module.exports = suite('cc-fixes', [
     assert.deepEqual(puts.at(-1), ['mode', {memory_mode: 'event_log'}]);
     await t.shot(`cc-profiles-general-${t.vpName}.png`); await noOverflow(t);
   }},
+  {name: 'General profile: a memory mode that was saved without an answer is not shown as the change of another user', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const path = `/api/projects/${t.data.projectId}/profiles`, puts = [];
+    const general = {archived: false, description: '', avatar: '', agent: null, skill_ids: [], secret_refs: [], schedules: [], id: 'general', name: 'general', memory_mode: 'classic', context_mode: 'compaction', turn_meter: false, permissions: {default: 'deny', rules: [], order: 'last_match'}};
+    await fake(t.page).route(['GET /api/projects/{project}/profiles'], r => json(r, {profiles: [general], schedules: []}), {url: `**${path}`});
+    await fake(t.page).route(['GET /api/projects/{project}/profiles/choices'], r => json(r, {agents: [], orchestrator: 'orchestrator', skills: [], secret_refs: []}), {url: `**${path}/choices`});
+    await fake(t.page).route(['PUT /api/projects/{project}/profiles/{profile}/event-memory/mode'], r => { general.memory_mode = r.request().postDataJSON().memory_mode; return r.abort('connectionreset'); }, {url: `**${path}/general/event-memory/mode`});
+    await fake(t.page).route(['PUT /api/projects/{project}/profiles/general/harness'], r => { const b = r.request().postDataJSON(); puts.push(b); Object.assign(general, b); return json(r, {context_mode: general.context_mode, turn_meter: general.turn_meter}); }, {url: `**${path}/general/harness`});
+    await cc(t, 'Profiles');
+    const form = t.page.getByRole('form', {name: 'General profile settings'}), confirm = form.getByRole('button', {name: 'Confirm: change the memory mode'}); await form.waitFor();
+    await form.getByLabel('Memory mode').selectOption('event_log'); await form.getByLabel('Context mode').selectOption('self_managed');
+    await form.getByRole('button', {name: 'Save general settings'}).click(); await confirm.click(); await t.page.getByText(/Result not known/).first().waitFor(); await t.page.waitForTimeout(500);
+    await form.getByRole('button', {name: 'Save general settings'}).click(); if (await confirm.isVisible()) await confirm.click();
+    for (let i = 0; i < 50 && !puts.length; i++) await t.page.waitForTimeout(100);
+    assert.equal(await form.locator('[data-edit-conflict]').count(), 0, 'the own save is shown as the change of another user');
+    assert.deepEqual(puts, [{context_mode: 'self_managed', turn_meter: false}]);
+  }},
   {name: 'CC-13, CC-14, CC-15: the environment form has a heading, hides Create while open, starts with a neutral hint, and shows the image size in units', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const base = `**/api/projects/${t.data.projectId}/environment`;
     await signedIn(t, 'admin');

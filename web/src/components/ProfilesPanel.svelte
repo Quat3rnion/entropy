@@ -164,7 +164,12 @@
       return;
     } finally { checking = false; }
     if (!current) { await load(); return; }
-    if (row.memory_mode && next.memory_mode !== row.memory_mode && !await write(() => put(modePath, {memory_mode: next.memory_mode}), 'Memory mode saved.', row.name)) return;
+    if (row.memory_mode && next.memory_mode !== row.memory_mode && !await write(() => put(modePath, {memory_mode: next.memory_mode}), 'Memory mode saved.', row.name)) {
+      // Without an answer, the first request can be complete. The stored mode is then the one of this save, not of another user.
+      const now = await read().catch(() => null);
+      if (now?.form.memory_mode === next.memory_mode) { generalBase = {...generalBase, memory_mode: next.memory_mode}; data.profiles = data.profiles.map(p => (p.id === 'general' ? now.row : p)); }
+      return;
+    }
     generalBase = {...generalBase, memory_mode: next.memory_mode};
     if (row.context_mode && (next.context_mode !== row.context_mode || next.turn_meter !== !!row.turn_meter))
       await write(() => put(harnessPath, {context_mode: next.context_mode, turn_meter: next.turn_meter}), 'Harness settings saved.', row.name);
