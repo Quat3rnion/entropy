@@ -59,7 +59,7 @@
 
   // The line under the field: what the value matches, or why it cannot say.
   const status = $derived.by(() => {
-    if (loadErr) return {tone: absent ? '' : 'bad', text: absent ? `This controller does not list its ${noun.replace('known ', '')}. You can still type a ${mode === 'exact' ? 'name' : 'pattern'}.` : `Could not load the ${noun.replace('known ', '')} list: ${loadErr.message}. You can still type a ${mode === 'exact' ? 'name' : 'pattern'}.`, retry: !absent};
+    if (loadErr) return {tone: absent ? '' : 'bad', text: absent ? `This controller does not list its ${noun.replace('known ', '')}. You can still type a ${mode === 'exact' ? 'name' : 'pattern'}.` : `Could not load the ${noun.replace('known ', '')} list: ${loadErr.message.replace(/\.$/, '')}. You can still type a ${mode === 'exact' ? 'name' : 'pattern'}.`, retry: !absent};
     if (loading) return {text: `Loading the ${noun.replace('known ', '')} list...`};
     if (multiple && !open && splitNames(q).some(v => !values.includes(v))) return {tone: 'warn', text: `"${q.trim()}" is not a chip yet. Save adds it; press Enter to add it now.`};
     if (multiple) {

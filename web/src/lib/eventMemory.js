@@ -7,8 +7,16 @@ export const eventPath = (project, profile) => profile
 
 // The controller masks credentials in the text of a fact, so the text of a complete save can differ from the sent text. Use it only after a write.
 export function storedFactText(stored, sent) {
-  const parts = stored.split(/\[redacted\]/i).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return parts.length > 1 && new RegExp(`^${parts.join('[\\s\\S]+')}$`).test(sent) ? sent : stored;
+  const parts = stored.split(/\[redacted\]/i), first = parts.shift(), last = parts.pop();
+  if (last === undefined || !sent.startsWith(first) || !sent.endsWith(last)) return stored;
+  // One forward scan. Each mask stands for one character or more.
+  let end = first.length;
+  for (const part of parts) {
+    const at = sent.indexOf(part, end + 1);
+    if (at < 0) return stored;
+    end = at + part.length;
+  }
+  return sent.length - last.length > end ? sent : stored;
 }
 /** A fact form as the controller stores it: the citations are sorted. */
 export const factNormal = form => ({text: form.text.trim(), citations: [...form.citations].sort((a, b) => a - b)});

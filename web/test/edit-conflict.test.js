@@ -127,3 +127,15 @@ test('a kept policy keeps its default, its rules and their order', async () => {
   // Without an order the rules decide it, as in the controller.
   assert.equal(adoptPolicy({default: 'deny', rules, order: 'legacy'}, {default: 'deny', rules}, {default: 'deny', rules: theirs, order: 'last_match'}).policy.order, 'last_match');
 });
+
+test('a key that was typed and then abandoned is not part of a provider save', async () => {
+  const {providerNormal} = await import('../src/lib/management.js'), joined = [['auth', 'apiKey', 'envVar', 'filePath']];
+  const original = {name: 'a', model: 'm', endpoint: 'http://x', auth: 'keep', apiKey: '', envVar: '', filePath: ''}, form = {...original, name: 'b', apiKey: 'abandoned'}; let now = original;
+  const save = (f, write) => conflicts.saveOver({what: 'provider', form: f, original, joined, normal: providerNormal, read: async () => ({form: now}), write});
+  assert.ok((await save(form, async () => { now = {...original, name: 'b'}; throw Object.assign(new Error('no answer'), {unknown: true}); })).stored);
+  // Another user changed the credential: the form takes it and does not keep the abandoned key.
+  now = {...original, auth: 'env', envVar: 'KEY'}; const error = await save(form, async () => assert.fail('wrote over the newer record')).catch(e => e);
+  assert.deepEqual(error.newer.form, {...now, name: 'b'}); assert.deepEqual(error.newer.changes.map(c => [c.field, c.kept]), [['auth', false], ['envVar', false]]);
+  // A selected key still counts.
+  const replaced = await save({...form, auth: 'inline'}, async () => 1).catch(e => e); assert.equal(replaced.newer.form.apiKey, 'abandoned');
+});

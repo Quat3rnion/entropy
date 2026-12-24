@@ -254,5 +254,29 @@ module.exports = suite('record-conflicts', [
     await fake(t).route([op], r => { const b = r.request().postDataJSON(); st.writes.push(b); st.row = name === 'plugin configuration' ? {...st.row, config: b.config} : {...st.row, ...b}; store(st); return r.abort('connectionreset'); });
     const o = await f.open(t); await o.field.waitFor(); await type(o); await o.save.click(); for (let i = 0; i < 50 && !st.writes.length; i++) await t.page.waitForTimeout(100); await t.page.waitForTimeout(400);
     assert.equal(st.writes.length, 1); assert.equal(await t.page.locator('[data-edit-conflict]').count(), 0, 'a complete save is shown as not saved'); assert.equal(await t.page.locator('.fail-banner').count(), 0);
-  }}))
+  }})),
+  // The list of the page still has the record that another user deleted. The first press says so, the next one makes the record.
+  ...[['model route', 'edit'], ['model route', 'new'], ['price override', 'edit'], ['price override', 'new'], ['ACP registration', 'edit']].map(([name, how]) => ({...spec, name: `${name} (${how} form): after "was deleted" the next press creates it`, fn: async t => {
+    const f = FORMS.find(x => x.name === name), st = {writes: [], gone: false, put(r) { st.writes.push(r.request().postDataJSON()); st.gone = false; }}; await H.agentAuth(t, 'admin'); await f.mock(t, st);
+    const list = () => (st.gone ? [] : [st.row]);
+    if (name === 'model route') await fake(t).route(['GET /api/model-routes'], r => json(r, list()));
+    if (name === 'price override') await fake(t).route(['GET /api/pricing'], r => json(r, {fetched_at: at, last_error: null, providers_known: 1, models_known: 1, overrides: list()}));
+    if (name === 'ACP registration') await fake(t).route(['GET /api/acp/agents'], r => json(r, list()));
+    const {scope, field, save} = await f.open(t); let press = save;
+    if (how === 'new' && name === 'model route') {
+      await button(scope, 'Cancel').click(); await button(t.page, 'Add model route').click(); await H.pick(t, 'Agent this route is for', /Card worker/); await H.pick(t, 'Primary provider', /Main/); await scope.locator('[data-replace]').waitFor();
+    } else if (how === 'new') {
+      await button(scope, 'Cancel').click(); await t.page.locator('#pr-add').click(); await H.pick(t, 'Override provider', /Main/); await H.pick(t, 'Override model', /big/); await field.fill('7'); await scope.locator('input[data-price=output]').fill('8');
+    } else if (f.click) await field.click(); else await field.fill(f.typed ?? TYPED);
+    if (name === 'model route') press = scope.locator('button.primary');
+    st.gone = true; await press.click(); const said = scope.getByText(/was deleted after you opened it/); await said.first().waitFor(); assert.deepEqual(st.writes, []);
+    if (name === 'model route') { await scope.getByRole('button', {name: 'Save route'}).waitFor(); await show(said.first()); await noOverflow(t); await t.shot(`route-deleted-${how}-${t.vpName}.png`); }
+    await press.press('Enter'); for (let i = 0; i < 30 && !st.writes.length; i++) await t.page.waitForTimeout(100); assert.equal(st.writes.length, 1, 'the next press did not create the record');
+    await said.first().waitFor({state: 'detached', timeout: 5000}); if (name === 'model route') assert.equal(st.writes[0].key, 'worker');
+  }})),
+  {...spec, name: 'environment: an edited source keeps its own base when another user changed the base', viewports: ['desktop'], fn: async t => {
+    const f = FORMS.find(x => x.name === 'environment'), st = {writes: [], put(r) { st.writes.push(r.request().postDataJSON()); st.row = {...st.row, ...st.writes.at(-1)}; }}; await H.agentAuth(t, 'admin'); await f.mock(t, st); st.row.image = 'alpine';
+    const {scope, field, save} = await f.open(t); await field.waitFor(); await scope.locator('form select').first().selectOption('dockerfile'); st.row = {...st.row, image: 'debian'}; await save.click(); await scope.locator('[data-edit-conflict]').waitFor();
+    assert.deepEqual([await scope.locator('form select').first().inputValue(), await scope.getByLabel('Dockerfile path').inputValue()], ['dockerfile', 'alpine'], 'the form mixes two bases');
+  }}
 ]);

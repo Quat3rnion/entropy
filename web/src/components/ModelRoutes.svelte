@@ -91,8 +91,8 @@
       }});
     } catch (e) {
       if (e.newer) { routes = e.newer.list; ed = {key}; original = JSON.stringify(e.newer.original); f = e.newer.form; conflict = conflictRows(e.newer.changes, ROUTE_LABELS, routeText); }
-      // The next press makes the route again, and the form says so.
-      else if (e.gone) { ed = {key: ''}; replaced = null; original = JSON.stringify(blankRoute()); conflict = null; await loadRoutes(); }
+      // The next press makes the route again, and the form says so. The list comes first: `replaced` is read from it when `ed` changes.
+      else if (e.gone) { const form = ed; await loadRoutes(); if (ed === form) { ed = {key: ''}; replaced = null; original = JSON.stringify(blankRoute()); conflict = null; } }
       throw e;
     }
     close(); await loadRoutes(); return key;

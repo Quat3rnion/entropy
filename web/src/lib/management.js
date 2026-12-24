@@ -77,8 +77,9 @@ export function presetDefaults(p, current = {}) {
   return {name: current.name?.trim() ? current.name : p.name, kind: local ? 'local' : 'hosted', endpoint: p.base_url || current.endpoint || '',
     auth: presetIsOAuth(p.auth) ? 'none' : local ? 'none' : p.auth === 'service_account' ? 'file' : 'inline'};
 }
-/** A provider form as the controller stores it. The name and the path of a reference count only for that kind of credential. */
-export const providerNormal = f => ({...f, name: f.name.trim(), model: (f.model ?? '').trim(), endpoint: f.endpoint.trim(), envVar: f.auth === 'env' ? f.envVar.trim() : '', filePath: f.auth === 'file' ? f.filePath.trim() : ''});
+/** A provider form as the controller stores it. The key, the variable and the path count only for the kind of credential that is selected. */
+export const providerNormal = f => ({...f, name: f.name.trim(), model: (f.model ?? '').trim(), endpoint: f.endpoint.trim(), apiKey: f.auth === 'inline' ? f.apiKey : '',
+  envVar: f.auth === 'env' ? f.envVar.trim() : '', filePath: f.auth === 'file' ? f.filePath.trim() : ''});
 // GET /api/providers/:id/auth -> label and tone. Anything not reported stays "unknown", never "ok".
 export function authInfo(s) {
   switch (s?.status) {
