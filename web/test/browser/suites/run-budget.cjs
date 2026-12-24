@@ -36,19 +36,22 @@ async function openCard(t, {role = 'operator', execution = {}, ignore = false} =
   await fake.route('GET /api/auth/state', r => json(r, {
     required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role},
   }));
-  const row = {card_id: card.id, revision: 3, ...execution};
+  const row = {card_id: card.id, revision: 3, ...execution}, lost = {mode: ''};
   await fake.route(['GET /api/cards/{card}/execution', 'PUT /api/cards/{card}/execution'], r => {
     if (r.request().method() === 'PUT') {
       const body = r.request().postDataJSON();
       writes.push(body);
+      if (lost.mode === 'before') return r.abort('connectionreset');
+      if (body.revision !== row.revision) return json(r, {error: 'override error: stale override revision'}, 400);
       if (!ignore) Object.assign(row, body, {revision: row.revision + 1});
+      if (lost.mode) return r.abort('connectionreset');
     }
     return json(r, row);
   });
   await t.open();
   await t.openDrawer(card.title);
   await t.advancedOptions();
-  return {writes, mode: t.page.getByRole('combobox', {name: 'Card run budget'}), save: t.page.getByRole('button', {name: 'Save card run budget'})};
+  return {writes, row, lost, mode: t.page.getByRole('combobox', {name: 'Card run budget'}), save: t.page.getByRole('button', {name: 'Save card run budget'})};
 }
 
 module.exports = suite('run-budget', [
@@ -133,6 +136,44 @@ module.exports = suite('run-budget', [
     await t.page.locator('[data-override-save]').click();
     await t.page.locator('[data-override-form]').getByText('Saved.', {exact: true}).waitFor();
     assert.deepEqual(writes[3], {...other, worktree: true, revision: 6, unlimited_run_budget: null});
+  }},
+  {name: 'card settings: after another save each form keeps its choices, names what changed and saves on the next press', needs: ['cards'], viewports: ['desktop', 'mobile'], allowResourceErrors: true, fn: async t => {
+    const {writes, row, mode, save} = await openCard(t, {execution: {worktree: false, base_branch: null, plan_mode: null, unlimited_run_budget: null}});
+    const show = el => el.evaluate(e => e.scrollIntoView({block: 'center', behavior: 'instant'})), flat = async () => assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    const conflict = async (form, field, value, kept) => {
+      const note = form.locator('[data-edit-conflict]'); await note.waitFor({timeout: 5000}); const newer = note.locator(`[data-newer-field="${field}"]`);
+      assert.equal(await newer.locator('pre').innerText(), value); assert.equal(await newer.getAttribute('data-kept'), String(kept)); assert.equal(await t.page.locator('.fail-banner').count(), 0, 'a second message is above the conflict');
+      assert.equal(await form.locator('[role=alert]').count(), 0); assert.ok(await note.evaluate(e => e === document.activeElement)); await show(note); await flat(); return note;
+    };
+    // The run budget form: the worktree form saved first.
+    const budget = t.page.getByRole('form', {name: 'Card run budget'}); await mode.selectOption('on'); Object.assign(row, {worktree: true, base_branch: 'main', revision: 4}); await save.click();
+    const first = await conflict(budget, 'Run in the worktree', 'on', false); await t.shot(`card-budget-newer-${t.vpName}.png`);
+    assert.equal(writes.length, 1, 'one press sent more than one save'); assert.equal(row.unlimited_run_budget, null); assert.equal(await mode.inputValue(), 'on');
+    await save.click(); await budget.getByText('Saved', {exact: true}).waitFor(); assert.equal(await first.count(), 0);
+    assert.deepEqual([writes[1].revision, writes[1].unlimited_run_budget, writes[1].worktree, writes[1].base_branch], [4, true, true, 'main']);
+    // The run settings form: the budget form and another user saved first. A field that both changed keeps the choice of the user.
+    await t.inspect('Workspace'); const form = t.page.locator('[data-override-form]'), use = form.locator('[data-override-worktree]'), plan = form.getByLabel('Plan mode'), saveRun = form.locator('[data-override-save]');
+    await use.waitFor(); assert.ok(await use.isChecked()); await use.uncheck(); if (await plan.count()) await plan.selectOption('on');
+    Object.assign(row, {unlimited_run_budget: false, base_branch: 'release', plan_mode: false, revision: 9}); await saveRun.click();
+    const second = await conflict(form, 'Card run budget', 'Use saved limits', false); await t.shot(`run-settings-newer-${t.vpName}.png`);
+    if (await plan.count()) assert.equal(await second.locator('[data-newer-field="Plan mode"]').getAttribute('data-kept'), 'true');
+    assert.equal(writes.length, 3); assert.ok(!await use.isChecked(), 'the choice was lost');
+    await saveRun.press('Enter'); await form.getByText('Saved.', {exact: true}).waitFor(); assert.equal(await second.count(), 0);
+    assert.deepEqual([writes[3].revision, writes[3].worktree, writes[3].base_branch, writes[3].unlimited_run_budget], [9, false, 'release', false]);
+    // "Use the newer version" asks, then takes the stored values.
+    await use.check(); Object.assign(row, {base_branch: 'main', revision: 20}); await saveRun.click(); await second.waitFor(); t.page.once('dialog', d => d.accept());
+    await second.getByRole('button', {name: 'Use the newer version'}).press('Enter'); await second.waitFor({state: 'detached'}); assert.ok(!await use.isChecked()); assert.ok(await saveRun.isDisabled()); assert.equal(writes.length, 5);
+  }},
+  {name: 'card settings: a save without an answer is compared with the stored settings', needs: ['cards'], viewports: ['desktop', 'mobile'], allowResourceErrors: true, fn: async t => {
+    const {writes, row, lost, mode, save} = await openCard(t, {execution: {worktree: false, base_branch: null, unlimited_run_budget: null}}), budget = t.page.getByRole('form', {name: 'Card run budget'});
+    // It did not arrive: the choice stays and the next press saves it.
+    await mode.selectOption('on'); lost.mode = 'before'; await save.click(); const banner = t.page.locator('.fail-banner'); await banner.waitFor(); assert.match(await banner.innerText(), /^Result not known\./);
+    assert.equal(await mode.inputValue(), 'on'); lost.mode = ''; await save.click(); await budget.getByText('Saved', {exact: true}).waitFor(); assert.equal(writes.length, 2);
+    // It did arrive: the edit is complete, and nothing is sent again.
+    await t.inspect('Workspace'); const form = t.page.locator('[data-override-form]'), use = form.locator('[data-override-worktree]'); await use.waitFor(); await use.check(); lost.mode = 'after'; await form.locator('[data-override-save]').click();
+    await form.getByText('Saved.', {exact: true}).waitFor(); assert.equal(writes.length, 3); assert.equal(row.worktree, true); assert.equal(row.unlimited_run_budget, true);
+    await use.uncheck(); lost.mode = 'before'; await form.locator('[data-override-save]').click(); const error = form.locator('[data-override-save-error]'); await error.waitFor(); assert.match(await error.innerText(), /^Result not known\. /); assert.ok(!await use.isChecked());
+    await error.evaluate(e => e.scrollIntoView({block: 'center', behavior: 'instant'})); await t.shot(`run-settings-unknown-${t.vpName}.png`);
   }},
   {name: 'unlimited project runs keep saved limits for later', needs: ['project'], viewports: ['desktop', 'mobile'], fn: async t => {
     const {region, turns, minutes, cost, save, writes} = await openSettings(t, {settings: {

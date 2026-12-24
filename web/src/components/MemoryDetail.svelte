@@ -8,6 +8,7 @@
   import MemoryDeleted from './MemoryDeleted.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, put, del, enc} from '../lib/api.js';
+  import {conflictError} from '../lib/editConflict.js';
   import {relTime, clock, redactText, shortId} from '../lib/format.js';
   import {LINK_INFO, linkLabel, scopeLabel, entryOptions, linkKindOptions, blankLink, linkProblem, linkPayload, existingLink, percent, statusTone, entryText} from '../lib/memory.js';
 
@@ -36,18 +37,20 @@
   const unlink = l => run(() => post('/memory/links/remove', {from: l.from, to: l.to, kind: l.kind}), 'Link removed.', e.title);
   // A status change writes the whole entry, so it names the version that is on the screen. A newer version is shown instead of overwritten.
   async function setStatus(status, by) {
-    actionErr = ''; const was = e, target = id; let stale = false;
+    actionErr = ''; const was = e, target = id; let stale = false, held = '';
     const done = {active: `Memory ${was.title} is active again.`, superseded: `Memory ${was.title} marked superseded.`, retracted: `Memory ${was.title} retracted.`};
     const ok = await submit(async () => {
       try { return await put(`/memory/entries/${enc(target)}`, {...$state.snapshot(was), status, superseded_by: by, expected_updated_at: was.updated_at}); }
       catch (x) {
-        if (x.status === 404) { if (id === target) gone = was; throw new Error('This entry was deleted after you opened it. Nothing was changed.', {cause: x}); }
-        if (x.status === 409) { stale = true; throw new Error('This entry changed after you opened it, so nothing was changed. The newer version is shown. Check it, then try again.', {cause: x}); }
+        if (x.status === 404) { if (id === target) gone = was; throw conflictError('This entry was deleted after you opened it. Nothing was changed.', x); }
+        if (x.status === 409) { stale = true; held = 'This entry changed after you opened it, so nothing was changed. The newer version is shown. Check it, then try again.'; throw conflictError(held, x); }
+        // Without an answer, show what the controller has now.
+        stale = x.unknown === true;
         throw x;
       }
     }, done[status], was.title);
     if (id !== target) return;
-    if (!ok) actionErr = ui.failure;
+    if (!ok) actionErr = held || ui.failure;
     if (ok || stale) await load();
     if (ok || stale || gone) onchanged?.();
   }

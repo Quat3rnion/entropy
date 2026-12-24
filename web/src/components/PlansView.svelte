@@ -18,7 +18,8 @@
   import GraphView from './GraphView.svelte';
   import {onMount, tick} from 'svelte';
   import {ui, need, submit, isBusy, cardChoices} from '../lib/store.svelte.js';
-  import {api, post, enc} from '../lib/api.js';
+  import {conflictError} from '../lib/editConflict.js';
+  import {api, post, enc, outcomeUnknown} from '../lib/api.js';
   import {polledRead} from '../lib/poll.js';
   import {redactText, shortId, relTime, clock} from '../lib/format.js';
   import {openPlanList, takePlanListFocus} from '../lib/planLists.js';
@@ -157,7 +158,7 @@
       if (!typed) draftMd = fresh.markdown;
       await tick(); conflictNote?.focus();
     }
-    throw new Error(fresh ? message : message.replace(/;[^;]*$/, '; the newer version could not be read. Try again.'), {cause});
+    throw conflictError(fresh ? message : message.replace(/;[^;]*$/, '; the newer version could not be read. Try again.'), cause);
   }
 
   // 1.06: scoped keys. Every write on one plan holds `plan:<id>`, so a second draft, edit, decision or generation on that plan
@@ -212,7 +213,8 @@
     if (!ok) { error = failure; await load(); if (scope === origin) await focusHeading().catch(() => {}); return; }
     // The plan exists and stays in Drafting with the failed run recorded as provenance.
     const draft = await draftPlan(created.id, created.title, origin,
-      e => `Plan "${created.title}" was created, but the draft did not complete: ${e.message} It stays in Drafting with the failed run recorded.`);
+      e => (outcomeUnknown(e) ? `Plan "${created.title}" was created, but the result of the draft is not known: ${e.message}`
+        : `Plan "${created.title}" was created, but the draft did not complete: ${e.message} It stays in Drafting with the failed run recorded.`));
     if (scope !== origin || selPlan !== created.id) return;
     if (draft.ok) error = '';
     else { error = draft.failure; await load(); if (scope === origin) await focusHeading().catch(() => {}); }
@@ -253,7 +255,13 @@
         return updated;
       } catch (e) {
         failure = e.message;
-        if (scope === origin && isConflict(e)) await loseRace(current.id, 'The plan changed while you edited it. Your edit was not saved; the server copy is shown.', e).catch(err => { failure = err.message; throw err; });
+        if (scope === origin && e.unknown) {
+          // The save can be complete, and another user can have saved meanwhile. Read the plan before the next press.
+          const now = await api(`/plans/${enc(current.id)}`).catch(() => null);
+          if (scope !== origin || selPlan !== current.id || !now || now.revision === editRevision) throw e;
+          if (now.markdown === draftMd) { adopt(now); editing = conflict = false; error = ''; await focusHeading(); return now; }
+        }
+        if (scope === origin && (isConflict(e) || e.unknown)) await loseRace(current.id, 'The plan changed while you edited it. Your edit was not saved; the server copy is shown.', e).catch(err => { failure = err.message; throw err; });
         throw e;
       }
     }, 'Plan saved.', current.title, {key: planKey(current.id), label: `Saving plan ${current.title}`});
@@ -326,7 +334,7 @@
           if (fresh) adopt(fresh);
           clearGraph();
           failure = 'The controller refused generation: this plan is no longer the one the preview reviewed. The current plan is shown; preview the card graph again before generating.';
-          throw new Error(failure, {cause: e});
+          throw conflictError(failure, e);
         }
         failure = e.message;
         throw e;

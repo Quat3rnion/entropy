@@ -1,20 +1,29 @@
 <script>
-  import {onMount} from 'svelte';
+  import {onMount, untrack} from 'svelte';
   import {registerDraft} from '../lib/unsaved.js';
   import {takeFailure} from '../lib/inlineFailure.js';
   // Capabilities of one provider: the "capability:<key>" markers in its models list (PUT /api/providers/:id with the whole record).
   // A marking is a credential grant: any agent may then call the capability tool, and the call runs with THIS provider's credential.
   import {ui, submit, need} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
-  import {put, enc} from '../lib/api.js';
+  import {api, put, enc} from '../lib/api.js';
   import {supportedCaps, markedKeys, capabilityPayload, sameKeys, capabilityEffect, CAPABILITIES, capProtocol} from '../lib/capabilities.js';
   import {protocolLabel} from '../lib/routing.js';
   let {provider, auth = null, onsaved} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   const supported = $derived(supportedCaps(provider));
   const saved = $derived(markedKeys(provider.models));
-  let keys = $state([]), err = $state(''), forId = '', forSaved = '';
-  $effect(() => { const s = saved.join(','); if (provider.id !== forId || s !== forSaved) { forId = provider.id; forSaved = s; keys = [...saved]; err = ''; } });
+  let keys = $state([]), err = $state(''), forId = '', base = $state.raw([]);
+  // The marks that the user changed stay when the stored marks change; the others follow.
+  const merge = now => CAPABILITIES.map(c => c.key).filter(k => (keys.includes(k) !== base.includes(k) ? keys : now).includes(k));
+  $effect(() => {
+    const id = provider.id, now = saved;
+    untrack(() => {
+      if (id === forId && sameKeys(now, base)) return;
+      keys = id === forId ? merge(now) : [...now]; if (id !== forId) err = '';
+      forId = id; base = [...now];
+    });
+  });
   const dirty = $derived(!sameKeys(keys, saved));
   onMount(() => registerDraft({scope: 'view', get label() { return `capabilities of ${provider.name}`; }, dirty: () => dirty, discard: () => { keys = [...saved]; }}));
   const effect = $derived(capabilityEffect(provider, saved, auth));
@@ -24,7 +33,12 @@
   async function save() {
     if (putNeed || ui.busy || !dirty) return;
     err = '';
-    const ok = await submit(async () => { const r = await put(`/providers/${enc(provider.id)}`, capabilityPayload(provider, keys)); await onsaved?.(); return r; }, `Capabilities of ${provider.name} saved.`, provider.name);
+    const ok = await submit(async () => {
+      // The save sends the whole provider, so the other fields and marks come from the stored one.
+      const id = provider.id, row = (await api('/providers')).find(p => p.id === id);
+      if (!row) throw new Error('This provider was removed. Nothing was changed.');
+      const r = await put(`/providers/${enc(id)}`, capabilityPayload(row, merge(markedKeys(row.models)))); await onsaved?.(); return r;
+    }, `Capabilities of ${provider.name} saved.`, provider.name);
     if (!ok) err = takeFailure();
   }
 </script>

@@ -93,4 +93,29 @@ module.exports = suite('unknown-results', [
     store = true; await f.getByRole('button', {name: 'Save configuration'}).click(); const found = f.locator('[data-config-found]'); await found.waitFor(); assert.equal(await err.count(), 0); assert.equal(await box.inputValue(), text); assert.equal(puts.length, 2);
     await show(found); await noOverflow(t); await t.shot(`unknown-config-found-${t.vpName}.png`);
   }},
+  {...spec, name: 'Providers: a test and a model refresh without an answer do not say that they failed', fn: async t => {
+    let posts = 0, refuse = false;
+    await H.agentAuth(t, 'admin'); H.fakeAgents(t);
+    await fake(t).route(['GET /api/providers'], r => json(r, [{id: 'prv-52c', name: 'Main', kind: 'local', protocol: 'openai', model: 'big', endpoint: 'http://127.0.0.1:9/v1', auth: {type: 'none'}, models: ['big'], enabled: true}]));
+    await fake(t).json('GET /api/providers/{id}/auth', {status: 'not_required'});
+    await fake(t).json('GET /api/model-routes', [{key: 'worker', project_id: null, primary: {provider_id: 'prv-52c', model: 'big'}, fallbacks: []}]);
+    await fake(t).route(['POST /api/providers/{id}/test', 'POST /api/providers/{id}/models/refresh'], r => { posts++; return refuse ? json(r, {error: 'the endpoint is not allowed'}, 400) : r.abort('connectionreset'); });
+    await cc(t, 'Providers'); const card = t.page.locator('[data-provider="prv-52c"]'), test = card.getByRole('button', {name: 'Test provider Main'}), again = card.getByRole('button', {name: 'Refresh the models of Main'});
+    await test.click(); await unknown(t, card.locator('[data-test-failed]'), 'unknown-provider-test'); await again.click(); await unknown(t, card.locator('[data-refresh-error]'), 'unknown-provider-refresh');
+    assert.doesNotMatch(await card.innerText(), /failed|could not/i); assert.equal(posts, 2);
+    refuse = true; await test.click(); await card.locator('[data-test-failed]').filter({hasText: 'Test failed. the endpoint is not allowed'}).waitFor();
+    // The same refresh in the form of a model route.
+    refuse = false; await cc(t, 'Agents'); await t.page.getByRole('button', {name: 'Edit the route for worker'}).click(); const form = t.page.locator('#mr-form'), note = form.locator('[data-refresh-note]');
+    await form.getByRole('button', {name: 'Refresh the models of Main'}).click(); await unknown(t, note, 'unknown-route-refresh'); assert.doesNotMatch(await note.innerText(), /failed/i);
+  }},
+  {...spec, name: 'an MCP connection test without an answer does not say that it failed', fn: async t => {
+    await fake(t).json('GET /api/mcp', [{id: 'ext-1', kind: 'mcp', name: 'Server 1', source: 'manual', scope: 'user', status: 'enabled', trusted: true, note: 'ok', installed_at: at, config: {command: 'npx', args: ['x'], env_names: [], tools: [], access: {}}}]);
+    await fake(t).route(['POST /api/mcp/{id}/connect'], r => r.abort('connectionreset'));
+    await t.open({view: 'mcp'}); await t.page.locator('[data-connect]').click(); const note = t.page.locator('[data-connect-error]'); await unknown(t, note, 'unknown-connect'); assert.doesNotMatch(await note.innerText(), /failed/i);
+  }},
+  {...spec, name: 'a chat message that only a proxy answered is not shown as refused', viewports: ['desktop'], fn: async t => {
+    await t.page.addInitScript(() => { const real = window.fetch.bind(window); window.fetch = (url, o) => (String(url).endsWith('/api/chat/stream') ? Promise.resolve(new Response('<h1>Bad gateway</h1>', {status: 502})) : real(url, o)); });
+    H.fakeChat(t); await chatOpen(t); await composer(t).fill('go'); await t.page.keyboard.press('Enter');
+    await conv(t).locator('[data-chat-unknown]').waitFor({timeout: 5000}); assert.equal(await conv(t).locator('[data-chat-error]').count(), 0); await t.shot('unknown-chat-proxy.png');
+  }},
 ]);

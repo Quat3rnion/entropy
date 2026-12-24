@@ -394,3 +394,11 @@ checks Steer, Queue and Stop at 360x570 during a followed run. All answers are m
 
 `suites/unknown-results.cjs` ends a write without an answer (mocked) in the interaction cards, interface blocks, chat approvals, Stop, Tool permissions
 and the configuration editor. Each view must say "Result not known", read the state again, keep the input and send nothing again.
+It also covers the provider test, the model refresh, an MCP connection test and a chat message that only a proxy answered.
+
+## A record that changed while a form was open
+
+`suites/record-conflicts.cjs` opens each form that sends a complete stored record or its version, changes the stored record, and presses Save.
+The first press writes nothing over the newer record, keeps the typed value and names what changed; the next press saves both. It also checks
+that no "Request failed." message is above the note. Add a row to `FORMS` for a new form of this kind. The card run settings and the card run
+budget share one record and are in `suites/run-budget.cjs`. The logic is `saveOver()` in `src/lib/editConflict.js` (`test/edit-conflict.test.js`).

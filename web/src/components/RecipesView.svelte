@@ -6,6 +6,8 @@
   import {initialParameters, parameterInput, parameterOptions, RECIPE_TEMPLATE, RECIPE_DOC_URL} from '../lib/recipes.js';
   import {redactText} from '../lib/format.js';
   import {localAndUtc, intervalExample} from '../lib/scheduleTime.js';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -17,7 +19,7 @@
   let list = $state(null), error = $state(''), absent = $state(false), schedules = $state(null), scheduleError = $state('');
   let name = $state(''), detail = $state(null), detailError = $state(''), refs = $state(null), refsError = $state('');
   let fields = $state({}), source = $state(''), editor = $state(''), editorResult = $state('');
-  let actionError = $state(''), result = $state(null), interval = $state(3600);
+  let conflict = $state.raw(null), actionError = $state(''), result = $state(null), interval = $state(3600);
   let listToken = 0, detailToken = 0;
   const schema = $derived(detail?.recipe.parameters ?? {});
   import {pageSummary} from '../lib/pageSummary.svelte.js';
@@ -86,7 +88,7 @@
     let failure = 'This recipe already has an action in progress. Wait for it to finish.';
     const done = await submit(async () => {
       failure = '';
-      try { return await operation(); } catch (e) { failure = e.message; throw e; }
+      try { return await operation(); } catch (e) { failure = e.conflict ? '' : e.message; throw e; }
     }, message, id || 'Recipes', {key, label});
     if (!done && base === path && id === name) actionError = failure;
     return done;
@@ -121,15 +123,27 @@
   }
   function edit(mode) {
     if (!allowDiscard(recipeDraft)) return;
-    editor = mode; editorResult = ''; actionError = '';
+    editor = mode; conflict = null; editorResult = ''; actionError = '';
     source = mode === 'new' ? RECIPE_TEMPLATE : detail.source;
   }
+  // The save sends the whole recipe without a version, so it is compared with the stored one first.
+  async function putRecipe(base, id, payload) {
+    try {
+      const done = await saveOver({what: 'recipe', form: payload, original: {source: detail.source}, write: () => put(`${base}/${enc(id)}`, payload),
+        read: async () => { const row = await api(`${base}/${enc(id)}`).catch(e => { if (e.status === 404) return null; throw e; }); return row && {form: {source: row.source}, row}; }});
+      return done.result ?? done.stored.row;
+    } catch (e) {
+      if (e.newer && base === path && name === id && editor === 'edit') { detail = e.newer.row; fields = initialParameters(detail.recipe.parameters); conflict = conflictRows(e.newer.changes, {source: 'Recipe'}); }
+      throw e;
+    }
+  }
+  const useNewer = () => { if (allowDiscard({...recipeDraft, discard: () => {}})) { source = detail.source; conflict = null; } };
   function save(validate) {
     const base = path, mode = editor, id = mode === 'new' ? '' : name;
     act(async () => {
       const payload = {source};
       const row = validate ? await post(`${base}/validate`, payload) :
-        mode === 'new' ? await post(base, payload) : await put(`${base}/${enc(id)}`, payload);
+        mode === 'new' ? await post(base, payload) : await putRecipe(base, id, payload);
       if (base !== path || editor !== mode || (id && name !== id) || source !== payload.source) return;
       if (validate) { editorResult = `Valid: ${row.recipe.name} v${row.recipe.version}`; return; }
       await load(base);
@@ -171,6 +185,7 @@
         {#if editor === 'new'}<p class="hint" data-recipe-template>The editor starts with an example recipe that has two parameters. Change it, then press Validate. <a href={RECIPE_DOC_URL} target="_blank" rel="noreferrer">Read the recipe format</a>.</p>{/if}
         <label class="field"><span>Recipe TOML</span><textarea rows="12" bind:value={source} spellcheck="false"></textarea></label>
         {#if editorResult}<p class="note ok" role="status">{editorResult}</p>{/if}
+        {#if conflict}{#key conflict}<EditConflict what="recipe" save="Save recipe" rows={conflict} disabled={editorBusy} onuse={useNewer} />{/key}{/if}
         <div class="cluster">
           <button class="btn" disabled={!source.trim() || editorBusy || !!role} onclick={() => save(true)}>Validate</button>
           <button class="btn primary" disabled={!source.trim() || editorBusy || !!role} onclick={() => save(false)}>{editorBusy ? 'Working...' : 'Save recipe'}</button>

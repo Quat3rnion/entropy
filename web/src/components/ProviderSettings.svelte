@@ -1,6 +1,6 @@
 <script>
-  import {onMount} from 'svelte';
-  import {registerDraft} from '../lib/unsaved.js';
+  import {onMount, untrack} from 'svelte';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   // Per-provider request settings (t_98795a07): everything the controller lets an operator set on a
   // provider record that is not a credential — custom headers, request timeout, retries and backoff,
   // per-model context windows, modalities and reasoning effort, local TLS verification, the
@@ -10,11 +10,13 @@
   // the controller still decides. Model ids come from a searchable list of the provider's known
   // models — never typed by hand — except in the manual model list, which is the path for a local
   // server that does not list its models.
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import Combo from './Combo.svelte';
   import InfoNote from './InfoNote.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import {ui, submit, need} from '../lib/store.svelte.js';
-  import {put, enc} from '../lib/api.js';
+  import {api, put, enc} from '../lib/api.js';
   import {discoveredModels} from '../lib/capabilities.js';
   import {
     REASONING_EFFORT_LEVELS, KNOWN_MODALITIES, MAX_REQUEST_TIMEOUT_SECS, MAX_PROVIDER_RETRIES,
@@ -30,17 +32,26 @@
   const locked = $derived(ui.busy || !!putNeed);
   const local = $derived(provider.kind === 'local');
 
-  // The draft is re-read from the record whenever the stored settings change under this panel (a
-  // reload, another tab, a model refresh), so the panel never shows a value the controller dropped.
-  let draft = $state(settingsDraft(provider)), forId = '', forStamp = '';
+  // A draft without edits follows the stored settings (a reload, another tab, a model refresh). An edited
+  // one stays, and `base` is the record that it started from: the save compares it with the stored one.
+  let draft = $state(settingsDraft(provider)), base = $state.raw(provider), conflict = $state.raw(null);
   let err = $state('');
   $effect(() => {
-    const stamp = stampOf(provider);
-    if (provider.id !== forId || stamp !== forStamp) {
-      forId = provider.id; forStamp = stamp;
-      draft = settingsDraft(provider); err = ''; pickCtx = ''; pickMod = ''; pickEff = ''; newModel = '';
-    }
+    const now = provider;
+    untrack(() => {
+      if (now === base) return;
+      if (now.id !== base.id || (!settingsDirty(base, draft) && stampOf(now) !== stampOf(base))) restart(now);
+      else if (stampOf(now) === stampOf(base)) base = now;
+    });
   });
+  function restart(record) {
+    base = record; draft = settingsDraft(record); err = ''; conflict = null; pickCtx = ''; pickMod = ''; pickEff = ''; newModel = '';
+  }
+  const LABELS = {headers: 'Custom headers', request_timeout_secs: 'Request timeout', max_retries: 'Maximum retries', retry_base_delay_ms: 'Retry delay', context_windows: 'Context windows', modalities: 'Input modalities',
+    reasoning_effort: 'Reasoning effort', models_dev_provider: 'Price catalogue key', tls_skip_verify: 'Skip certificate check', models: 'Model list'};
+  const shownRows = ({field, value}) => (field === 'headers' ? value.map(r => `${r.name}: ${r.value}`).join('\n') : ['context_windows', 'modalities', 'reasoning_effort'].includes(field)
+    ? value.map(r => `${r.model}: ${r.window ?? r.level ?? r.kinds.join(', ')}`).join('\n') : undefined);
+  function useNewer() { if (allowDiscard({label: `request settings of ${provider.name}`, dirty: () => dirty, discard: () => {}})) restart(base); }
 
   // Known model ids for the per-model pickers: the provider's list without capability markers.
   // This reads the draft, so a model added to the manual list can be configured before the same save.
@@ -72,16 +83,24 @@
   const broken = $derived(
     headerProblems.some(p => p.name || p.value) || Object.values(nums).some(Boolean)
     || ctxProblems.some(Boolean) || modProblems.some(Boolean) || effProblems.some(Boolean));
-  const dirty = $derived(settingsDirty(provider, draft));
-  onMount(() => registerDraft({scope: 'view', get label() { return `request settings of ${provider.name}`; }, dirty: () => !putNeed && dirty, discard: () => { draft = settingsDraft(provider); err = ''; }}));
+  const dirty = $derived(settingsDirty(base, draft));
+  onMount(() => registerDraft({scope: 'view', get label() { return `request settings of ${provider.name}`; }, dirty: () => !putNeed && dirty, discard: () => restart(provider)}));
 
   async function save() {
     if (locked || !dirty || broken) return;
     err = '';
     const ok = await submit(async () => {
-      const r = await put(`/providers/${enc(provider.id)}`, settingsPayload(provider, draft));
+      const id = provider.id, form = $state.snapshot(draft);
+      let row = null;
+      try {
+        const done = await saveOver({what: 'provider', form, original: settingsDraft(base), write: () => put(`/providers/${enc(id)}`, settingsPayload(row, form)),
+          read: async () => { row = (await api('/providers')).find(p => p.id === id); return row ? {form: settingsDraft(row), row} : null; }});
+        restart(done.result ?? done.stored.row);
+      } catch (e) {
+        if (e.newer && provider.id === id) { base = e.newer.row; draft = e.newer.form; conflict = conflictRows(e.newer.changes, LABELS, shownRows); }
+        throw e;
+      }
       await onsaved?.();
-      return r;
     }, `Request settings of ${provider.name} saved.`, provider.name);
     if (!ok) err = ui.failure;
   }
@@ -301,6 +320,7 @@
         server serves. This is the only place a model name is typed by hand.</p>
     </fieldset>
 
+    {#if conflict}{#key conflict}<EditConflict what="provider" save="Save request settings" rows={conflict} disabled={ui.busy} onuse={useNewer} />{/key}{/if}
     <div class="cluster">
       <button type="button" class="btn primary" disabled={locked || !dirty || broken} onclick={save} data-ps-save>Save request settings</button>
       <RoleNeed need={putNeed} what="saving request settings" />

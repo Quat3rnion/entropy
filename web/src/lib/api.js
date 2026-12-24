@@ -43,7 +43,7 @@ export function errorDetail(error) {
 // sentence in its message, so no view reports it as a refusal and nothing sends the write again.
 const UNKNOWN_OUTCOME = 'The controller can still be working on it. Check the current state before you do it again.';
 /** True when the outcome of a request is not known: an api() error, or the message text that a view kept. */
-export const outcomeUnknown = error => (typeof error === 'string' ? error.includes(UNKNOWN_OUTCOME) : error?.unknown === true);
+export const outcomeUnknown = error => (error?.unknown === true || String(error?.message ?? error ?? '').includes(UNKNOWN_OUTCOME));
 
 function failure(message, {path, status = 0, body = {}, technical, name, unknown = false}) {
   const err = new Error(message);

@@ -25,6 +25,7 @@
   const dirty = $derived(row && Object.keys(payload).some(k => payload[k] !== row.limits[k]));
   let readToken = 0;
 
+  const stored = (data, limits) => Object.keys(limits).every(k => (limits[k] ?? null) === (data.limits[k] ?? null));
   const field = value => String(value ?? '');
   // Another operator can save a limit while this form is open, and a save sends every limit. Fields without an edit take the new value.
   function adopt(latest) {
@@ -67,6 +68,7 @@
     try {
       const latest = await api(path);
       if (token !== readToken) return;
+      if (!once && !stored(row, payload) && stored(latest, payload)) { apply(latest); return; }
       if (!once && adopt(latest)) return;
       const warning = spendingEditWarning(latest, once);
       if (warning && !confirmed) confirmation = {once, warning};
@@ -80,7 +82,17 @@
     await submit(async () => {
       try {
         if (once) { await post(`${path}/resume`, {}); await load(); }
-        else apply(await put(path, payload));
+        else {
+          const sent = payload;
+          let data;
+          try { data = await put(path, sent); }
+          catch (e) {
+            // Without an answer the save can be complete.
+            data = e.unknown && await api(path).catch(() => null);
+            if (!data || !stored(data, sent)) throw e;
+          }
+          apply(data);
+        }
         await Promise.all([refreshBoard(), refreshDetail()]);
       } catch (e) { writeError = e.message; throw e; }
     }, once ? 'The card can make one provider request.' : 'Spending limits saved.', name);

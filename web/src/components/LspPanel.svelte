@@ -1,16 +1,18 @@
 <script>
-  import {registerDraft} from '../lib/unsaved.js';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   // Language servers on the controller host (GET /api/lsp, PUT /api/lsp/:language). The controller resolves each server on its own PATH and never
   // installs one: an install command is shown for the operator to run on the host. Languages come from the loaded list; the PUT path is the row's.
   import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import {ui, submit, need} from '../lib/store.svelte.js';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('PUT', '/lsp/language'));
   import {api, put, enc} from '../lib/api.js';
   import {redactText} from '../lib/format.js';
   import {lspRows, lspCounts, lspPayload, lspCommandProblem, LSP_STATES} from '../lib/settings.js';
-  let data = $state(null), err = $state(''), drafts = $state({}), rowErr = $state({}), saved = $state({});
+  let data = $state(null), err = $state(''), drafts = $state({}), rowErr = $state({}), saved = $state({}), conflicts = $state({}), bases = $state({});
   let checking = $state(false);
   let copyResult = $state({});
   async function copyHint(row) {
@@ -26,7 +28,7 @@
   const missing = $derived(err && /\(404\)/.test(err));
   async function load() {
     checking = true; err = '';
-    try { data = await api('/lsp', {cache: 'no-store'}); for (const r of lspRows(data)) drafts[r.language] ??= r.override; }
+    try { data = await api('/lsp', {cache: 'no-store'}); for (const r of lspRows(data)) { if ((drafts[r.language] ?? '') === (bases[r.language] ?? '')) drafts[r.language] = bases[r.language] = r.override; } }
     catch (e) { data = null; err = e.message; }
     finally { checking = false; }
   }
@@ -34,13 +36,30 @@
   async function save(r, change, msg) {
     if (checking || ui.busy || adminNeed) return;
     rowErr[r.language] = ''; saved[r.language] = '';
-    const ok = await submit(async () => { const x = await put(`/lsp/${enc(r.language)}`, lspPayload(r, change)); await load(); drafts[r.language] = x.command ?? ''; return x; }, msg, r.language);
+    const ok = await submit(async () => {
+      // The save sends the command and the switch. The one that does not change here comes from the stored row.
+      const id = r.language, typed = 'command' in change, form = {...change}, original = typed ? {command: bases[id] ?? ''} : {enabled: r.enabled};
+      let row, x;
+      try {
+        const done = await saveOver({what: 'language server', form, original, write: () => put(`/lsp/${enc(id)}`, lspPayload(row, change)), read: async () => {
+          row = lspRows(await api('/lsp', {cache: 'no-store'})).find(s => s.language === id);
+          return row ? {form: typed ? {command: row.override} : {enabled: row.enabled}} : null;
+        }});
+        x = done.result ?? {command: row.override};
+      } catch (e) {
+        if (e.newer && typed) { bases[id] = row.override; conflicts[id] = conflictRows(e.newer.changes, {command: 'Command'}); }
+        throw e;
+      }
+      if (typed) { drafts[id] = bases[id] = x.command ?? ''; conflicts[id] = null; }
+      await load(); return x;
+    }, msg, r.language);
     if (ok) saved[r.language] = msg; else rowErr[r.language] = ui.failure;
   }
   const toggle = r => save(r, {enabled: !r.enabled}, `${r.language}: ${r.enabled ? 'disabled' : 'enabled'}.`);
   const saveCommand = r => { const c = String(drafts[r.language] ?? '').trim(); return save(r, {command: c}, c ? `${r.language}: the controller now uses ${c}.` : `${r.language}: override cleared; the default ${r.command} is used.`); };
-  const changed = r => String(drafts[r.language] ?? '').trim() !== r.override;
-  onMount(() => registerDraft({scope: 'view', label: 'language server commands', dirty: () => rows.some(changed), discard: () => { for (const r of rows) drafts[r.language] = r.override; }}));
+  const changed = r => String(drafts[r.language] ?? '').trim() !== (bases[r.language] ?? r.override);
+  function useNewer(r) { const id = r.language; if (allowDiscard({label: `command for ${id}`, dirty: () => changed(r), discard: () => {}})) { drafts[id] = bases[id]; conflicts[id] = null; } }
+  onMount(() => registerDraft({scope: 'view', label: 'language server commands', dirty: () => rows.some(changed), discard: () => { for (const r of rows) { drafts[r.language] = bases[r.language] = r.override; conflicts[r.language] = null; } }}));
 </script>
 
 <div class="stack" data-lsp>
@@ -84,6 +103,7 @@
                       </form>
                     </div>
                     {#if problem}<p class="hint xs bad-t" data-problem>{problem}</p>{/if}
+                    {#if conflicts[r.language]}{#key conflicts[r.language]}<div class="newer"><EditConflict what="language server" save="Save" rows={conflicts[r.language]} disabled={ui.busy} onuse={() => useNewer(r)} /></div>{/key}{/if}
                     {#if rowErr[r.language]}<p class="note bad" role="alert" data-lsp-row-error>{rowErr[r.language]}</p>{:else if saved[r.language]}<p class="faint xs" role="status" data-lsp-saved>{saved[r.language]}</p>{/if}
                   </td>
                 </tr>
@@ -98,5 +118,6 @@
 </div>
 
 <style>
+  .newer { margin-top: var(--s-2); }
   .prereq { margin: var(--s-1) 0 0; }
 </style>

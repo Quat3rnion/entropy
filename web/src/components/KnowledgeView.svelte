@@ -8,6 +8,8 @@
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
   import {ui, cardChoices, submit, need} from '../lib/store.svelte.js';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import {api, post, enc} from '../lib/api.js';
   import {polledRead} from '../lib/poll.js';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
@@ -27,14 +29,15 @@
   let pTitle = $state(NEW_TITLE), pMd = $state(NEW_MD), showNewPlan = $state(false), originalMd = '';
   // Each form is its own record. Row, note and Cancel changes ask with that record only; view and project
   // changes reach all of them through the registry. Typed text stays in memory, never in browser storage.
+  let noteConflict = $state.raw(null), planConflict = $state.raw(null);
   const noteDraft = {scope: 'view', label: 'note',
     dirty: () => editNote ? nTitle !== editNote.title || nBody !== editNote.body : !!(nTitle.trim() || nBody.trim()),
-    discard: () => { editNote = null; noteSel = ''; nTitle = nBody = ''; }};
+    discard: () => { editNote = noteConflict = null; noteSel = ''; nTitle = nBody = ''; }};
   const todoDraft = {scope: 'view', label: 'new todo', dirty: () => !!tText.trim(), discard: () => { tText = ''; tDeps = []; }};
   const newPlanDraft = {scope: 'view', label: 'new plan', dirty: () => pTitle !== NEW_TITLE || pMd !== NEW_MD, discard: () => { pTitle = NEW_TITLE; pMd = NEW_MD; }};
   const planDraft = {scope: 'view', label: 'plan edit or review',
     dirty: () => (editing && draftMd !== originalMd) || !!rationale.trim(),
-    discard: () => { editing = false; draftMd = rationale = ''; }};
+    discard: () => { editing = false; planConflict = null; draftMd = rationale = ''; }};
   onMount(() => { const off = [noteDraft, todoDraft, newPlanDraft, planDraft].map(registerDraft); return () => off.forEach(f => f()); });
   const planNav = listDetail();
   let planDetail = $state(), showBack = $state(false);
@@ -47,11 +50,12 @@
   }
   function cancelPlanEdit() { if (allowDiscard(planDraft)) editing = false; }
   function cancelNoteEdit() { if (allowDiscard(noteDraft)) noteDraft.discard(); }
+  function takeNote(n) { editNote = n; noteConflict = null; noteSel = n.id; nTitle = n.title; nBody = n.body; }
   function chooseNote(id) {
     if (id === (editNote?.id ?? '')) return;
     if (!allowDiscard(noteDraft)) { noteSel = editNote?.id ?? ''; return; }
     const n = (data.notes ?? []).find(x => x.id === id);
-    if (n) { editNote = n; noteSel = n.id; nTitle = n.title; nBody = n.body; } else noteDraft.discard();
+    if (n) takeNote(n); else noteDraft.discard();
   }
   const now = () => new Date().toISOString();
   const P = () => enc(ui.project);
@@ -99,7 +103,7 @@
     ui.project;
     data = {notes: null, todos: null, plans: null}; errors = []; q = ''; found = null;
     history = {plan: '', items: undefined}; ownerSel = ''; cardArtifacts = null;
-    editNote = null; noteSel = nTitle = nBody = '';
+    editNote = noteConflict = planConflict = null; noteSel = nTitle = nBody = '';
     tText = tPlan = ''; tDeps = [];
     selPlan = draftMd = editRevision = rationale = originalMd = ''; editing = showNewPlan = false;
     pTitle = NEW_TITLE; pMd = NEW_MD;
@@ -140,10 +144,23 @@
       if (scope === origin && found) await search();
     }, msg);
   }
+  // The stored row of a list, for a save that was refused as old or got no answer.
+  const stored = (kind, id, form) => async () => {
+    const row = (await api(`/knowledge/${kind}?project=${P()}`)).find(x => x.id === id);
+    return row ? {form: form(row), version: row.revision, row} : null;
+  };
   const saveNote = () => !noteNeed && run(async () => {
-    const base = editNote ?? {id: '', project_id: ui.project, source: 'human', chat_ref: null, revision: '', created_at: now()};
-    await post(`/knowledge/notes${editNote ? `?expected=${enc(editNote.revision)}` : ''}`, {...base, title: nTitle.trim(), body: nBody, updated_at: now()});
-    return () => { editNote = null; noteSel = ''; nTitle = nBody = ''; };
+    const base = editNote, form = {title: nTitle.trim(), body: nBody};
+    const write = note => post(`/knowledge/notes${base ? `?expected=${enc(base.revision)}` : ''}`, {...note, ...form, updated_at: now()});
+    if (!base) await write({id: '', project_id: ui.project, source: 'human', chat_ref: null, revision: '', created_at: now()});
+    else try {
+      await saveOver({what: 'note', form, original: {title: base.title, body: base.body}, version: base.revision, write: () => write(base),
+        read: stored('notes', base.id, row => ({title: row.title, body: row.body}))});
+    } catch (e) {
+      if (e.newer && editNote === base) { editNote = e.newer.row; nTitle = e.newer.form.title; nBody = e.newer.form.body; noteConflict = conflictRows(e.newer.changes, {title: 'Title', body: 'Body'}); }
+      throw e;
+    }
+    return () => { editNote = noteConflict = null; noteSel = ''; nTitle = nBody = ''; };
   }, 'Note saved.');
   const saveTodo = () => run(async () => {
     await post('/knowledge/todos', {id: '', project_id: ui.project, text: tText.trim(), done: false, plan_id: tPlan || null,
@@ -152,7 +169,12 @@
   }, 'Todo added.');
   // The checkbox changes before the controller answers. A refused or skipped change puts the saved value back at once.
   const toggleTodo = async (t, box) => {
-    const ok = await run(() => post('/knowledge/todos', {...t, done: !t.done}), t.done ? 'Todo reopened.' : 'Todo completed.');
+    const ok = await run(async () => {
+      // The save sends the whole todo, so the other fields come from the stored one.
+      const now = await stored('todos', t.id, row => row)();
+      if (!now) throw new Error('This todo was deleted. Nothing was changed.');
+      await post('/knowledge/todos', {...now.row, done: !t.done});
+    }, t.done ? 'Todo reopened.' : 'Todo completed.');
     if (!ok && box?.isConnected) box.checked = (data.todos ?? []).find(x => x.id === t.id)?.done ?? t.done;
   };
   const createPlan = () => !ui.busy && allowDiscard(planDraft) && run(async () => {
@@ -166,16 +188,24 @@
     return () => { rationale = ''; };
   }, `Plan moved to ${PLAN_STATUS[status] ?? status}.`);
   const savePlan = () => run(async () => {
-    const id = plan.id;
-    await post(`/knowledge/plans/${enc(id)}/edit`, {markdown: draftMd, revision: editRevision});
-    return () => { if (selPlan === id) editing = false; };
+    const id = plan.id, form = {markdown: draftMd}, version = editRevision;
+    try {
+      await saveOver({what: 'plan', form, original: {markdown: originalMd}, version, read: stored('plans', id, row => ({markdown: row.markdown})),
+        write: () => post(`/knowledge/plans/${enc(id)}/edit`, {...form, revision: version})});
+    } catch (e) {
+      if (e.newer && selPlan === id && editing) { editRevision = e.newer.version; originalMd = e.newer.original.markdown; draftMd = e.newer.form.markdown; planConflict = conflictRows(e.newer.changes, {markdown: 'Markdown'}); }
+      throw e;
+    }
+    return () => { if (selPlan === id) { editing = false; planConflict = null; } };
   }, 'Plan saved. Review was cleared.');
+  const useNewerNote = () => { if (allowDiscard({...noteDraft, discard: () => {}})) takeNote(editNote); };
+  const useNewerPlan = () => { if (allowDiscard({label: 'plan edit', dirty: () => draftMd !== originalMd, discard: () => {}})) { draftMd = originalMd; planConflict = null; } };
   const LOCKED = new Set(['approved', 'in_progress', 'verified']);
   const lockedWhy = status => `Plans that are ${PLAN_STATUS[status] ?? status} cannot be edited.`;
   let titleInput = $state();
   // Edit on a note also selects it in the Edit an existing note field and moves focus to the title (UI review AI-12).
   async function startNoteEdit(n) {
-    if (editNote?.id !== n.id) { if (!allowDiscard(noteDraft)) return; editNote = n; noteSel = n.id; nTitle = n.title; nBody = n.body; }
+    if (editNote?.id !== n.id) { if (!allowDiscard(noteDraft)) return; takeNote(n); }
     await tick(); titleInput?.focus();
   }
   async function loadOwnerArtifacts() {
@@ -228,6 +258,7 @@
             onchange={chooseNote} />
           <label class="field"><span>Title</span><input required bind:value={nTitle} bind:this={titleInput}></label>
           <label class="field"><span>Body</span><textarea rows="5" bind:value={nBody}></textarea></label>
+          {#if noteConflict}{#key noteConflict}<EditConflict what="note" save="Save note" rows={noteConflict} disabled={ui.busy} onuse={useNewerNote} />{/key}{/if}
           <div class="cluster"><button class="btn primary" disabled={ui.busy || !nTitle.trim()}>Save note</button>
             {#if editNote}<button type="button" class="btn" onclick={cancelNoteEdit}>Cancel edit</button>{/if}</div>
           {#if editNote}<p class="hint">Saving checks revision <code>{shortId(editNote.revision)}</code>. A conflict means someone else changed the note.</p>{/if}
@@ -330,12 +361,13 @@
 
               {#if editing}
                 <label class="field"><span>Markdown</span><textarea rows="10" bind:value={draftMd}></textarea></label>
+                {#if planConflict}{#key planConflict}<EditConflict what="plan" save="Save plan" rows={planConflict} disabled={ui.busy} onuse={useNewerPlan} />{/key}{/if}
                 <div class="cluster"><button class="btn primary" disabled={ui.busy} onclick={savePlan}>Save plan</button><button class="btn" onclick={cancelPlanEdit}>Cancel</button></div>
                 <p class="hint">Saving a changed plan returns it to draft and clears the review.</p>
               {:else}
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <Markdown text={plan.markdown} toggle label="Plan markdown" />
-                <div class="cluster"><button class="btn small" disabled={LOCKED.has(plan.status)} aria-describedby={LOCKED.has(plan.status) ? 'plan-lock' : undefined} onclick={() => { draftMd = originalMd = plan.markdown; editRevision = plan.revision; editing = true; }}>Edit markdown</button>
+                <div class="cluster"><button class="btn small" disabled={LOCKED.has(plan.status)} aria-describedby={LOCKED.has(plan.status) ? 'plan-lock' : undefined} onclick={() => { planConflict = null; draftMd = originalMd = plan.markdown; editRevision = plan.revision; editing = true; }}>Edit markdown</button>
                   {#if LOCKED.has(plan.status)}<span class="hint xs" id="plan-lock" data-plan-locked>{lockedWhy(plan.status)}</span>{/if}</div>
               {/if}
             </div>

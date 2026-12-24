@@ -3,6 +3,9 @@
   import ForgeAuthOff from './ForgeAuthOff.svelte';
   import LegacyGitLabToken from './LegacyGitLabToken.svelte';
   import {untrack, onDestroy} from 'svelte';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
+  import {allowDiscard} from '../lib/unsaved.js';
   import Combo from './Combo.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import {ui, need} from '../lib/store.svelte.js';
@@ -11,7 +14,7 @@
   import {settingsView, connectionState, blankForm, settingsProblem, settingsPayload, sameSettings, projectOption, branchOption, projectSearch, forgeQuery, page, controllerReason} from '../lib/forge.js';
   let {project, settings = null, error = '', onsaved} = $props();
   const uid = $props.id();
-  let who = $state(null), testing = $state(false), f = $state(blankForm(null)), formFor = $state(''), saveErr = $state(''), saved = $state(null), editing = $state(false);
+  let who = $state(null), testing = $state(false), f = $state(blankForm(null)), base = $state.raw(blankForm(null)), conflict = $state.raw(null), formFor = $state(''), saveErr = $state(''), saved = $state(null), editing = $state(false);
   let projects = $state([]), projErr = $state(''), projLoading = $state(false), projNext = $state(null), projQ = '';
   let branches = $state([]), branchErr = $state(''), branchLoading = $state(false), branchFor = '';
   const v = $derived(settingsView(settings));
@@ -29,6 +32,9 @@
   const saveNeed = $derived(need('PUT', `/projects/${enc(project)}/forge`));
   let changing = $state(false), saving = $state(false), generation = 0, live = true;
   onDestroy(() => { live = false; });
+  function restart(from) { f = blankForm(from); base = blankForm(from); conflict = null; }
+  const useNewer = () => { if (allowDiscard({label: 'GitLab settings', dirty: () => dirty, discard: () => {}})) { f = {...base}; conflict = null; } };
+  const FORGE_LABELS = {tokenVar: 'Legacy token variable', gitlab: 'GitLab project', branch: 'Default branch'};
   function invalidate() {
     generation++; who = null; saved = null; testing = false;
     projects = []; projLoading = false; projNext = null; projErr = '';
@@ -36,7 +42,7 @@
   }
   const missing = $derived(error && /\(404\)/.test(error));
   // Reset the form when another project's settings arrive, never while the operator is editing.
-  $effect(() => { if (settings && settings.project_id !== formFor) { formFor = settings.project_id; f = blankForm(settings); who = null; saved = null; saveErr = ''; projects = []; branches = []; branchFor = ''; editing = !v.saved; } });
+  $effect(() => { if (settings && settings.project_id !== formFor) { formFor = settings.project_id; restart(settings); who = null; saved = null; saveErr = ''; projects = []; branches = []; branchFor = ''; editing = !v.saved; } });
   // Only a successful test can start discovery.
   $effect(() => { if (canList) untrack(() => loadProjects('')); });
   $effect(() => { const g = f.gitlab; if (canList && g && g !== branchFor) { branchFor = g; loadBranches(g); } });
@@ -71,9 +77,14 @@
     if (saveNeed || problem || !dirty || saving || changing || testing) return; saveErr = ''; saved = null; saving = true;
     if (v.tokenVar !== f.tokenVar.trim()) invalidate();
     try {
-      const r = await put(`/projects/${enc(project)}/forge`, settingsPayload(f));
-      if (live) { await onsaved?.(); if (live) { saved = r; f = blankForm(r); editing = false; } }
-    } catch { if (live) { invalidate(); saveErr = 'The controller did not confirm the settings. Check the saved values and test the connection again.'; await onsaved?.(); } }
+      const form = {...$state.snapshot(f), tokenVar: f.tokenVar.trim()}, path = `/projects/${enc(project)}/forge`;
+      const done = await saveOver({what: 'GitLab settings', form, original: base, joined: [['gitlab', 'branch']], write: () => put(path, settingsPayload(form)),
+        read: async () => { const row = await api(path); return {form: blankForm(row), row}; }});
+      const r = done.result ?? done.stored.row;
+      if (live) { await onsaved?.(); if (live) { saved = r; restart(r); editing = false; } }
+    } catch (e) {
+      if (live && e.newer) { f = e.newer.form; base = e.newer.original; conflict = conflictRows(e.newer.changes, FORGE_LABELS); await onsaved?.(); return; }
+      if (live) { invalidate(); saveErr = 'The controller did not confirm the settings. Check the saved values and test the connection again.'; await onsaved?.(); } }
     finally { if (live) saving = false; }
   }
   const fallbackProject = $derived(f.gitlab && !projects.some(o => o.value === f.gitlab) ? `GitLab project ${f.gitlab} (not in the loaded list)` : '');
@@ -116,7 +127,7 @@
           <dt>Default branch</dt><dd>{v.branch || 'not chosen'}</dd>
           {#if v.at}<dt>Saved</dt><dd><time datetime={v.at} title={clock(v.at)}>{relTime(v.at, ui.now)}</time></dd>{/if}
         </dl>
-        <div class="cluster"><button class="btn small" disabled={!!saveNeed} aria-expanded={editing && !saveNeed} aria-controls="gf-{uid}" onclick={() => { editing = !editing; if (editing) f = blankForm(settings); }}>{editing && !saveNeed ? 'Close settings' : 'Edit settings'}</button><RoleNeed need={saveNeed} what="Edit settings" /></div>
+        <div class="cluster"><button class="btn small" disabled={!!saveNeed} aria-expanded={editing && !saveNeed} aria-controls="gf-{uid}" onclick={() => { editing = !editing; if (editing) restart(settings); }}>{editing && !saveNeed ? 'Close settings' : 'Edit settings'}</button><RoleNeed need={saveNeed} what="Edit settings" /></div>
       {/if}
 
       {#if saveNeed}
@@ -139,8 +150,9 @@
             <p class="hint" data-lists-wait>Select <b>Test connection</b> to load GitLab projects. Then choose a project to load its branches.</p>
           {/if}
           {#if problem}<p class="hint bad-t" data-problem>{problem}</p>{/if}
+          {#if conflict}{#key conflict}<EditConflict what="GitLab connection" save="Save settings" rows={conflict} disabled={saving} onuse={useNewer} />{/key}{/if}
           {#if canList || v.saved}<div class="cluster"><button class="btn primary" disabled={saving || testing || changing || !!problem || !dirty} data-save-settings>{saving ? 'Saving...' : 'Save settings'}</button>
-            {#if v.saved}<button type="button" class="btn" disabled={saving} onclick={() => { editing = false; f = blankForm(settings); }}>Cancel</button>{/if}</div>{/if}
+            {#if v.saved}<button type="button" class="btn" disabled={saving} onclick={() => { editing = false; restart(settings); }}>Cancel</button>{/if}</div>{/if}
           {#if saveErr}<p class="note bad" role="alert" data-save-error>{saveErr}</p>{/if}
         </form>
       {/if}

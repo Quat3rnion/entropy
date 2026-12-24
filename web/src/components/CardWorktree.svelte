@@ -12,14 +12,16 @@
   import PhaseModelFields from './PhaseModelFields.svelte';
   import {phaseKey} from '../lib/phaseModels.js';
   import {ui, need, submit, projectRows} from '../lib/store.svelte.js';
+  import EditConflict from './EditConflict.svelte';
+  import {allowDiscard} from '../lib/unsaved.js';
   import {api, put, del, enc, outcomeUnknown} from '../lib/api.js';
-  import {gitQuery, groupBranches, branchOptions, worktreeBranch, overridePayload, dirtyRefusal, isNoDirectory, enrolledDirectory, NO_DIRECTORY} from '../lib/git.js';
+  import {gitQuery, groupBranches, branchOptions, worktreeBranch, saveExecution, executionRows, dirtyRefusal, isNoDirectory, enrolledDirectory, NO_DIRECTORY} from '../lib/git.js';
   import {modeChoice, modeValue} from '../lib/planMode.js';
   import {provisionChoice} from '../lib/cardDetail.js';
   let {card} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   let branches = $state(null), brErr = $state(''), wt = $state(null), wtErr = $state(''), loading = $state(false), removeErr = $state(''), removed = $state(false), gonePath = $state('');
-  let ov = $state(null), ovErr = $state(''), useWt = $state(false), base = $state(''), ovSaved = $state(''), ovSaveErr = $state('');
+  let ov = $state(null), ovErr = $state(''), useWt = $state(false), base = $state(''), ovSaved = $state(''), ovSaveErr = $state(''), conflict = $state.raw(null);
   let planMode = $state('inherit');
   let planner = $state(null), editor = $state(null);
   // Every poll replaces `card`. Only another card resets the forms; another status or project directory reads the branches again.
@@ -38,8 +40,10 @@
   const editorDirty = $derived(phaseKey(editor) !== phaseKey(ov?.editor_model));
   const dirtyForm = $derived(!!ov && (useWt !== !!ov.worktree || (base || '') !== (ov.base_branch || '') || planMode !== modeChoice(ov.plan_mode) || plannerDirty || editorDirty));
   async function loadBranches() { if (directory === '') { brErr = NO_DIRECTORY; branches = []; return; } try { branches = await api('/git/branches' + gitQuery({project: card.project_id || ui.project})); brErr = ''; } catch (e) { brErr = e.message; branches = []; } }
-  function setOverride(row) { ov = row; useWt = !!row.worktree; base = row.base_branch ?? ''; planMode = modeChoice(row.plan_mode); planner = row.planner_model ?? null; editor = row.editor_model ?? null; }
-  onMount(() => registerDraft({scope: 'card', label: 'run settings', dirty: () => dirtyForm && !role, discard: () => setOverride(ov)}));
+  function setOverride(row) { ov = row; conflict = null; useWt = !!row.worktree; base = row.base_branch ?? ''; planMode = modeChoice(row.plan_mode); planner = row.planner_model ?? null; editor = row.editor_model ?? null; }
+  const draft = {scope: 'card', label: 'run settings', dirty: () => dirtyForm && !role, discard: () => setOverride(ov)};
+  onMount(() => registerDraft(draft));
+  function useNewer() { if (allowDiscard(draft)) setOverride(ov); }
   async function loadOverride() { try { setOverride(await api(overridePath)); ovErr = ''; } catch (e) { ovErr = e.message; } }
   $effect(() => { cardId; wt = null; wtErr = ''; removeErr = ''; removed = false; untrack(loadOverride); });
   $effect(() => { cardId; status; directory; gonePath = ''; untrack(loadBranches); });
@@ -59,14 +63,24 @@
     if (role || !dirtyForm) return;
     ovSaved = ''; ovSaveErr = '';
     const ok = await submit(async () => {
-      const payload = overridePayload(ov, {worktree: useWt, base});
-      if (planMode !== modeChoice(ov.plan_mode)) payload.plan_mode = modeValue(planMode);
-      if (plannerDirty) payload.planner_model = planner;
-      if (editorDirty) payload.editor_model = editor;
-      const r = await put(overridePath, payload);
-      setOverride(r); ovSaved = 'Saved.'; return r;
+      const path = overridePath, changes = {};
+      if (useWt !== !!ov.worktree) changes.worktree = useWt;
+      if ((base || '') !== (ov.base_branch || '')) changes.base_branch = base || null;
+      if (planMode !== modeChoice(ov.plan_mode)) changes.plan_mode = modeValue(planMode);
+      if (plannerDirty) changes.planner_model = $state.snapshot(planner);
+      if (editorDirty) changes.editor_model = $state.snapshot(editor);
+      let r;
+      try { r = await saveExecution({row: $state.snapshot(ov), changes, read: () => api(path), write: payload => put(path, payload)}); }
+      catch (e) { if (e.newer && path === overridePath) takeNewer(e.newer); throw e; }
+      if (path === overridePath) { setOverride(r); ovSaved = 'Saved.'; }
+      return r;
     }, 'Execution settings saved.', card.title);
     if (!ok) ovSaveErr = ui.failure;
+  }
+  // The run budget form, an agent or another user saved this record first. Nothing was written: the choices stay, and the next press saves them.
+  function takeNewer({row, form, changes}) {
+    setOverride({...row, ...form}); ov = row;
+    conflict = {rows: executionRows(changes, ['worktree', 'base_branch', 'plan_mode', 'planner_model', 'editor_model'])};
   }
   const fallback = $derived(base && !bOpts.some(o => o.value === base) ? `${base} (not a local branch now)` : '');
 </script>
@@ -112,9 +126,10 @@
           </label>
         {/if}
         {#key card.id}<PhaseModelFields bind:planner bind:editor project={card.project_id || ui.project} disabled={ui.busy || !!role} inherit />{/key}
+        {#if conflict}{#key conflict}<EditConflict what="run configuration" save="Save run settings" rows={conflict.rows} disabled={ui.busy} onuse={useNewer} />{/key}{/if}
         <div class="cluster"><button class="btn small" disabled={ui.busy || !!role || !dirtyForm} data-override-save>Save run settings</button><RoleNeed need={role} what="changing run settings" />{#if ovSaved && !dirtyForm}<span class="faint xs" role="status">{ovSaved}</span>{/if}</div>
         <p class="hint xs">Other execution settings do not change.<InfoNote topic="run settings">A base branch applies when the branch of this card is created, not to a branch or a worktree that exists. A plan that already started must still be approved, even if you change plan mode.</InfoNote></p>
-        {#if ovSaveErr}<p class="note bad" role="alert" data-override-save-error>{ovSaveErr}</p>{/if}
+        {#if ovSaveErr}<p class="note {outcomeUnknown(ovSaveErr) ? 'warn' : 'bad'}" role="alert" data-override-save-error>{#if outcomeUnknown(ovSaveErr)}<b>Result not known.</b>{' '}{/if}{ovSaveErr}</p>{/if}
       {/if}
     </form>
 </section>

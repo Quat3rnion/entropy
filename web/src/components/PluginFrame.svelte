@@ -1,6 +1,6 @@
 <script>
   import {onMount} from 'svelte';
-  import {enc, post} from '../lib/api.js';
+  import {enc, post, outcomeUnknown} from '../lib/api.js';
   import {SANDBOX, blockFrameNavigation, frameWatch, loadProbe, LOAD_GRACE} from '../lib/interactions.js';
   import {panelRequest, pluginPanelDocument} from '../lib/plugin-panels.js';
 
@@ -39,8 +39,8 @@
         response = await post(`/plugins/${enc(plugin.manifest.id)}/ui`, {
           panel: panel.id, revision: plugin.revision, method: request.method, params: request.params
         });
-      } catch {
-        response = {error: 'The controller refused the panel request.'};
+      } catch (e) {
+        response = {error: outcomeUnknown(e) ? 'The controller did not answer. The result of the panel request is not known.' : 'The controller refused the panel request.'};
       } finally {
         pending--;
       }

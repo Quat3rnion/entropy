@@ -1,6 +1,8 @@
 <script>
-  import {registerDraft} from '../lib/unsaved.js';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {onMount} from 'svelte';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -14,7 +16,8 @@
 
   let rows = $state(null), error = $state(''), absent = $state(false), stale = $state(''), serial = 0, reading = false;
   let tab = $state(''), project = $state(''), role = $state('viewer'), recipient = $state('');
-  let drafts = $state({}), pair = $state(null), actionError = $state(null);
+  // bases holds the stored settings that each draft started from.
+  let drafts = $state({}), bases = {}, conflicts = $state({}), pair = $state(null), actionError = $state(null);
   // A pairing command, unsaved user drafts and the test recipient belong to one account and its access.
   function forget() { pair = null; drafts = {}; recipient = ''; actionError = null; }
   onMount(() => registerDraft({scope: 'view', label: 'messaging user settings', dirty: () => Object.keys(drafts).length > 0, discard: () => { drafts = {}; }}));
@@ -70,15 +73,32 @@
     actionError = null;
     const ok = await submit(fn, message, PLATFORMS[platform]);
     if (tab !== platform) return;
-    if (!ok) actionError = {target, text: ui.failure};
+    if (!ok) { if (ui.failure) actionError = {target, text: ui.failure}; }
     else if (refresh) await load();
   }
+  const flat = ({preferences, ...rest}) => ({...rest, ...preferences});
+  const USER_LABELS = {role: 'Account role', allowed: 'Allow this account', ...PREFERENCES};
   function edit(user, change) {
+    if (!drafts[user.id]) { bases[user.id] = userSettings(user); conflicts[user.id] = null; }
     drafts[user.id] = {...(drafts[user.id] ?? userSettings(user)), ...change};
   }
   async function saveUser(user) {
-    const settings = drafts[user.id];
-    await write(async () => { await put(`${path}/users/${enc(user.id)}`, settings); delete drafts[user.id]; },
+    const settings = $state.snapshot(drafts[user.id]), platform = tab, url = `${path}/users/${enc(user.id)}`;
+    await write(async () => {
+      try {
+        await saveOver({what: 'paired user', form: flat(settings), original: flat($state.snapshot(bases[user.id])), write: () => put(url, settings), read: async () => {
+          const row = (await api('/messaging')).platforms.find(p => p.platform === platform)?.paired_users.find(u => u.id === user.id);
+          return row ? {form: flat(userSettings(row)), row} : null;
+        }});
+      } catch (e) {
+        if (e.newer) {
+          const {role, allowed, ...preferences} = e.newer.form;
+          bases[user.id] = userSettings(e.newer.row); drafts[user.id] = {role, allowed, preferences}; conflicts[user.id] = conflictRows(e.newer.changes, USER_LABELS);
+        }
+        throw e;
+      }
+      delete drafts[user.id]; conflicts[user.id] = null;
+    },
       'Paired user settings saved.', user.id);
   }
 </script>
@@ -188,6 +208,7 @@
                       onchange={e => edit(user, {preferences: {...settings.preferences, [key]: e.currentTarget.checked}})} /> {label}</label>
                   {/each}
                 </fieldset>
+                {#if conflicts[user.id] && drafts[user.id]}{#key conflicts[user.id]}<EditConflict what="paired user" save="Save user settings" rows={conflicts[user.id]} {disabled} onuse={() => { if (allowDiscard({label: 'messaging user settings', dirty: () => true, discard: () => {}})) { delete drafts[user.id]; load(); } }} />{/key}{/if}
                 <button class="btn small" disabled={disabled || !drafts[user.id]} onclick={() => saveUser(user)}>Save user settings</button>
                 {#if actionError?.target === user.id}<p class="note bad" role="alert" data-row-error>{actionError.text}</p>{/if}
               </li>

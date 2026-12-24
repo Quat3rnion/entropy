@@ -1,4 +1,4 @@
-import {api, post, put, del, readAll, enc, onUnauthorized, keepDetail, readLoad} from './api.js';
+import {api, post, put, del, readAll, enc, onUnauthorized, keepDetail, readLoad, outcomeUnknown} from './api.js';
 import {initialAuth, authReduce, roleOf, needOf, credentials} from './auth.js';
 import {clearPush} from './webPush.js';
 import {sectionFromSearch, INBOX_SECTION} from './pushInbox.js';
@@ -456,7 +456,8 @@ export async function submit(fn, okMessage = '', target = '', {concurrent = fals
   } catch (e) {
     if (generation !== accountGeneration) return false;
     keepDetail(e); // a reworded error (for example a board move refusal) keeps its "Request details"
-    if (here()) ui.failure = e.message;
+    // The form shows an edit conflict itself, with the newer values. A second message above it would call it a failed request.
+    if (here()) ui.failure = e.conflict ? '' : e.message;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, e.message, target));
     return false;
   } finally {
@@ -503,7 +504,9 @@ export async function cloneProject(name, gitUrl) {
     // say so if an empty record was left behind, so the operator is not surprised later.
     await refreshProjects();
     const left = (ui.projects ?? []).filter(p => !known.has(p.id) && !p.directory);
-    ui.failure = e.message + (left.length ? ` The controller kept an empty project record from this attempt: ${left.map(p => `${p.name} (${shortId(p.id)})`).join(', ')}. It has no directory.` : '');
+    const names = left.map(p => `${p.name} (${shortId(p.id)})`).join(', ');
+    ui.failure = e.message + (!left.length ? '' : outcomeUnknown(e) ? ` The project list has a record without a directory now: ${names}.`
+      : ` The controller kept an empty project record from this attempt: ${names}. It has no directory.`);
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, ui.failure, label));
     return false;
   } finally { ui.busy = false; }
@@ -531,7 +534,7 @@ export async function createAndLocate(name, directory, options = {}, onPartial) 
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, ui.notice, name.trim()));
     return true;
   } catch (e) {
-    ui.failure = created ? `Project ${created.name} was created, but the directory import failed: ${e.message}` : e.message;
+    ui.failure = created ? `Project ${created.name} was created, but the ${outcomeUnknown(e) ? 'result of the directory import is not known' : 'directory import failed'}: ${e.message}` : e.message;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, ui.failure, name.trim()));
     if (created) { await refreshProjects(); onPartial?.(created); }
     return false;

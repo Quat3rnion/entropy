@@ -21,9 +21,13 @@
 
   async function save() {
     if (!chosen || conflict) return; err = ''; done = '';
-    const body = orchestratorPayload(eff.route, chosen), key = body.key;
+    const key = orchestratorPayload(eff.route, chosen).key;
     const ok = await submit(async () => {
-      await post('/model-routes', body);
+      // Only the primary target changes here. The rest of the route comes from the stored one.
+      const stored = (await api('/model-routes')).find(r => r.key === key);
+      const fallback = (stored?.fallbacks ?? []).some(f => sameTarget(f, chosen));
+      if (fallback) { await onsaved?.(); throw new Error('This model is now a fallback of the route. Nothing was changed. Choose another model.'); }
+      await post('/model-routes', orchestratorPayload(stored ?? eff.route, chosen));
       const back = await api(`/model-routes/${enc(key)}`);
       if (!sameTarget(back?.primary, chosen)) throw new Error(`The controller saved the route, but reading it back shows ${targetText(back?.primary, providers)}.`);
       done = `Route ${key} now uses ${targetText(back.primary, providers)} (read back from the controller). The next message uses it.`;

@@ -1,5 +1,7 @@
 // Local git views (M7.18). Pure functions: no fetch, no DOM. The controller runs git; this page only reads its answers.
 // Query values are percent-encoded; the controller decodes branch, since and path, where a bare + is a space.
+import {conflictRows, saveOver} from './editConflict.js';
+import {targetLabel} from './phaseModels.js';
 
 export const NO_DIRECTORY = 'the project has no enrolled directory';
 export const UNAVAILABLE_NOTE = 'Reset, clean, rebase and force-push are intentionally not available here: they can discard work. Run them in a terminal on the controller host if you must.';
@@ -165,4 +167,21 @@ export function overridePayload(current, {worktree, base}) {
     credential_scope: c.credential_scope ?? null, worktree: !!worktree, base_branch: base ? String(base) : null, revision: Number(c.revision) || 0,
     ...Object.fromEntries(['plan_mode', 'planner_model', 'editor_model', 'auto_run', 'auto_max_attempts', 'max_turns', 'unlimited_run_budget'].filter(key => Object.hasOwn(c, key)).map(key => [key, c[key]]))};
 }
+// The execution settings as a form. Two forms of the card write this record, so each shows every field that the other can change.
+export const EXECUTION_LABELS = {worktree: 'Run in the worktree', base_branch: 'Base branch', plan_mode: 'Plan mode', planner_model: 'Planner model', editor_model: 'Editor model',
+  unlimited_run_budget: 'Card run budget', model: 'Model', provider: 'Provider', skills: 'Skills', tool_allow: 'Tools', credential_scope: 'Credential scope', auto_run: 'Automatic run',
+  auto_max_attempts: 'Maximum attempts', max_turns: 'Model turns'};
+const executionForm = row => { const {card_id, revision, ...fields} = row; return fields; };
+const modeText = {unlimited_run_budget: ['Inherit project', 'Unlimited', 'Use saved limits'], plan_mode: ['Use project setting', 'Require plan approval', 'Do not require a plan']};
+/** Save the changes of one form to the execution settings. The controller refuses an old revision; the newer record is then read, nothing is written, and the error has it in `newer`. */
+export async function saveExecution({row, changes, read, write}) {
+  const original = executionForm(row), form = {...original, ...changes};
+  const done = await saveOver({what: 'run configuration', form, original, version: row.revision, write: () => write({...overridePayload(row, {worktree: form.worktree, base: form.base_branch}), ...changes}),
+    read: async () => { const now = await read(); return {form: executionForm(now), version: now.revision, row: now}; }});
+  return done.result ?? done.stored.row;
+}
+// own lists the fields of the form that shows the rows; a save keeps the newer value of the others.
+export const executionRows = (changes, own) => conflictRows(changes, EXECUTION_LABELS, ({field, value}) =>
+  field in modeText ? modeText[field][value == null ? 0 : value ? 1 : 2] : /_model$/.test(field) ? targetLabel(value) || 'Use profile setting' : undefined)
+  .map((row, i) => (own.includes(changes[i].field) ? row : {...row, note: 'a save keeps it'}));
 export const dirtyRefusal = msg => { const m = /worktree has (\d+) uncommitted file/.exec(String(msg ?? '')); return m ? Number(m[1]) : 0; };

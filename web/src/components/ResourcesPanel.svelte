@@ -1,9 +1,11 @@
 <script>
-  import {registerDraft} from '../lib/unsaved.js';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   // Resource guard (t_07e2ebac): FIFO slots for builds, the GPU and custom resources. GET /api/resources is the source of truth; every write returns
   // the same snapshot, which replaces the shown one. Admin and Owner change capacities, settings and custom resources and cancel tickets; other roles
   // read. Names and tickets come from the snapshot, never from typed IDs.
   import InfoNote from './InfoNote.svelte';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import RoleNeed from './RoleNeed.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Dialog from './Dialog.svelte';
@@ -17,7 +19,8 @@
 
   let snap = $state(null), err = $state(''), status = $state(0), loading = $state(false), loadedAt = $state(0);
   let caps = $state({}), capErr = $state({}), capSaved = $state({}), pendingDecrease = $state(null);
-  let draft = $state(null), setErr = $state(''), setSaved = $state('');
+  // base holds the saved settings that the draft started from. A poll does not move it while the draft has edits.
+  let draft = $state(null), base = $state.raw(null), conflict = $state.raw(null), setErr = $state(''), setSaved = $state('');
   let newName = $state(''), newCap = $state('1'), addErr = $state(''), addSaved = $state(''), rowMsg = $state({});
 
   // Writes need a signed-in Admin or Owner also while optional sign-in is off (the routes are marked signed_in); reads follow Viewer rules.
@@ -30,21 +33,23 @@
   const inline = n => (n && n !== 'sign-in' ? n : '');
   const missing = $derived(status === 404);
   const problems = $derived(draft ? settingsProblems(draft) : {});
-  const dirty = $derived(draft && snap?.settings ? settingsChanged(draft, snap.settings) : false);
+  const dirty = $derived(draft && base ? settingsChanged(draft, base) : false);
   const names = $derived((snap?.resources ?? []).map(r => r.name));
   const addProblem = $derived(newName.trim() ? nameProblem(newName, names) || capacityProblem(newCap) : '');
   onMount(() => registerDraft({scope: 'view', label: 'resource settings', dirty: () => !!snap && (dirty || !!newName.trim() || snap.resources.some(r => r.name in caps && caps[r.name] !== String(r.capacity))),
-    discard: () => { draft = settingsDraft(snap.settings); newName = ''; for (const r of snap.resources) caps[r.name] = String(r.capacity); }}));
+    discard: () => { restart(); newName = ''; for (const r of snap.resources) caps[r.name] = String(r.capacity); }}));
 
+  function restart() { base = snap.settings; draft = settingsDraft(snap.settings); conflict = null; }
+  const useNewer = () => { if (allowDiscard({label: 'resource settings', dirty: () => dirty, discard: () => {}})) { draft = settingsDraft(base); conflict = null; } };
   function take(data, {keepDraft = false} = {}) {
     const s = snapshotOf(data);
     if (!s) { err = 'The controller answered with a body that is not a resource snapshot.'; return; }
     // A field the operator has not edited follows the controller; an edited one keeps its text.
     const before = Object.fromEntries((snap?.resources ?? []).map(r => [r.name, String(r.capacity)]));
-    const untouchedSettings = !draft || !snap?.settings || !settingsChanged(draft, snap.settings);
+    const untouchedSettings = !draft || !base || !settingsChanged(draft, base);
     snap = s; err = ''; status = 200; loadedAt = Date.now();
     for (const r of s.resources) if (!keepDraft || !(r.name in caps) || caps[r.name] === before[r.name]) caps[r.name] = String(r.capacity);
-    if (!keepDraft || untouchedSettings) draft = settingsDraft(s.settings);
+    if (!keepDraft || untouchedSettings) restart();
   }
   async function load(quiet = false) {
     if (!quiet) { loading = true; capErr = {}; pendingDecrease = null; }
@@ -109,8 +114,18 @@
     setErr = ''; setSaved = '';
     if (Object.keys(problems).length || setNeed || !dirty) return;
     const body = settingsPayload(draft);
-    const ok = await write(() => put('/resources/settings', body), 'Resource guard settings saved.', 'resource guard');
-    if (ok) { draft = settingsDraft(snap.settings); setSaved = 'Saved. New tickets use these values.'; } else setErr = ui.failure;
+    const fromBody = b => settingsDraft({...b});
+    const ok = await write(async () => {
+      try {
+        const done = await saveOver({what: 'resource guard', form: fromBody(body), original: settingsDraft(base), write: () => put('/resources/settings', body),
+          read: async () => { const row = await api('/resources', {cache: 'no-store'}); return {form: settingsDraft(snapshotOf(row).settings), row}; }});
+        return done.result ?? done.stored.row;
+      } catch (e) {
+        if (e.newer) { take(e.newer.row, {keepDraft: true}); base = snap.settings; draft = e.newer.form; conflict = conflictRows(e.newer.changes, SETTING_LABEL); }
+        throw e;
+      }
+    }, 'Resource guard settings saved.', 'resource guard');
+    if (ok) { restart(); setSaved = 'Saved. New tickets use these values.'; } else setErr = ui.failure;
   }
   const ends = iso => { const s = (Date.parse(iso) - ui.now) / 1000; return Number.isFinite(s) ? (s > 0 ? `in ${duration(s)}` : 'now') : 'not reported'; };
   const when = iso => (iso ? relTime(iso, ui.now) : 'not reported');
@@ -246,9 +261,10 @@
             </div>
             <p class="hint xs"><InfoNote topic="the time settings"><b>Default hold time</b>: how long a slot is held when the agent does not ask for a time. <b>Maximum hold time</b>: the longest hold; after it the controller stops the command (TERM, then KILL) and frees the slot. <b>Maximum wait</b>: a ticket that waits longer expires and the call fails with a clear error. <b>Backfill limit</b>: a short job may use a free slot ahead of a waiting exclusive ticket only when it fits in this time; 0 turns backfill off.</InfoNote> Changes apply to new tickets. Current holders keep their hold time.</p>
           </fieldset>
+          {#if conflict}{#key conflict}<EditConflict what="resource guard" save="Save settings" rows={conflict} disabled={ui.busy} onuse={useNewer} />{/key}{/if}
           <div class="cluster">
             <button class="btn primary small" disabled={!!setNeed || ui.busy || !dirty || Object.keys(problems).length > 0} data-settings-save>Save settings</button>
-            <button type="button" class="btn small ghost" disabled={!!setNeed || ui.busy || !dirty} onclick={() => { draft = settingsDraft(snap.settings); setErr = ''; }} data-settings-reset>Discard changes</button>
+            <button type="button" class="btn small ghost" disabled={!!setNeed || ui.busy || !dirty} onclick={() => { restart(); setErr = ''; }} data-settings-reset>Discard changes</button>
             <RoleNeed role="admin" need={inline(setNeed)} what="the resource guard settings" />
           </div>
           {#if setErr}<p class="note bad" role="alert" data-settings-error>{setErr}</p>{:else if setSaved}<p class="faint xs" role="status" data-settings-saved>{setSaved}</p>{/if}

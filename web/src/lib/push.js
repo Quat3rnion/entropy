@@ -11,13 +11,17 @@ const requireMatch = ok => { if (!ok) throw new Error('Push verification failed.
 function transport({base, pin, request}) {
   const root = `${base}/push/registrations`;
   async function send(url, credentials, method, payload) {
-    const response = await request(url, {
+    // A write without an answer can be complete: its error has unknown = true.
+    const unanswered = error => { const e = error instanceof Error ? error : new Error('No answer.'); if (method === 'GET') return e; return Object.assign(new Error(e.message, {cause: e}), {unknown: true, response: e.response}); };
+    let response;
+    try { response = await request(url, {
       method, credentials, mode: credentials === 'omit' ? 'cors' : 'same-origin',
       redirect:'error', referrerPolicy:'no-referrer', cache:'no-store', signal:AbortSignal.timeout(12000),
       ...(payload && {headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)})
-    });
-    if (!response.ok) { const error = new Error('Push request failed.'); error.response = response; throw error; }
-    const result = await response.json();
+    }); }
+    catch (error) { throw unanswered(error); }
+    if (!response.ok) { const error = new Error('Push request failed.'); error.response = response; throw [502, 504, 524].includes(response.status) ? unanswered(error) : error; }
+    const result = await response.json().catch(error => { throw unanswered(error); });
     // A confirmed removal always carries {"revoked":true}; any other 200 body fails closed.
     if (method === 'DELETE') requireMatch(result?.revoked === true);
     return method === 'DELETE' ? null : result;

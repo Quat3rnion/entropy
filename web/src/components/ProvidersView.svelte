@@ -7,6 +7,8 @@
   import ErrorDetails from './ErrorDetails.svelte';
   import {onMount} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import Combo from './Combo.svelte';
   import ProviderCapabilities from './ProviderCapabilities.svelte';
   import ProviderSignIn from './ProviderSignIn.svelte';
@@ -27,7 +29,7 @@
   import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';
   import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, testOutcome, modelList, presetDefaults, presetFlow, presetIsOAuth, plainError} from '../lib/management.js';
 
-  let list = $state(null), err = $state(''), auth = $state({}), tests = $state({}), refreshes = $state({}), manualModel = $state(false), editing = $state(''), shown = $state(false);
+  let list = $state(null), err = $state(''), auth = $state({}), tests = $state({}), refreshes = $state({}), manualModel = $state(false), conflict = $state.raw(null), editing = $state(''), shown = $state(false);
   let presets = $state(null), presetErr = $state(''), presetId = $state(''), picking = $state(false), signOpen = $state(false), signer = $state(), addBtn = $state();
   const blank = () => ({name: '', kind: 'hosted', protocol: 'openai', model: '', endpoint: '', auth: 'inline', apiKey: '', envVar: '', filePath: ''});
   let f = $state(blank());
@@ -110,10 +112,19 @@
     trigger = opener(event); revealEditor('pv-form');
     picking = false; signOpen = false; editing = p.id; shown = true; presetId = '';
     manualModel = false;
-    f = {name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: ['inline', 'antigravity', 'oauth'].includes(p.auth?.type) ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
+    f = providerForm(p);
     opened = JSON.stringify(f);
   }
-  function reset() { editing = ''; f = blank(); presetId = ''; shown = false; }
+  const providerForm = p => ({name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: ['inline', 'antigravity', 'oauth'].includes(p.auth?.type) ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''});
+  const PROVIDER_LABELS = {name: 'Name', kind: 'Kind', protocol: 'Protocol', model: 'Default model', endpoint: 'Endpoint', auth: 'Credential', envVar: 'Environment variable', filePath: 'Credential file'};
+  const useNewer = () => { if (allowDiscard({...formDraft, discard: () => {}})) { f = JSON.parse(opened); conflict = null; } };
+  // A change of one field: the rest of the record comes from the stored provider, not from the list that this page read earlier.
+  async function fresh(id) {
+    const row = (await api('/providers')).find(p => p.id === id);
+    if (!row) throw new Error('This provider was removed. Nothing was changed.');
+    return row;
+  }
+  function reset() { editing = ''; conflict = null; f = blank(); presetId = ''; shown = false; }
   function cancel() { reset(); returnFocus(trigger, addBtn); }
 
   // 5.17: the controller reports what the create-time discovery probe found (discovery.ok/status/models/error).
@@ -142,14 +153,23 @@
     else {
       // A new key is sent once as auth.inline.value; the controller encrypts it and writes it in place, so the provider keeps its id, routes and settings.
       const replacing = f.auth === 'inline', id = editing;
-      await put(`/providers/${enc(id)}`, {...body, auth: f.auth === 'keep' ? keepAuth(current?.auth) : body.auth, id, enabled: current?.enabled ?? true, models: current?.models ?? []});
+      const form = {...$state.snapshot(f), name: body.name, model: body.model, endpoint: body.endpoint ?? ''}, keep = f.auth === 'keep';
+      let stored = null;
+      try {
+        await saveOver({what: 'provider', form, original: JSON.parse(opened), joined: [['auth', 'apiKey', 'envVar', 'filePath']],
+          read: async () => { stored = (await api('/providers')).find(p => p.id === id); return stored ? {form: providerForm(stored)} : null; },
+          write: () => put(`/providers/${enc(id)}`, {...body, auth: keep ? keepAuth(stored.auth) : body.auth, id, enabled: stored.enabled ?? true, models: stored.models ?? []})});
+      } catch (e) {
+        if (e.newer && editing === id) { f = e.newer.form; opened = JSON.stringify(e.newer.original); conflict = conflictRows(e.newer.changes, PROVIDER_LABELS, ({field, value}) => (field === 'auth' ? ({keep: 'Stored key', env: 'Environment variable', file: 'File', none: 'None'})[value] : undefined)); await load(); }
+        throw e;
+      }
       // A rotated key invalidates any earlier test or model-refresh result for this record; drop them instead of showing stale evidence.
       if (replacing) { delete tests[id]; delete refreshes[id]; }
       msg = replacing ? 'Key replaced. The provider keeps its id, routes and settings.' : 'Provider updated.';
     }
     reset(); returnFocus(trigger, addBtn); await load(); return msg;
   }, m => m, f.name.trim());
-  const toggle = p => submit(async () => { await put(`/providers/${enc(p.id)}`, {...p, auth: keepAuth(p.auth), enabled: !p.enabled}); await load(); }, p.enabled ? 'Provider disabled.' : 'Provider enabled.', p.name);
+  const toggle = p => submit(async () => { const row = await fresh(p.id); await put(`/providers/${enc(p.id)}`, {...row, auth: keepAuth(row.auth), enabled: !p.enabled}); await load(); }, p.enabled ? 'Provider disabled.' : 'Provider enabled.', p.name);
   const remove = p => submit(async () => { await del(`/providers/${enc(p.id)}`); if (editing === p.id) reset(); delete tests[p.id]; await load(); }, 'Provider removed.', p.name);
   // The controller's refresh REPLACES the models list with what the endpoint reports, which drops the capability markers. When that
   // happens the page puts the markings back with one PUT and says so; if that PUT fails, the loss is shown, not hidden.
@@ -232,7 +252,7 @@
               <div class="cluster provider-danger" data-provider-danger>
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(p)} />
               </div>
-              {#if t?.error}{@const pe = plainError(t.error)}<div class="note bad" role="alert" data-test-failed><p>Test failed. {pe.text}</p><ErrorDetails detail={pe.detail} /></div>
+              {#if t?.error}{@const pe = plainError(t.error)}<div class="note {outcomeUnknown(t.error) ? 'warn' : 'bad'}" role="alert" data-test-failed><p>{outcomeUnknown(t.error) ? 'Result not known. Provider test:' : 'Test failed.'} {pe.text}</p><ErrorDetails detail={pe.detail} /></div>
               {:else if t?.result}{@const v = testOutcome(t.result, p.enabled)}
                 <div class="note {v.tone === 'ok' ? 'ok' : v.tone === 'bad' ? 'bad' : 'warn'}" role="status" data-test={p.id} data-live={v.live ? 'yes' : 'no'}>
                   {#if v.live}<p><b>Live request:</b> {v.text}</p>
@@ -242,12 +262,12 @@
                       <details class="disclosure inline err-detail" data-test-details><summary>Details</summary><code><span data-test-status>{v.status ? `HTTP ${v.status}` : 'no HTTP response'}</span>, <span data-test-ok>{t.result.ok ? 'ok' : 'failed'}</span></code></details></div>
                   {:else}<p><b>Configuration check:</b> {v.text}</p>{/if}
                 </div>{/if}
-              {#if refreshes[p.id]?.error}{@const pe = plainError(refreshes[p.id].error)}<div class="note bad" role="alert" data-refresh-error><p>{outcomeUnknown(refreshes[p.id].error) ? 'Result not known.' : 'Could not refresh the models.'} {pe.text}</p><ErrorDetails detail={pe.detail} /></div>
+              {#if refreshes[p.id]?.error}{@const pe = plainError(refreshes[p.id].error)}<div class="note {outcomeUnknown(refreshes[p.id].error) ? 'warn' : 'bad'}" role="alert" data-refresh-error><p>{outcomeUnknown(refreshes[p.id].error) ? 'Result not known. Model refresh:' : 'Could not refresh the models.'} {pe.text}</p><ErrorDetails detail={pe.detail} /></div>
               {:else if refreshes[p.id]?.result}{@const r = refreshes[p.id].result}
                 <div class="note {r.ok ? 'ok' : 'bad'}" role="status" data-refresh={p.id}><p><b>Model refresh {r.ok ? 'worked' : 'failed'}.</b> {modelList(r).length} {modelList(r).length === 1 ? 'model' : 'models'} found.{#if r.error}{' '}<span data-refresh-controller-error>{redactText(r.error)}</span>{/if}</p>
                   <ErrorDetails detail={r.status ? `The endpoint answered HTTP ${r.status}.` : 'The endpoint sent no answer.'} /></div>{/if}
               {#if refreshes[p.id]?.restored}<p class="note warn slim" role="status" data-caps-restored>The refresh replaced the model list and dropped the capability markings ({refreshes[p.id].restored.join(', ')}). They were put back.</p>
-              {:else if refreshes[p.id]?.lost}<p class="note bad" role="alert" data-caps-lost>The refresh dropped the capability markings ({refreshes[p.id].lost.join(', ')}) and putting them back failed: {refreshes[p.id].restoreErr}. Mark them again below.</p>{/if}
+              {:else if refreshes[p.id]?.lost}<p class="note bad" role="alert" data-caps-lost>The refresh dropped the capability markings ({refreshes[p.id].lost.join(', ')}). {#if outcomeUnknown(refreshes[p.id].restoreErr)}The result of putting them back is not known: {refreshes[p.id].restoreErr} Refresh the list, then mark them again below if they are missing.{:else}Putting them back failed: {refreshes[p.id].restoreErr}. Mark them again below.{/if}</p>{/if}
               {#if hasCapabilities(p)}<ProviderCapabilities provider={p} auth={a?.status ?? null} onsaved={load} />{/if}
               <ProviderConcurrency provider={p} {caps} {capsErr} {capsLoading} onreload={loadCaps} />
               <ProviderSettings provider={p} onsaved={load} />
@@ -329,6 +349,7 @@
           <p class="hint" id="pr-{uid}" class:bad-t={f.filePath && problems.ref}>{(f.filePath && problems.ref) || 'Enter the path of a file that holds the key, not the key. The controller reports only whether it exists.'}</p>
         {/if}
 
+        {#if conflict}{#key conflict}<EditConflict what="provider" save="Save changes" rows={conflict} disabled={ui.busy} onuse={useNewer} />{/key}{/if}
         <div class="cluster"><button class="btn primary" disabled={ui.busy || !!invalid || !!adminNeed}>{editing ? 'Save changes' : 'Create provider'}</button>
           <button type="button" class="btn" onclick={cancel}>Cancel</button></div>
         {#if invalid}<p class="hint">Not ready: {invalid}</p>{/if}

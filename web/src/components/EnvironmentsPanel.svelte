@@ -1,6 +1,8 @@
 <script>
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {onMount, untrack} from 'svelte';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import EnvironmentSelection from './EnvironmentSelection.svelte';
@@ -19,7 +21,7 @@
   const disabled = $derived(!!role);
   const problem = $derived(environmentProblem(form));
   let rows = $state(null), refs = $state([]), edit = $state(null), form = $state(environmentForm());
-  let error = $state(''), refError = $state(''), missing = $state(false), writeError = $state('');
+  let error = $state(''), refError = $state(''), missing = $state(false), writeError = $state(''), conflict = $state.raw(null);
   let read = 0, touched = $state(false);
   let original = '';
   const environmentDraft = {scope: 'view', label: 'environment', dirty: () => edit !== null && JSON.stringify(form) !== original, discard: () => { edit = null; writeError = ''; }};
@@ -54,9 +56,22 @@
     if (!allowDiscard(environmentDraft)) return;
     edit = row?.id ?? '';
     form = environmentForm(row); original = JSON.stringify(form);
-    writeError = ''; touched = false;
+    writeError = ''; conflict = null; touched = false;
     setTimeout(() => document.getElementById('env-form-h')?.focus(), 0);
   }
+  const ENV_LABELS = {name: 'Name', source: 'Source', base: 'Base', setup: 'Setup', caches: 'Caches', variables: 'Variables', secrets: 'Secret references'};
+  const envText = ({field, value}) => (field === 'variables' ? value.map(v => `${v.name}=${v.value}`).join('\n') : field === 'secrets' ? value.map(v => `${v.name} from ${v.ref}`).join('\n') : undefined);
+  // The save sends the whole environment without a version, so it is compared with the stored one first.
+  async function putEnvironment(collection, id, value) {
+    try {
+      await saveOver({what: 'environment', form: environmentForm($state.snapshot(value)), original: JSON.parse(original), write: () => put(`${collection}/${enc(id)}`, value),
+        read: async () => { const row = (await api(collection)).find(r => r.id === id); return row ? {form: environmentForm(row)} : null; }});
+    } catch (e) {
+      if (e.newer && collection === path && edit === id) { form = e.newer.form; original = JSON.stringify(e.newer.original); conflict = conflictRows(e.newer.changes, ENV_LABELS, envText); }
+      throw e;
+    }
+  }
+  const useNewer = () => { if (allowDiscard({...environmentDraft, discard: () => {}})) { form = JSON.parse(original); conflict = null; } };
   async function save(event) {
     event.preventDefault();
     const collection = path, id = edit, value = environmentPayload(form), key = envKey(ui.project, id);
@@ -66,9 +81,9 @@
     const ok = await submit(async () => {
       failure = '';
       try {
-        if (id) await put(`${collection}/${enc(id)}`, value);
+        if (id) await putEnvironment(collection, id, value);
         else await post(collection, value);
-      } catch (e) { failure = e.message; throw e; }
+      } catch (e) { failure = e.conflict ? '' : e.message; throw e; }
       if (collection === path && edit === id) { edit = null; await load(collection); }
     }, id ? 'Environment updated.' : 'Environment created.', value.name, {key, label: `Saving environment ${value.name}`});
     if (!ok && collection === path) writeError = failure;
@@ -172,6 +187,7 @@
               <div><button type="button" class="btn small" disabled={disabled || !refs.length} onclick={() => form.secrets.push({name:'', ref:''})}>Add secret reference</button></div>
             </fieldset>
             {#if problem}<p class="hint" class:bad-t={touched} data-problem>{touched ? problem : `Not ready: ${problem}`}</p>{/if}
+            {#if conflict}{#key conflict}<EditConflict what="environment" save="Save environment" rows={conflict} disabled={formBusy} onuse={useNewer} />{/key}{/if}
             <div class="cluster">
               <button class="btn primary" disabled={disabled || formBusy || !!problem}>{formBusy ? 'Saving...' : 'Save environment'}</button>
               <button type="button" class="btn" disabled={formBusy} onclick={() => { edit = null; writeError = ''; }}>Cancel</button>

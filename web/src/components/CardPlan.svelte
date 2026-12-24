@@ -4,6 +4,7 @@
   import RoleNeed from './RoleNeed.svelte';
   import {onMount, tick} from 'svelte';
   import {api, enc, outcomeUnknown} from '../lib/api.js';
+  import {conflictError} from '../lib/editConflict.js';
   import {redactText} from '../lib/format.js';
   import {PLAN_FIELDS, planFields, planDraft, planProblem, adoptPlan, decisionProblem} from '../lib/planMode.js';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
@@ -72,7 +73,7 @@
           if (found === 'saved') { await Promise.all([refreshBoard(), id === ui.selected && refreshDetail()]); return; }
           if (found !== 'newer') throw e;
           failure = '';
-          throw new Error('The plan changed after you opened it. Your edit is not saved; the newer version is shown.', {cause: e});
+          throw conflictError('The plan changed after you opened it. Your edit is not saved; the newer version is shown.', e);
         }
       }, edit ? 'Plan saved.' : action === 'approve' ? 'Plan approved.' : 'Plan rejected.', title,
       {key, label: edit ? `Saving plan for ${title}` : action === 'approve' ? (run ? `Approving and running ${title}` : `Approving plan for ${title}`) : `Rejecting plan for ${title}`});

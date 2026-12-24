@@ -505,7 +505,7 @@
   function putBackText(t) {
     const r = composer?.restoreText(t.input);
     putBack[t.id] = r === 'restored' || r === 'same'
-      ? `The message is back in the message box. It was not sent${t.attachments?.length ? '; its attachments were not put back' : ''}. Edit it, then press Send to try again.`
+      ? `The message is back in the message box. It was not sent again${t.attachments?.length ? '; its attachments were not put back' : ''}. Edit it, then press Send to try again.`
       : r === 'newer' ? 'The message box has newer text, so it was kept. Send or clear that text first, then put this message back.'
       : 'The message box is not available now.';
   }
@@ -585,7 +585,10 @@
     if (!res.ok) {
       releaseStream(k, entry);
       noteStatus('/chat/stream', res.status);
-      const detail = await res.json().catch(() => ({})); refusal(k, at, input, `/chat/stream: ${detail.error || res.statusText || 'request failed'} (${res.status})`, recs);
+      const detail = await res.json().catch(() => ({}));
+      // A proxy gave up on the controller, which can have accepted the message.
+      if ([502, 504, 524].includes(res.status) && !detail.error) unknownOutcome(k, at, input, recs);
+      else refusal(k, at, input, `/chat/stream: ${detail.error || res.statusText || 'request failed'} (${res.status})`, recs);
       sending = false; await scroll(); return false;
     }
     store(k, turn); abortCtl = ctl; reading = true; sending = false; streamSid = eff; streamKey = k; stopErr = ''; injectErr = '';

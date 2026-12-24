@@ -242,6 +242,7 @@ module.exports = suite('m733', [
     await unknown.getByRole('button', {name:'Set price'}).click();
     await t.page.locator('[data-override-form] [data-price="per_call"]').fill('0.15');
     await t.page.locator('[data-override-save]').click();
+    await t.page.locator('[data-override-form]').waitFor({state: 'detached'}); // The save reads the stored overrides first.
     assert.deepEqual(st.puts.at(-1), {provider_id:'halogen', model_id:'capability:web_search', input:0, output:0, per_call:0.15});
     await noOverflow(t);
   }},

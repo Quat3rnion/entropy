@@ -8,6 +8,8 @@
   import {cardOptions, clock, redactText, relTime} from '../lib/format.js';
   import {goalDraft, goalInput, goalProgress, goalSpend, nextHeartbeat} from '../lib/goals.js';
   import {usd} from '../lib/spending.js';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import RoleNeed from './RoleNeed.svelte';
@@ -15,7 +17,7 @@
   import StatusMark from './StatusMark.svelte';
 
   let {project} = $props();
-  let rows = $state(null), selected = $state(''), readError = $state(null), writeError = $state('');
+  let rows = $state(null), selected = $state(''), readError = $state(null), writeError = $state(''), conflict = $state.raw(null);
   let editing = $state(null), draft = $state(goalDraft()), note = $state('');
   let owners = $state(null), ownerError = $state(''), panel = $state(), panelFocus = $state();
   let seq = 0, ownerSeq = 0;
@@ -80,7 +82,7 @@
   }
   function openForm(goal) {
     if (!allowDiscard(goalDraftGuard)) return;
-    editing = goal?.id ?? ''; draft = goalDraft(goal); writeError = '';
+    editing = goal?.id ?? ''; draft = goalDraft(goal); writeError = ''; conflict = null;
     original = JSON.stringify(draft);
     if (!goal) selected = '';
     loadOwners(project);
@@ -102,18 +104,39 @@
         await load(project);
         return result;
       } catch (err) {
-        failure = err.message;
+        failure = err.conflict ? '' : err.message;
         throw err;
       }
     }, message, detail?.title ?? 'Goals', {key, label});
     if (!ok && selected === origin) writeError = failure;
     return ok;
   }
+  const GOAL_LABELS = {title: 'Goal title', objective: 'Objective', owner: 'Owner agent', criteria: 'Success criteria', type: 'Heartbeat schedule', seconds: 'Interval in seconds', time: 'Daily time (UTC)', limit: 'Spending limit (USD)', cardIds: 'Linked cards'};
+  // The save sends the whole goal without a version, so it is compared with the stored goal first.
+  async function putGoal(id, data, list) {
+    const base = JSON.parse(original), linked = goal => new Set((goal.cards ?? []).map(card => card.id));
+    const form = {...base, ...goalDraft({...data, criteria: data.criteria.map(text => ({text})), schedule: {kind: data.kind}}), cardIds: data.card_ids};
+    try {
+      const done = await saveOver({what: 'goal', form, original: base, write: () => put(`/goals/${enc(id)}`, data), read: async () => {
+        const goal = (await api(list)).find(row => row.id === id);
+        return goal ? {form: {...goalDraft(goal), cardIds: data.card_ids.filter(card => linked(goal).has(card))}, goal} : null;
+      }});
+      return done.result ?? done.stored.goal;
+    } catch (e) {
+      if (e.newer && editing === id) {
+        const here = linked(e.newer.goal);
+        draft = {...e.newer.form, cardIds: e.newer.form.cardIds.filter(card => !here.has(card))}; original = JSON.stringify({...e.newer.original, cardIds: []});
+        conflict = conflictRows(e.newer.changes.filter(c => c.field !== 'cardIds'), GOAL_LABELS);
+      }
+      throw e;
+    }
+  }
+  const useNewer = () => { if (allowDiscard({...goalDraftGuard, discard: () => {}})) { draft = JSON.parse(original); conflict = null; } };
   async function saveGoal(event) {
     event.preventDefault();
     if (!payload.data || disabled || formBusy) return;
     const id = editing, data = payload.data, submitted = JSON.stringify(draft);
-    const saved = await write(id, () => id ? put(`/goals/${enc(id)}`, data) : post(listPath, data),
+    const saved = await write(id, () => id ? putGoal(id, data, listPath) : post(listPath, data),
       id ? 'Goal updated.' : 'Goal created.', id ? `Saving goal ${redactText(data.title)}` : `Creating goal ${redactText(data.title)}`);
     if (saved && editing === id && JSON.stringify(draft) === submitted) { editing = null; await tick(); panelFocus?.focus(); }
   }
@@ -195,6 +218,7 @@
           {:else}<label class="field"><span>Interval in seconds</span><input type="number" min="1" step="1" required bind:value={draft.seconds} /></label>{/if}
           <label class="field"><span>Spending limit (USD)</span><input inputmode="decimal" bind:value={draft.limit} placeholder="No limit" /></label>
         </div>
+        {#if conflict}{#key conflict}<EditConflict what="goal" save="Save goal" rows={conflict} disabled={formBusy} onuse={useNewer} />{/key}{/if}
         <div class="cluster"><button class="btn primary" aria-describedby={payload.problem ? 'goal-requirement' : undefined} disabled={disabled || formBusy || !payload.data}>{formBusy ? 'Saving...' : 'Save goal'}</button>
           <button class="btn" type="button" onclick={cancelEdit}>Cancel edit</button></div>
       </form>

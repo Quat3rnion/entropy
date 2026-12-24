@@ -2,7 +2,7 @@
   // A newer version of the record was saved during an edit. The form keeps the typed values; this note shows what the newer version changed
   // and lets the user choose: Save again, or use the newer version. rows: [{label, value, kept, note?}] from lib/editConflict.js.
   import {onMount} from 'svelte';
-  let {what, rows, save = 'Save changes', disabled = false, onuse} = $props();
+  let {what, rows, save = 'Save changes', use = 'Use the newer version', disabled = false, onuse} = $props();
   let note = $state();
   const kept = $derived(rows.filter(r => r.kept));
   onMount(() => note?.focus());
@@ -10,7 +10,7 @@
 
 <div class="note warn conflict" role="group" aria-label="Newer version of this {what}" tabindex="-1" bind:this={note} data-edit-conflict>
   <p><b>A newer version of this {what} was saved while you edited.</b> Your changes are not saved. They are still in the form.</p>
-  <p>{#if kept.length}{save} replaces the newer {kept.map(r => r.label).join(', ')} with your text.{:else if rows.length}You changed other fields, so {save} keeps the newer values below.{:else}Its values are the same as before. You can save again.{/if}</p>
+  <p>{#if kept.length}{save} replaces the newer {kept.map(r => r.label).join(', ')} with your value.{:else if rows.length}You changed other fields, so {save} keeps the newer values below.{:else}Its values are the same as before. You can save again.{/if}</p>
   {#if rows.length}
     <dl class="versions">
       {#each rows as r (r.label)}
@@ -22,7 +22,7 @@
       {/each}
     </dl>
   {/if}
-  <div><button type="button" class="btn small" {disabled} onclick={onuse}>Use the newer version</button></div>
+  <div><button type="button" class="btn small" {disabled} onclick={onuse}>{use}</button></div>
 </div>
 
 <style>

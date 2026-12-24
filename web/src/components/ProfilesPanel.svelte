@@ -1,6 +1,8 @@
 <script>
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
-  import {onMount} from 'svelte';
+  import {onMount, untrack} from 'svelte';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, sameForm, saveOver} from '../lib/editConflict.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -18,7 +20,7 @@
   let {project} = $props();
   const path = $derived(profilesPath(project));
   const required = $derived(need('POST', path));
-  let data = $state(null), choices = $state(null), loadError = $state(null), writeError = $state('');
+  let data = $state(null), choices = $state(null), loadError = $state(null), writeError = $state(''), conflict = $state.raw(null), generalConflict = $state.raw(null);
   let nameTouched = $state(false), draft = $state(null), editing = $state(''), cloning = $state(false), rules = $state(''), rows = $state([]), asJson = $state(false), jsonErr = $state(''), sums = $state([]);
   const agents = $derived([...new Set([choices?.orchestrator, ...(choices?.agents ?? []).map(row => row.name)].filter(Boolean))]
     .map(name => ({value: name, label: name})));
@@ -60,7 +62,7 @@
   }
   onMount(load);
   // Rules count by value, so a change between Rows and JSON alone is not an edit.
-  let original = '';
+  let original = '', originalForm = {};
   const ruleValue = () => { if (!asJson) return rows; try { return JSON.parse(rules); } catch { return rules; } };
   const editorState = () => JSON.stringify([draft, assignmentText, ruleValue()]);
   const profileDraft = {scope: 'view', label: 'profile', dirty: () => !!draft && editorState() !== original, discard: () => { draft = null; }};
@@ -73,22 +75,48 @@
   function edit(row, clone = false, event) {
     if (!allowDiscard(profileDraft)) return;
     trigger = opener(event); revealEditor('profile-editor');
-    writeError = ''; nameTouched = false;
+    writeError = ''; nameTouched = false; conflict = null;
     cloning = clone;
     editing = row?.id ?? '';
-    assignmentText = (row?.assignment_rules ?? []).join('\n');
-    draft = {
+    originalForm = profileForm(row, clone);
+    showForm(structuredClone(originalForm));
+    asJson = false; jsonErr = ''; sums = [];
+    original = editorState();
+  }
+  // The editor as one flat form, to compare it with the stored profile.
+  function profileForm(row, clone = false) {
+    return {
       name: clone ? '' : row?.name ?? '', description: row?.description ?? '', avatar: row?.avatar ?? '',
       auto_assign: row?.auto_assign ?? false, assignment_required: row?.assignment_required ?? false,
       agent: row?.agent ?? '', model: row?.model ?? null, planner_model: row?.planner_model ?? null, editor_model: row?.editor_model ?? null,
       memory_mode: row?.memory_mode ?? 'classic', summary_model: row?.summary_model ?? null,
       context_mode: row?.context_mode ?? 'compaction', turn_meter: row?.turn_meter ?? false,
       skill_ids: [...(row?.skill_ids ?? [])], secret_refs: [...(row?.secret_refs ?? [])],
-      permissions: {default: row?.permissions?.default ?? 'deny', order: row?.permissions?.order ?? 'last_match'}
+      permission: row?.permissions?.default ?? 'deny', order: row?.permissions?.order ?? 'last_match',
+      rules: structuredClone($state.snapshot(row?.permissions?.rules ?? [])), assignmentText: (row?.assignment_rules ?? []).join('\n')
     };
-    rows = structuredClone($state.snapshot(row?.permissions?.rules ?? [])); rules = JSON.stringify(rows, null, 2); asJson = false; jsonErr = ''; sums = [];
-    original = editorState();
   }
+  function showForm({permission, order, rules: list, assignmentText: text, ...fields}) {
+    draft = {...fields, permissions: {default: permission, order}};
+    assignmentText = text; rows = list; rules = JSON.stringify(list, null, 2);
+  }
+  const PROFILE_LABELS = {name: 'Name', description: 'Description', avatar: 'Avatar', auto_assign: 'Auto-assign', assignment_required: 'Specialist required', agent: 'Agent', model: 'Model', planner_model: 'Planner model',
+    editor_model: 'Editor model', summary_model: 'Summary model', memory_mode: 'Memory mode', context_mode: 'Context mode', turn_meter: 'Turn meter', skill_ids: 'Trusted skills', secret_refs: 'Secret references',
+    permission: 'Default tool permission', order: 'Rule order', rules: 'Tool rules', assignmentText: 'Assignment rules'};
+  const profileText = ({field, value}) => field.endsWith('model') ? targetLabel(value) || 'Default' : field === 'skill_ids' ? value.map(skillName).join(', ') || 'None' : undefined;
+  // The save sends the whole profile without a version, so it is compared with the stored one first.
+  async function putProfile(id, body) {
+    const read = async () => { const row = (await api(path)).profiles.find(p => p.id === id); return row ? {form: profileForm(row), row} : null; };
+    try { await saveOver({what: 'profile', form: profileForm(body), original: originalForm, joined: [['permission', 'order', 'rules']], read, write: () => put(`${path}/${enc(id)}`, body)}); }
+    catch (e) {
+      if (e.newer && editing === id && draft) {
+        showForm(profileForm(e.newer.row)); original = editorState(); originalForm = e.newer.original;
+        showForm(e.newer.form); conflict = conflictRows(e.newer.changes, PROFILE_LABELS, profileText);
+      }
+      throw e;
+    }
+  }
+  function useNewer() { if (allowDiscard({...profileDraft, discard: () => {}})) { showForm(structuredClone(originalForm)); original = editorState(); conflict = null; } }
   async function write(action, message, target) {
     writeError = '';
     const good = await submit(action, message, target);
@@ -107,17 +135,32 @@
       delete body.turn_meter;
     }
     if (await write(() => cloning ? post(`${path}/${enc(editing)}/clone`, {name}) :
-      editing ? put(`${path}/${enc(editing)}`, body) : post(path, body), 'Profile saved.', name)) close();
+      editing ? putProfile(editing, body) : post(path, body), 'Profile saved.', name)) close();
   }
   // The General profile's memory and harness settings: a local draft, saved with one button (CC-10).
-  let general = $state(null), generalFor = '';
+  let general = $state(null), generalBase = null, checking = false;
   const generalRow = $derived(data?.profiles?.find(row => row.id === 'general'));
-  const generalKey = row => JSON.stringify([row?.memory_mode, row?.context_mode, row?.turn_meter]);
-  function resetGeneral(row) { general = row ? {memory_mode: row.memory_mode, context_mode: row.context_mode, turn_meter: !!row.turn_meter} : null; generalFor = generalKey(row); }
-  $effect(() => { const row = generalRow; if (generalKey(row) !== generalFor || !general) resetGeneral(row); });
+  const generalForm = row => ({memory_mode: row.memory_mode, context_mode: row.context_mode, turn_meter: !!row.turn_meter});
+  function resetGeneral(row) { generalBase = row ? generalForm(row) : null; general = row ? generalForm(row) : null; generalConflict = null; }
+  // A new read keeps the choices that are not saved. The save compares the stored values first.
+  $effect(() => { const row = generalRow; untrack(() => { if (!row || !general || sameForm(general, generalBase) || sameForm(general, generalForm(row))) resetGeneral(row); }); });
   async function saveGeneral(row, modePath, harnessPath) {
+    if (checking || ui.busy) return;
     const next = $state.snapshot(general);
+    let current;
+    checking = true;
+    writeError = '';
+    const read = async () => { const now = (await api(path)).profiles.find(p => p.id === 'general'); return now ? {form: generalForm(now), row: now} : null; };
+    // Two requests save this form. The first check covers both.
+    try { ({result: current} = await saveOver({what: 'General profile', form: next, original: generalBase, read, write: () => true})); }
+    catch (e) {
+      if (e.newer) { data.profiles = data.profiles.map(p => (p.id === 'general' ? e.newer.row : p)); generalBase = e.newer.original; general = e.newer.form; generalConflict = conflictRows(e.newer.changes, PROFILE_LABELS); }
+      else writeError = e.message;
+      return;
+    } finally { checking = false; }
+    if (!current) { await load(); return; }
     if (row.memory_mode && next.memory_mode !== row.memory_mode && !await write(() => put(modePath, {memory_mode: next.memory_mode}), 'Memory mode saved.', row.name)) return;
+    generalBase = {...generalBase, memory_mode: next.memory_mode};
     if (row.context_mode && (next.context_mode !== row.context_mode || next.turn_meter !== !!row.turn_meter))
       await write(() => put(harnessPath, {context_mode: next.context_mode, turn_meter: next.turn_meter}), 'Harness settings saved.', row.name);
   }
@@ -192,6 +235,7 @@
                   </label>
                   <label class="check"><input type="checkbox" bind:checked={general.turn_meter} disabled={ui.busy || !!harnessRole} /> Show turn meter to the model</label>
                 {/if}
+                {#if generalConflict}{#key generalConflict}<EditConflict what="General profile" save="Save general settings" rows={generalConflict} disabled={ui.busy} onuse={() => resetGeneral(row)} />{/key}{/if}
                 <div class="cluster">
                   {#if memoryChanged}
                     <ConfirmButton small danger={false} label="Save general settings" confirmLabel="Confirm: change the memory mode" disabled={ui.busy || !!modeRole || !!harnessRole && harnessChanged} onconfirm={() => saveGeneral(row, modePath, harnessPath)} />
@@ -296,6 +340,7 @@
           {:else}<p class="hint">No stored secret references in this project.</p>{/each}
         </fieldset>
       {/if}
+      {#if conflict}{#key conflict}<EditConflict what="profile" save="Save profile" rows={conflict} disabled={ui.busy} onuse={useNewer} />{/key}{/if}
       <div class="cluster"><button class="btn primary" disabled={ui.busy || !!required || !!nameProblem || !!permissionProblem || !!assignment.problem}>Save profile</button>
         <button type="button" class="btn" onclick={close}>Cancel</button></div>
     </form>

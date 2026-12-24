@@ -121,7 +121,9 @@ module.exports = suite('push', [
           if (path.startsWith('/api/push/registrations')) {
             calls.push(init.method+' '+path);
             if (path.endsWith('/binding')) meta.active = true;
+            if (path.endsWith('/mutes') && window.lost === 'before') throw new TypeError('network error');
             if (path.endsWith('/mutes')) meta.muted_projects = JSON.parse(init.body).muted_projects;
+            if (path.endsWith('/mutes') && window.lost) throw new TypeError('network error');
             return Response.json(meta);
           }
           return native(url,init);
@@ -168,6 +170,22 @@ module.exports = suite('push', [
       await page.getByRole('button',{name:'Save muted projects'}).press('Enter');
       await page.waitForFunction(() => calls.includes('PUT /api/push/registrations/reg/mutes'));
       await t.shot(`push-active-${t.vp.width}.png`);
+      // A save without an answer: the stored list is read, the choice stays, and nothing is sent again.
+      const save = page.getByRole('button',{name:'Save muted projects'}), failed = page.locator('[data-push-error]');
+      await page.locator('section[aria-labelledby="push-title"]').getByRole('button',{name:/^Remove /}).first().click();
+      await page.evaluate(() => { window.lost = 'before'; });
+      await save.press('Enter');
+      await failed.waitFor();
+      assert.match(await failed.innerText(), /^Result not known\. The controller did not answer\. It does not have your choice now\./);
+      assert.doesNotMatch(await failed.innerText(), /could not save|failed/i);
+      assert.ok(await save.isEnabled());
+      await failed.evaluate(e => e.scrollIntoView({block:'center'}));
+      await t.shot(`push-mutes-unknown-${t.vpName}.png`);
+      await page.evaluate(() => { window.lost = 'after'; });
+      await save.press('Enter');
+      await failed.waitFor({state:'detached'});
+      await page.waitForFunction(() => calls.filter(c => c === 'PUT /api/push/registrations/reg/mutes').length === 3);
+      assert.ok(await save.isDisabled());
       await page.locator('[data-user-btn]').click();
       await page.locator('[data-sign-out]').press('Enter');
       await page.waitForFunction(() => calls.includes('logout'));

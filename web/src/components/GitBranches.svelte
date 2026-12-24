@@ -61,7 +61,7 @@
         {:else}<ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(b)} />{/if}
       </div>
     {/if}
-    {#if rowErr[b.name]}<p class="note bad" role="alert" data-branch-error><b>{outcomeUnknown(rowErr[b.name]) ? 'Result not known.' : 'Git refused.'}</b> {rowErr[b.name]}</p>{/if}
+    {#if rowErr[b.name]}<p class="note {outcomeUnknown(rowErr[b.name]) ? 'warn' : 'bad'}" role="alert" data-branch-error><b>{outcomeUnknown(rowErr[b.name]) ? 'Result not known.' : 'Git refused.'}</b> {rowErr[b.name]}</p>{/if}
   </li>
 {/snippet}
 
@@ -104,7 +104,7 @@
     <p data-checkout-intro>The checkout of this project moves to <code>{confirm.name}</code>. Agents that work in this checkout see that branch from now on. Card worktrees are not affected.</p>
     {#if status?.dirty}<p class="note warn" role="status" data-dirty-warn><b>{status.dirty} uncommitted {status.dirty === 1 ? 'file' : 'files'}.</b> They come along to {confirm.name}. If they conflict with it, git refuses the switch and nothing changes. Stash them first to keep them apart.</p>
     {:else}<p class="hint">There are no uncommitted changes.</p>{/if}
-    {#if confirmErr}<p class="note bad" role="alert" data-checkout-error><b>{outcomeUnknown(confirmErr) ? 'Result not known.' : 'Git refused.'}</b> {confirmErr}</p>{/if}
+    {#if confirmErr}<p class="note {outcomeUnknown(confirmErr) ? 'warn' : 'bad'}" role="alert" data-checkout-error><b>{outcomeUnknown(confirmErr) ? 'Result not known.' : 'Git refused.'}</b> {confirmErr}</p>{/if}
     {#snippet foot()}<button class="btn primary" disabled={ui.busy} onclick={checkout} data-checkout-confirm>Switch to {confirm.name}</button><button class="btn" onclick={() => (confirm = null)} data-autofocus>Cancel</button>{/snippet}
   </Dialog>
 {/if}

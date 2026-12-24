@@ -114,6 +114,8 @@
         if (res.status === 404 || res.status === 405) { unsupported = true; status = null; return; }
         if (res.status === 413) { err = 'The request is too large for the controller (128 KiB per request).'; return; }
         const out = await res.json().catch(() => ({}));
+        // A proxy gave up on the controller, so the change can be complete.
+        if ([502, 504, 524].includes(res.status) && !out.error) throw new Error();
         err = writeReasons.has(out.error) ? out.error : `The controller refused the change (HTTP ${res.status}).`;
         return;
       }
@@ -122,7 +124,7 @@
       clear(); status = r.view;
       if (r.view.kind !== expect) err = 'The controller did not confirm the change. Refresh the binding status before trying again.';
     } catch (e) {
-      if (live) err = e?.name === 'TimeoutError' ? 'The controller did not answer within 30 seconds.'
+      if (live) err = e?.name === 'TimeoutError' ? 'The controller did not answer within 30 seconds, so the result is not known. Refresh the binding status before trying again.'
         : e?.name === 'AbortError' ? ''
         : 'The change could not be confirmed. Refresh the binding status before trying again.';
     } finally { if (live) busy = false; }

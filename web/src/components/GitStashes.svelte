@@ -56,7 +56,7 @@
                 <button class="btn small" disabled={ui.busy} onclick={() => { pop = s; popErr = ''; }} aria-label="Pop {stashRef(s)}" data-pop>Pop...</button>
                 <ConfirmButton small label="Drop" confirmLabel="Confirm drop" disabled={ui.busy} onconfirm={() => drop(s)} />
               </div>
-              {#if rowErr[s.sha]}<p class="note bad" role="alert" data-stash-row-error><b>{outcomeUnknown(rowErr[s.sha]) ? 'Result not known.' : 'Git refused.'}</b> {rowErr[s.sha]}</p>{/if}
+              {#if rowErr[s.sha]}<p class="note {outcomeUnknown(rowErr[s.sha]) ? 'warn' : 'bad'}" role="alert" data-stash-row-error><b>{outcomeUnknown(rowErr[s.sha]) ? 'Result not known.' : 'Git refused.'}</b> {rowErr[s.sha]}</p>{/if}
             </li>
           {/each}
         </ul>
@@ -69,7 +69,7 @@
   <Dialog title="Pop {stashRef(pop)}?" onclose={() => (pop = null)} label="Cancel the pop">
     <p data-pop-intro>Pop applies <b>{pop.message || stashRef(pop)}</b> to the checkout and then removes it from the list. If the changes conflict, git keeps the stash and you resolve the conflict in the checkout.</p>
     {#if status?.dirty}<p class="note warn" role="status">The checkout has {status.dirty} uncommitted {status.dirty === 1 ? 'file' : 'files'}. Git refuses when the stash touches them.</p>{/if}
-    {#if popErr}<p class="note bad" role="alert" data-pop-error><b>{outcomeUnknown(popErr) ? 'Result not known.' : 'Git refused.'}</b> {popErr}</p>{/if}
+    {#if popErr}<p class="note {outcomeUnknown(popErr) ? 'warn' : 'bad'}" role="alert" data-pop-error><b>{outcomeUnknown(popErr) ? 'Result not known.' : 'Git refused.'}</b> {popErr}</p>{/if}
     {#snippet foot()}<button class="btn primary" disabled={ui.busy} onclick={doPop} data-pop-confirm>Pop the stash</button><button class="btn" onclick={() => (pop = null)} data-autofocus>Cancel</button>{/snippet}
   </Dialog>
 {/if}

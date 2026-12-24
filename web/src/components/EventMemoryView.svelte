@@ -1,6 +1,8 @@
 <script>
   import {untrack, tick} from 'svelte';
   import {listDetail} from '../lib/listDetail.js';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import RoleNeed from './RoleNeed.svelte';
@@ -96,13 +98,26 @@
     if (!ok) issue = ui.failure;
     else { edit = null; await read(base, eventBase, searched, end); }
   }
+  let factConflict = $state.raw(null);
+  const factForm = fact => ({text: fact?.text ?? '', citations: fact?.citations.map(String) ?? []});
   function editFact(fact = null) {
-    edit = fact ?? {}; text = fact?.text ?? ''; citations = fact?.citations.map(String) ?? [];
+    edit = fact ?? {}; ({text, citations} = factForm(fact)); factConflict = null;
+  }
+  // The save sends the whole fact without a version, so it is compared with the stored one first.
+  async function putFact(body) {
+    const id = edit.id, list = `${base}/facts`, url = editPath;
+    try {
+      await saveOver({what: 'fact', form: factForm(body), original: factForm(edit), write: () => put(url, body),
+        read: async () => { const row = (await api(list)).find(f => f.id === id); return row ? {form: factForm(row), row} : null; }});
+    } catch (e) {
+      if (e.newer && edit?.id === id) { edit = e.newer.row; ({text, citations} = e.newer.form); factConflict = conflictRows(e.newer.changes, {text: 'Fact', citations: 'Cited events'}); }
+      throw e;
+    }
   }
   function saveFact() {
     if (editRole || !text.trim() || !citations.length) return;
     const body = {text: text.trim(), citations: citations.map(Number)};
-    write(() => edit?.id ? put(editPath, body) : post(editPath, body), 'Cited fact saved.');
+    write(() => edit?.id ? putFact(body) : post(editPath, body), 'Cited fact saved.');
   }
 </script>
 
@@ -200,6 +215,7 @@
           <form class="item-card stack" onsubmit={e => { e.preventDefault(); saveFact(); }}>
             <label class="field"><span>Fact</span><textarea bind:value={text} rows="2" maxlength="800" required></textarea></label>
             <Combo label="Cited events" multiple bind:values={citations} options={availableCitations} empty="Load events to select citations." />
+            {#if factConflict}{#key factConflict}<EditConflict what="fact" save="Save fact" rows={factConflict} disabled={ui.busy} onuse={() => editFact(edit)} />{/key}{/if}
             <div class="cluster"><button class="btn small primary" disabled={ui.busy || !!editRole || !citations.length || !text.trim()}>Save fact</button>
               <button type="button" class="btn small" onclick={() => (edit = null)}>Cancel</button></div>
           </form>

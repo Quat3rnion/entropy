@@ -6,17 +6,19 @@
   import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/model-routes'));
-  import {api, post, del, enc} from '../lib/api.js';
+  import {api, post, del, enc, outcomeUnknown} from '../lib/api.js';
   import {sharedRead, accountKey} from '../lib/sharedRead.js';
   import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {projectOptions, redactText} from '../lib/format.js';
   import {authInfo} from '../lib/management.js';
-  import {providerOptions, modelOptions, keyOptions, routeApplies, splitRoutes, blankRoute, blankTarget, routeToForm, routePayload, routeProblem, moveItem, protocolLabel, protocolOf} from '../lib/routing.js';
+  import {providerOptions, modelOptions, keyOptions, routeApplies, splitRoutes, blankRoute, blankTarget, routeToForm, routePayload, routeProblem, moveItem, protocolLabel, protocolOf, targetText} from '../lib/routing.js';
 
   let {globals = null, projectAgents = null, pid = ''} = $props();
   let routes = $state(null), routesErr = $state(''), providers = $state(null), provErr = $state(''), auth = $state({});
@@ -46,7 +48,7 @@
     try { const r = await post(`/providers/${enc(id)}/models/refresh`, {}); refresh[id] = {result: r}; await loadProviders(true); }
     catch (e) { refresh[id] = {error: e.message}; }
   }
-  const refreshNote = id => { const r = refresh[id]; return !r ? null : r.loading ? {tone: 'unknown', text: 'Refreshing...'} : r.error ? {tone: 'bad', text: `Refreshing failed: ${redactText(r.error)}`} : r.result.ok ? {tone: 'ok', text: `HTTP ${r.result.status}: ${(r.result.models ?? []).length} models found.`} : {tone: 'bad', text: `${r.result.status ? 'HTTP ' + r.result.status : 'No HTTP response'}: the refresh failed.${r.result.error ? ' ' + redactText(r.result.error) : ''}`}; };
+  const refreshNote = id => { const r = refresh[id]; return !r ? null : r.loading ? {tone: 'unknown', text: 'Refreshing...'} : r.error ? (outcomeUnknown(r.error) ? {tone: 'warn', text: `Result not known. ${redactText(r.error)}`} : {tone: 'bad', text: `Refreshing failed: ${redactText(r.error)}`}) : r.result.ok ? {tone: 'ok', text: `HTTP ${r.result.status}: ${(r.result.models ?? []).length} models found.`} : {tone: 'bad', text: `${r.result.status ? 'HTTP ' + r.result.status : 'No HTTP response'}: the refresh failed.${r.result.error ? ' ' + redactText(r.result.error) : ''}`}; };
   const provider = id => (providers ?? []).find(p => p.id === id);
   function stateOf(t) {
     const p = provider(t.provider_id);
@@ -61,19 +63,36 @@
 
   // 2.03: the form opens below every route. Edit and Add move the focus to its heading (its first fields are searchable selects,
   // which open their list on focus); Cancel, Save and Delete give the focus back to the trigger, or to Add route.
-  let saveError = $state('');
+  let saveError = $state(''), conflict = $state.raw(null);
   let trigger = null, addBtn = $state(), original = '';
   const routeDraft = {scope: 'view', label: 'model route', dirty: () => !!ed && JSON.stringify(f) !== original, discard: () => { ed = null; f = blankRoute(); }};
   onMount(() => registerDraft(routeDraft));
-  const open = (r, event) => { if (adminNeed || ui.busy || !allowDiscard(routeDraft)) return; saveError = ''; trigger = opener(event); ed = {key: r?.key ?? ''}; f = r ? routeToForm(r) : blankRoute(); original = JSON.stringify(f); revealEditor('mr-form', ['#mf-h']); };
+  const open = (r, event) => { if (adminNeed || ui.busy || !allowDiscard(routeDraft)) return; saveError = ''; conflict = null; trigger = opener(event); ed = {key: r?.key ?? ''}; f = r ? routeToForm(r) : blankRoute(); original = JSON.stringify(f); revealEditor('mr-form', ['#mf-h']); };
   const close = () => { ed = null; f = blankRoute(); returnFocus(trigger, addBtn); };
   const setProvider = (t, id) => { t.model = provider(id)?.model ?? ''; };
   const addFallback = () => { f.fallbacks = [...f.fallbacks, blankTarget()]; };
   const dropFallback = i => { f.fallbacks = f.fallbacks.filter((_, k) => k !== i); };
   const move = (i, d) => { f.fallbacks = moveItem(f.fallbacks, i, i + d); };
 
+  const ROUTE_LABELS = {scope: 'Applies in', project_id: 'Project', primary: 'Primary target', fallbacks: 'Fallbacks'};
+  const routeText = ({field, value}) => (field === 'primary' ? targetText(value, providers) : field === 'fallbacks' ? value.map(x => targetText(x, providers)).join('\n') || 'none'
+    : field === 'scope' ? (value === 'project' ? 'One project' : 'Every project') : field === 'project_id' && value ? projectLabel(value) : undefined);
+  const useNewer = () => { if (allowDiscard({...routeDraft, discard: () => {}})) { f = JSON.parse(original); conflict = null; } };
   const save = async () => { if (adminNeed || ui.busy || problem) return; saveError = ''; const key = f.key.trim(); const ok = await submit(async () => {
-    await post('/model-routes', routePayload(f)); close(); await loadRoutes(); return key;
+    // The save sends the whole route without a version, so it is compared with the stored one first.
+    const body = routePayload($state.snapshot(f)), start = ed.key ? JSON.parse(original) : existing ? routeToForm(existing) : null, none = {...blankRoute(), key};
+    try {
+      await saveOver({what: 'model route', form: routeToForm(body), original: start ?? none, joined: [['scope', 'project_id']], write: () => post('/model-routes', body), read: async () => {
+        const list = await api('/model-routes'), row = list.find(r => r.key === key);
+        return row ? {form: routeToForm(row), list} : start ? null : {form: none, list};
+      }});
+    } catch (e) {
+      if (e.newer) { routes = e.newer.list; ed = {key}; original = JSON.stringify(e.newer.original); f = e.newer.form; conflict = conflictRows(e.newer.changes, ROUTE_LABELS, routeText); }
+      // The next press makes the route again, and the form says so.
+      else if (e.gone) { ed = {key: ''}; original = JSON.stringify(blankRoute()); conflict = null; await loadRoutes(); }
+      throw e;
+    }
+    close(); await loadRoutes(); return key;
   }, k => `Route for ${k} saved.`, key); if (!ok) saveError = takeFailure(); };
   const remove = r => submit(async () => {
     await del(`/model-routes/${enc(r.key)}`); await loadRoutes();
@@ -86,7 +105,7 @@
   {#if id}{@const p = provider(id)}{@const n = refreshNote(id)}{@const refreshNeed = need('POST', `/providers/${enc(id)}/models/refresh`)}
     <div class="cluster" data-model-refresh={id}><button type="button" class="btn small" disabled={refresh[id]?.loading || !!refreshNeed} onclick={() => refreshModels(id)} aria-label="Refresh the models of {p?.name ?? 'this provider'}">{refresh[id]?.loading ? 'Refreshing...' : 'Refresh models'}</button><RoleNeed need={refreshNeed} what="refreshing models" />
       <span class="faint xs" data-model-count>{(p?.models ?? []).filter(m => !String(m).startsWith('capability:')).length ? `${p.models.filter(m => !String(m).startsWith('capability:')).length} discovered` : 'none discovered yet'}</span>
-      {#if n && !refresh[id]?.loading}<span class="xs {n.tone === 'bad' ? 'bad-t' : 'ok-t'}" role="status" data-refresh-note>{n.text}</span>{/if}</div>
+      {#if n && !refresh[id]?.loading}<span class="xs {n.tone === 'bad' ? 'bad-t' : n.tone === 'warn' ? 'warn-t' : 'ok-t'}" role="status" data-refresh-note>{n.text}</span>{/if}</div>
   {/if}
 {/snippet}
 
@@ -181,6 +200,7 @@
         <p class="hint xs">Recorded and discovered models.<InfoNote topic="model lists">Models are the one on the provider record plus the ones the controller discovered from its endpoint. Refresh asks the endpoint again.</InfoNote></p>
       </fieldset>
 
+      {#if conflict}{#key conflict}<EditConflict what="model route" save="Save changes" rows={conflict} disabled={ui.busy} onuse={useNewer} />{/key}{/if}
       <div class="cluster"><button class="btn primary" aria-describedby={saveError ? `route-error-${uid}` : undefined} disabled={ui.busy || !!problem || !!adminNeed}>{ed.key ? 'Save changes' : existing ? 'Replace route' : 'Save route'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>
       {#if saveError}<p class="note bad" role="alert" id="route-error-{uid}" data-route-error>{saveError}</p>{/if}
       {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}

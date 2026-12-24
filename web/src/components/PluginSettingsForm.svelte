@@ -1,12 +1,14 @@
 <script>
-  import {registerDraft} from '../lib/unsaved.js';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   // Configuration of one plugin (PUT /api/plugins/:id/config {config}). A plugin that declares manifest.settings gets a typed form: a select for `select`,
   // a masked field for `secret`, with the label, description and default from the manifest. The raw JSON stays as an advanced fallback. The controller
   // validates every save and answers a schema error with diagnostics ({key, code}); they show next to the field they name. A stored secret comes back as
   // "[configured]" and is never shown: an empty secret field keeps it.
   import {onMount, untrack} from 'svelte';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import {ui, submit} from '../lib/store.svelte.js';
-  import {put, enc} from '../lib/api.js';
+  import {api, put, enc} from '../lib/api.js';
   import {configParse, settingsFields, settingsDraft, settingsPayload, settingsProblems, settingsDiagnostics, SECRET_MASK} from '../lib/catalog.js';
   let {plugin, adminNeed = '', onsaved} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
@@ -16,7 +18,7 @@
   // The draft starts once from the stored values; a save resets it from the controller's answer.
   let mode = $state(untrack(() => (settingsFields(plugin).length ? 'form' : 'json')));
   let draft = $state(untrack(start)), json = $state(untrack(() => JSON.stringify(plugin.config ?? {}, null, 2)));
-  let server = $state({fields: {}, other: []}), err = $state(''), saved = $state('');
+  let server = $state({fields: {}, other: []}), err = $state(''), saved = $state(''), conflict = $state.raw(null);
   const problems = $derived(settingsProblems(fields, draft.values, draft.configured));
   const parsed = $derived(configParse(json));
   const shown = key => server.fields[key] || problems[key] || '';
@@ -25,20 +27,42 @@
   let clean = {}; const mark = () => { clean = {form: JSON.stringify(draft), json}; }; mark();
   onMount(() => registerDraft({scope: 'view', get label() { return `configuration of ${plugin.manifest.name}`; }, dirty: () => !adminNeed && (mode === 'form' ? JSON.stringify(draft) !== clean.form : json !== clean.json), discard: () => reset(plugin.config)}));
 
-  function reset(config) { draft = settingsDraft(fields, config); json = JSON.stringify(config ?? {}, null, 2); mark(); }
+  function reset(config) { conflict = null; draft = settingsDraft(fields, config); json = JSON.stringify(config ?? {}, null, 2); mark(); }
+  // The save sends the whole configuration without a version, so it is compared with the stored one first. A stored secret has no value here.
+  const asText = values => Object.fromEntries(Object.entries(values).map(([key, v]) => [key, typeof v === 'boolean' ? v : String(v ?? '')]));
+  async function putConfig(config) {
+    const typed = mode === 'form', start = typed ? JSON.parse(clean.form).values : {json: configParse(clean.json).value}, mine = typed ? asText($state.snapshot(draft.values)) : {json: config}, plugins = id;
+    try {
+      const done = await saveOver({what: 'configuration', form: mine, original: start, write: () => put(`/plugins/${enc(plugins)}/config`, {config}), read: async () => {
+        const row = (await api('/plugins')).find(p => p.manifest.id === plugins); if (!row) return null;
+        const now = settingsDraft(fields, row.config);
+        return {form: typed ? now.values : {json: row.config ?? {}}, row, now};
+      }});
+      return done.result ?? done.stored.row;
+    } catch (e) {
+      if (e.newer) {
+        const {row, form, changes} = e.newer;
+        reset(row.config);
+        if (typed) draft.values = form; else json = JSON.stringify(form.json, null, 2);
+        conflict = conflictRows(changes, {json: 'Configuration', ...Object.fromEntries(fields.map(f => [f.key, f.label]))}, c => (fields.find(f => f.key === c.field)?.kind === 'secret' ? 'changed (not shown)' : undefined));
+      }
+      throw e;
+    }
+  }
+  const useNewer = () => { const {form, json: text} = clean; if (allowDiscard({label: `configuration of ${plugin.manifest.name}`, dirty: () => true, discard: () => {}})) { draft = JSON.parse(form); json = text; conflict = null; } };
   async function save() {
     if (blocked) return;
     const config = mode === 'form' ? settingsPayload(fields, draft.values, draft.configured) : parsed.value;
     server = {fields: {}, other: []}; err = ''; saved = '';
     let failure = null;
     const ok = await submit(async () => {
-      try { const r = await put(`/plugins/${enc(id)}/config`, {config}); reset(r?.config ?? config); await onsaved?.(); return r; }
+      try { const r = await putConfig(config); reset(r?.config ?? config); await onsaved?.(); return r; }
       catch (e) { failure = e; throw e; }
     }, `Configuration of ${plugin.manifest.name} saved.`, plugin.manifest.name);
     if (ok) { saved = 'Saved. The controller accepted the configuration.'; return; }
     const d = settingsDiagnostics(fields, failure);
     if (Object.keys(d.fields).length || d.other.length) { server = d; if (mode === 'json' && Object.keys(d.fields).length) server.other = [...d.other, ...Object.entries(d.fields).map(([k, m]) => `${fields.find(f => f.key === k)?.label ?? k}: ${m}`)]; }
-    else err = failure?.detail?.error || ui.failure;
+    else err = failure?.conflict ? '' : failure?.detail?.error || ui.failure;
   }
   const setMode = m => { mode = m; server = {fields: {}, other: []}; err = ''; saved = ''; if (m === 'json') { json = JSON.stringify({...(plugin.config ?? {})}, null, 2); clean.json = json; } };
 </script>
@@ -77,6 +101,7 @@
       {#if fields.length}<p class="hint xs">Advanced. A secret setting shows <code>{SECRET_MASK}</code>: keep that text to keep the stored secret. Set a key to <code>null</code> to remove it.</p>{/if}
       {#if parsed.error}<p class="hint xs err">{parsed.error}</p>{/if}
     {/if}
+    {#if conflict}{#key conflict}<EditConflict what="configuration" save="Save configuration" rows={conflict} disabled={ui.busy} onuse={useNewer} />{/key}{/if}
     <div class="cluster"><button class="btn small" disabled={blocked}>Save configuration</button>{#if mode === 'form'}<button type="button" class="btn small ghost" disabled={ui.busy} onclick={() => { reset(plugin.config); server = {fields: {}, other: []}; err = ''; }}>Discard changes</button>{/if}</div>
     {#if mode === 'form' && Object.keys(problems).length && !Object.keys(server.fields).length}<p class="hint xs" data-settings-problem>Correct the marked settings to save.</p>{/if}
   </form>

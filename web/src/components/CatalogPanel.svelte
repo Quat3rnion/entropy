@@ -14,7 +14,7 @@
   import SkillSource from './SkillSource.svelte';
   import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
-  import {api, post, put, del, enc} from '../lib/api.js';
+  import {api, post, put, del, enc, outcomeUnknown} from '../lib/api.js';
   import {projectOptions, redactText, relTime, clock, shortId} from '../lib/format.js';
   import {looksLikeSecret} from '../lib/management.js';
   import {scopeOf, scopeText, isTrusted, statusLabel, sortRecords, filterRecords, originText, installProblem, mcpView, toolAccess, callableTools, transportText, connectOutcome, accessLabel,
@@ -149,7 +149,7 @@
               {/if}
 
               {#if mcp && isTrusted(r)}
-                {#if cn?.error}<p class="note bad" role="alert" data-connect-error>Connect failed: {cn.error}</p>
+                {#if cn?.error}{@const unknown = outcomeUnknown(cn.error)}<p class="note {unknown ? 'warn' : 'bad'}" role="alert" data-connect-error>{#if unknown}<b>Result not known.</b>{:else}Connect failed:{/if} {cn.error}</p>
                 {:else if cn?.res && !cn.res.known}<p class="note warn" role="status" data-connect-unknown>The controller answered, but not with a handshake result, so nothing is claimed about this server.</p>
                 {:else if cn?.res}
                   <div class="note {cn.res.ok ? 'ok' : 'bad'}" role="status" data-connect-result data-connect-ok={String(cn.res.ok)}>

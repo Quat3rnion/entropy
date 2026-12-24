@@ -3,6 +3,8 @@
   import {api, del, enc, put} from '../lib/api.js';
   import {ui, submit} from '../lib/store.svelte.js';
   import {blockOf} from '../lib/auth.js';
+  import EditConflict from './EditConflict.svelte';
+  import {conflictRows, saveOver} from '../lib/editConflict.js';
   import AcpPrompt from './AcpPrompt.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import PanelSkeleton from './PanelSkeleton.svelte';
@@ -13,7 +15,7 @@
   const required = method => blockOf(ui.auth, method, `${path}/name`, {signedIn: true});
   const saveNeed = $derived(required('PUT')), deleteNeed = $derived(required('DELETE'));
   let agents = $state(null), error = $state(''), writeError = $state('');
-  let draft = $state(null), editing = $state(false), env = $state('');
+  let draft = $state(null), editing = $state(false), env = $state(''), base = null, conflict = $state.raw(null);
   const duplicate = $derived(draft && !editing && agents?.some(a => a.name === draft.name));
   const names = $derived(env.trim() ? env.trim().split(/\s+/) : []);
   const invalid = $derived(names.some(n => !/^[A-Z0-9_]+$/.test(n) || /^(ENTROPY_|OPENCODE_SERVER_)/.test(n)));
@@ -23,10 +25,13 @@
     catch (e) { error = e.message; }
   }
   onMount(load);
+  const agentForm = a => ({command: a.command ?? '', args: [...(a.args ?? [])], env_names: [...(a.env_names ?? [])]});
+  const show = form => { draft = {...draft, command: form.command, args: [...form.args]}; env = form.env_names.join('\n'); };
   async function edit(a) {
     writeError = ''; editing = !!a;
     draft = {name: a?.name ?? '', command: a?.command ?? '', args: [...(a?.args ?? [])]};
     env = (a?.env_names ?? []).join('\n');
+    base = a ? agentForm(a) : null; conflict = null;
     await tick();
     document.getElementById(editing ? 'acp-command' : 'acp-name')?.focus();
   }
@@ -34,7 +39,17 @@
     writeError = '';
     const url = `${path}/${enc(name)}`;
     if (!await submit(async () => {
-      if (record) await put(url, record);
+      if (record && !base) await put(url, record);
+      else if (record) try {
+        // The save sends the whole registration without a version, so it is compared with the stored one first.
+        await saveOver({what: 'agent registration', form: agentForm($state.snapshot(record)), original: base, write: () => put(url, record),
+          read: async () => { const row = (await api(path)).find(a => a.name === name); return row ? {form: agentForm(row)} : null; }});
+      } catch (e) {
+        if (e.newer) { base = e.newer.original; show(e.newer.form); conflict = conflictRows(e.newer.changes, {command: 'Executable', args: 'Arguments', env_names: 'Environment variable names'}, ({field, value}) => (field === 'args' ? value.join('\n') || 'none' : undefined)); }
+        // The next press registers the agent again.
+        else if (e.gone) { base = null; editing = false; agents = agents.filter(a => a.name !== name); }
+        throw e;
+      }
       else await del(url);
       draft = null;
       await load();
@@ -73,6 +88,7 @@
           </label>
           <p class="hint">One name per line. The controller supplies the values if the profile allows them.</p>
           {#if invalid}<p role="alert" class="note warn">Use uppercase letters, numbers and underscores only. Do not enter values or reserved names.</p>{/if}
+          {#if conflict}{#key conflict}<EditConflict what="agent registration" save="Save agent" rows={conflict} disabled={ui.busy} onuse={() => { show(base); conflict = null; }} />{/key}{/if}
           <div class="cluster">
             <button class="btn primary" disabled={ui.busy || !!saveNeed || duplicate || invalid || !draft.command.trim() || !draft.name}>Save agent</button>
             <button class="btn" type="button" disabled={ui.busy} onclick={() => { draft = null; writeError = ''; }}>Cancel</button>

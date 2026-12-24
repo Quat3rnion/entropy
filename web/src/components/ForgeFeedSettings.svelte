@@ -68,13 +68,20 @@
     try {
       const newer = feedForm(await api(`${base}/activity`));
       if (token !== serial) return;
+      if (newer && feedText(newer) === feedText(form) && feedText(newer) !== feedText(JSON.parse(original))) { form = newer; original = JSON.stringify(newer); return; }
       const next = adoptFeed($state.snapshot(form), JSON.parse(original), newer);
       if (next.changes.length) { form = next.form; original = JSON.stringify(newer); changed = next.changes.join('; '); return; }
     } catch (e) { if (token === serial) actionError = e.message; return; }
     finally { checking = false; }
     if (invalid) return;
     const ok = await submit(async () => {
-      const saved = await api(`${base}/activity`, {method: 'PUT', body: JSON.stringify(feedBody(form, JSON.parse(original))), timeout: 60000});
+      let saved;
+      try { saved = await api(`${base}/activity`, {method: 'PUT', body: JSON.stringify(feedBody(form, JSON.parse(original))), timeout: 60000}); }
+      catch (e) {
+        // Without an answer the save can be complete.
+        saved = e.unknown && await api(`${base}/activity`).catch(() => null);
+        if (!saved || feedText(feedForm(saved)) !== feedText(form)) throw e;
+      }
       if (token === serial) take(saved);
     }, 'Forge activity settings saved.', 'Forge activity');
     if (!ok && token === serial) actionError = ui.failure;

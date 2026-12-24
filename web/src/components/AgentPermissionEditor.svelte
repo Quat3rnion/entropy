@@ -1,6 +1,8 @@
 <script>
   import {registerDraft} from '../lib/unsaved.js';
   // The controller evaluates and enforces the rules. The preview below only mirrors its rule so the operator can see which rule would win.
+  import EditConflict from './EditConflict.svelte';
+  import {conflictError, conflictRows, mergeEdit} from '../lib/editConflict.js';
   import InfoNote from './InfoNote.svelte';
   import {onMount, tick, untrack} from 'svelte';
   import RulePicker from './RulePicker.svelte';
@@ -21,7 +23,7 @@
   const readOnly = $derived(embedded && !!adminNeed);
   let saved = $state(null), setErr = $state(''), saveError = $state(''), saveNotice = $state(''), def = $state('deny'), rules = $state([]);
   let savedFlag = $state('unknown'), savedErr = $state(''), defSel = $state();
-  let blockedSave = $state(''), reloadingDraft = $state(false);
+  let conflict = $state.raw(null), blockedSave = $state(''), reloadingDraft = $state(false);
   let probe = $state('');
   const order = $derived(permissionOrder(rules, saved?.order));
   const draft = $derived({default: def, rules, order});
@@ -44,8 +46,17 @@
   }
   function usePolicy(raw) {
     const s = permissionSet(raw);
-    basePolicy = policyKey(raw);
+    basePolicy = policyKey(raw); conflict = null;
     saved = s; def = s.default; rules = s.rules.map(r => ({...r}));
+  }
+  // Another user or an agent changed the policy first. Keep the edited part and show that policy; the next save replaces it.
+  // The rules and their order are one part: rules from two policies are never mixed.
+  function takeNewer(raw, flag) {
+    const now = permissionSet(raw), mine = permissionPayload(def, $state.snapshot(rules), order);
+    const merged = mergeEdit(mine, $state.snapshot(saved), now, [['rules', 'order']]);
+    usePolicy(raw); savedFlag = flag;
+    def = merged.form.default; rules = merged.form.rules.map(r => ({...r}));
+    conflict = conflictRows(merged.changes, {default: 'Default', rules: 'Rules', order: 'Rule order'}, ({field, value}) => (field === 'rules' ? (value ?? []).map((r, i) => `${i + 1}. ${JSON.stringify(r)}`).join('\n') || 'No rules' : undefined));
   }
   export async function reload(keepUntilRead = false) {
     const seq = ++request, path = policyPath;
@@ -81,7 +92,7 @@
   async function save() {
     if (!agent || !saved || adminNeed || ui.busy || reloadingDraft || problem || !(dirty || firstSave)) return;
     const path = policyPath, id = agent, seq = request, base = basePolicy, flag = savedFlag;
-    const message = `Permissions saved for ${id}.`;
+    const message = `Permissions saved for ${id}.`, mine = permissionPayload(def, $state.snapshot(rules), order);
     saveError = ''; saveNotice = ''; blockedSave = '';
     const ok = await submit(async () => {
       let current, currentFlag;
@@ -92,10 +103,17 @@
       }
       if (seq !== request || agent !== id || adminNeed) throw new Error('The policy editor changed. Nothing was saved.');
       if (base !== policyKey(current) || flag !== currentFlag) {
-        blockedSave = flag === 'unknown' ? 'The saved state was not known when this draft opened.' : 'The current policy changed after this draft opened.';
-        throw new Error(blockedSave);
+        // An earlier save without an answer can be complete.
+        if (currentFlag === 'saved' && policyKey(current) === policyKey(mine)) return current;
+        takeNewer(current, currentFlag);
+        throw conflictError('The current policy changed after this draft opened. Your changes are not saved.');
       }
-      return put(path, permissionPayload(def, rules, order));
+      try { return await put(path, mine); }
+      catch (e) {
+        const now = e.unknown && await readPolicy(path).catch(() => null);
+        if (now && policyKey(now) === policyKey(mine)) return now;
+        throw e;
+      }
     }, message, id);
     if (seq !== request) return;
     if (!ok) { saveError = ui.failure; return; }
@@ -198,7 +216,7 @@
     <div class="cluster"><button type="button" class="btn small" onclick={addRule}>Add rule</button></div>
     {#if problem}<p class="hint bad-t" role="status">{problem}</p>{/if}
     <div class="cluster"><button type="button" class="btn primary" onclick={save} disabled={ui.busy || !!problem || !(dirty || firstSave) || !!adminNeed} data-save>{firstSave ? 'Create policy' : 'Save policy'}</button>{#if !readOnly}<RoleNeed need={adminNeed} what="Save policy" />{/if}
-      {#if !blockedSave}<button type="button" class="btn" disabled={!dirty} onclick={reload}>Discard changes</button>{/if}
+      {#if !blockedSave && !conflict}<button type="button" class="btn" disabled={!dirty} onclick={reload}>Discard changes</button>{/if}
       {#if dirty}<span class="faint small">Unsaved changes</span>{/if}</div>
   </fieldset>
   {#if blockedSave}
@@ -206,6 +224,7 @@
       <div role="alert"><p>{blockedSave}</p><p>No policy changes were sent. Reloading replaces only the policy draft.</p></div>
       <button type="button" class="btn small" disabled={ui.busy || reloadingDraft} onclick={() => reload(true)}>Reload current policy</button>
     </div>
+  {:else if conflict}{#key conflict}<EditConflict what="policy" save="Save policy" use="Reload current policy" rows={conflict} disabled={ui.busy || reloadingDraft} onuse={() => reload(true)} />{/key}
   {:else if embedded && saveError}<p class="note bad" role="alert">Policy save was not confirmed: {saveError}</p>
   {:else if embedded && saveNotice && !dirty}<p class="note ok" role="status">{saveNotice}</p>{/if}
 

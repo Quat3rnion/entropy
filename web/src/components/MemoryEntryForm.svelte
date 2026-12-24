@@ -8,7 +8,7 @@
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, put, enc} from '../lib/api.js';
   import {shortId} from '../lib/format.js';
-  import {mergeEdit} from '../lib/editConflict.js';
+  import {conflictError, saveOver} from '../lib/editConflict.js';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {KINDS, SCOPE_TYPES, TITLE_MAX, BODY_MAX, EVIDENCE_MAX, blankEntry, entryToForm, entryProblem, formToEntry, kindOptions, tagWarning, tagsOf, KIND_HELP, entryText, newerRows, scopeLabel} from '../lib/memory.js';
 
@@ -40,22 +40,24 @@
     const body = formToEntry(f, base);
     const ok = await submit(async () => {
       if (!base) return post('/memory/entries', body);
-      try { return await put(`/memory/entries/${enc(base.id)}`, {...body, expected_updated_at: base.updated_at}); }
-      catch (e) { if (e.status === 404) deleted(e); if (e.status === 409) await newer(e); throw e; }
+      const read = async () => {
+        try { const entry = await api(`/memory/entries/${enc(base.id)}`); return {form: entryToForm(entry), version: entry.updated_at, entry}; }
+        catch (e) { if (e.status === 404) return null; throw e; }
+      };
+      try {
+        const done = await saveOver({what: 'entry', form: $state.snapshot(f), original: JSON.parse(original), version: base.updated_at, joined: [['scopeType', 'scopeId']], read,
+          write: () => put(`/memory/entries/${enc(base.id)}`, {...body, expected_updated_at: base.updated_at})});
+        return done.result ?? done.stored.entry;
+      } catch (e) { if (e.status === 404 || e.gone) deleted(e); if (e.newer) takeNewer(e.newer); throw e; }
     }, r => `Memory ${r.title} saved.`, f.title.trim());
     if (!ok) { err = ui.failure; return; }
     onsaved?.();
   }
-  function deleted(cause) { gone = true; conflict = null; onstale?.(); throw new Error('This entry was deleted after you opened it. Nothing was saved.', {cause}); }
+  function deleted(cause) { gone = true; conflict = null; onstale?.(); throw conflictError('This entry was deleted after you opened it. Nothing was saved.', cause); }
   // Someone else saved this entry first. Read that version and keep the typed text; the next save names the version shown here.
-  async function newer(cause) {
-    let fresh;
-    try { fresh = await api(`/memory/entries/${enc(base.id)}`); }
-    catch (e) { if (e.status === 404) deleted(e); throw new Error('This entry changed after you opened it, and the newer version could not be read. Your text is not saved. Try again.', {cause}); }
-    const form = entryToForm(fresh), merged = mergeEdit($state.snapshot(f), JSON.parse(original), form, [['scopeType', 'scopeId']]);
-    conflict = {rows: newerRows(merged.changes, base, fresh, s => scopeLabel(s, ctx, shortId))};
-    f = merged.form; original = JSON.stringify(form); base = fresh; onstale?.();
-    throw new Error('This entry changed after you opened it. Your text is not saved; the newer version is shown.', {cause});
+  function takeNewer({entry: fresh, form, original: start, changes}) {
+    conflict = {rows: newerRows(changes, base, fresh, s => scopeLabel(s, ctx, shortId))};
+    f = form; original = JSON.stringify(start); base = fresh; onstale?.();
   }
   function useNewer() { if (draft.dirty() && !allowDiscard({...draft, discard: () => {}})) return; f = JSON.parse(original); conflict = null; err = ''; }
 </script>

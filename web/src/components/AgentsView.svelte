@@ -13,7 +13,7 @@
   import AgentPermissionEditor from './AgentPermissionEditor.svelte';
   import PhaseModelFields from './PhaseModelFields.svelte';
   import EditConflict from './EditConflict.svelte';
-  import {mergeEdit} from '../lib/editConflict.js';
+  import {conflictRows, sameForm, saveOver} from '../lib/editConflict.js';
   import {phaseKey, targetLabel} from '../lib/phaseModels.js';
   import {ui, submit, need, refreshAgents, projectRows, projectLabel, goTo} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
@@ -38,7 +38,7 @@
   import {agentModelLabel, agentModelUnused, AGENT_MODEL_UNUSED} from '../lib/routing.js';
   import {agentGroups, agentPayload, agentToForm, agentProblem, promptProblem, toolsOf} from '../lib/orchestrator.js';
 
-  let orch = $state(null), orchErr = $state(''), o = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: []});
+  let orch = $state(null), orchErr = $state(''), oConflict = $state.raw(null), o = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: []});
   let globals = $state(null), globalErr = $state(''), pid = $state(ui.project), proj = $state(null), projErr = $state('');
   let ed = $state(null), a = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: []}), saveError = $state('');
   let policyDirty = $state(false);
@@ -47,7 +47,7 @@
     : ed?.scope === 'project' ? createNeed(projectCreatePath(ed.project)) : globalCreateNeed);
   // CC-6: an agent that this principal cannot save opens read-only, and its card says View, not Edit.
   const viewOnly = $derived(!!ed?.name && !!formNeed);
-  let phaseProfile = $state(null), planner = $state(null), editor = $state(null), phaseError = $state('');
+  let phaseProfile = $state(null), planner = $state(null), editor = $state(null), phaseError = $state(''), phaseConflict = $state.raw(null);
   const phaseDirty = $derived(phaseKey(planner) !== phaseKey(phaseProfile?.planner_model) || phaseKey(editor) !== phaseKey(phaseProfile?.editor_model));
   let oPending = $state([]), aPending = $state([]);
   const withPending = f => ({...f, tools: [...f.tools, ...aPending]});
@@ -63,7 +63,7 @@
 
   const orchForm = def => ({name: def.name, soul_md: def.soul_md, system_prompt: def.system_prompt, model: def.model, tools: [...(def.tool_allow ?? [])]});
   function showOrch(def) {
-    orch = def; orchErr = ''; o = orchForm(def); oPending = [];
+    orch = def; orchErr = ''; o = orchForm(def); oPending = []; oConflict = null;
   }
   async function loadOrch() {
     try { showOrch(await api('/agents/global')); }
@@ -82,7 +82,8 @@
   async function loadModelRoutes() { try { modelRoutes = await sharedRead('/model-routes', {account: accountKey(ui.auth)}); } catch { modelRoutes = null; } }
   const reloadAll = async () => { await Promise.all([loadGlobals(), loadProject(true)]); refreshAgents(); };
   onMount(() => { loadOrch(); loadGlobals(); refreshAgents(); loadProviders(); loadModelRoutes(); });
-  onMount(() => registerDraft({scope: 'view', label: 'orchestrator', dirty: () => !!orch && !saveOrchNeed && (JSON.stringify(o) !== JSON.stringify(orchForm(orch)) || oPending.length > 0), discard: () => showOrch(orch)}));
+  const orchDraft = {scope: 'view', label: 'orchestrator', dirty: () => !!orch && !saveOrchNeed && (!sameForm(o, orchForm(orch)) || oPending.length > 0), discard: () => showOrch(orch)};
+  onMount(() => registerDraft(orchDraft));
   onMount(() => registerDraft({scope: 'view', get label() { return ed ? `agent ${ed.name || a.name || 'form'}` : 'phase models'; }, dirty: () => editorDirty(), discard: () => { close(); phaseProfile = null; }}));
   $effect(() => { pid; loadProject(); });
   $effect(() => { if (!pid && ui.project) pid = ui.project; });
@@ -101,7 +102,16 @@
   }
   const openProviders = () => { if (dismiss()) goTo('settings:providers'); };
 
-  const saveOrch = () => submit(async () => { await put('/agents/global', {name: o.name.trim() || 'orchestrator', soul_md: o.soul_md, system_prompt: o.system_prompt, model: o.model.trim(), tool_allow: toolsOf([...o.tools, ...oPending]), scope: 'global'}); await loadOrch(); refreshAgents(); }, 'Orchestrator saved.', 'orchestrator');
+  // The save sends the whole definition without a version, so it is compared with the stored one first.
+  const saveOrch = () => submit(async () => {
+    const form = {...$state.snapshot(o), name: o.name.trim() || 'orchestrator', model: o.model.trim(), tools: toolsOf([...o.tools, ...oPending])};
+    try {
+      await saveOver({what: 'orchestrator', form, original: orchForm(orch), read: async () => { const row = await api('/agents/global'); return {form: orchForm(row), row}; },
+        write: () => put('/agents/global', {name: form.name, soul_md: form.soul_md, system_prompt: form.system_prompt, model: form.model, tool_allow: form.tools, scope: 'global'})});
+    } catch (e) { if (e.newer) { orch = e.newer.row; o = e.newer.form; oPending = []; oConflict = {rows: conflictRows(e.newer.changes, FIELDS, shownValue)}; } throw e; }
+    await loadOrch(); refreshAgents();
+  }, 'Orchestrator saved.', 'orchestrator');
+  function useNewerOrch() { if (allowDiscard(orchDraft)) showOrch(orch); }
   const resetOrch = () => submit(async () => { showOrch(await api('/agents/global/reset', {method: 'POST'})); refreshAgents(); }, 'Orchestrator reset to default.', 'orchestrator');
 
   // A name the controller cannot address in a URL is not removed, and it still answers "deleted". Read the list again to be sure.
@@ -112,19 +122,12 @@
   }
   const storedRows = async form => form.scope === 'project' ? (await api(projectAgentsPath(form.project))).filter(x => typeof x.scope === 'object') : api('/agents/definitions/global');
   const FIELDS = {soul_md: 'SOUL.md', system_prompt: 'System prompt', model: 'Agent model', tools: 'Tool allowlist', planner_model: 'Planner model', editor_model: 'Editor model'};
-  const shownValue = ({field, value}) => field === 'tools' ? (value ?? []).join(', ') : field === 'model' ? value || 'caller decides' : field.endsWith('_model') ? targetLabel(value) || 'not set' : String(value ?? '');
+  const shownValue = ({field, value}) => field === 'tools' ? (value ?? []).join(', ') || 'none' : field === 'model' ? value || 'caller decides' : field.endsWith('_model') ? targetLabel(value) || 'not set' : String(value ?? '');
   // An agent tool or another user saved this agent first. Keep the typed text and show that version; the next save names its revision.
-  async function showNewer(form, cause) {
-    let row;
-    try { row = (await storedRows(form)).find(x => x.name === form.name); }
-    catch { throw new Error('The agent changed after you opened it, and the newer version could not be read. Your changes are not saved. Try again.', {cause}); }
+  function takeNewer(form, {row, form: merged, original, changes}) {
     reloadAll();
-    if (!row) throw new Error('The agent was deleted after you opened it. Your changes are not saved.', {cause});
-    if (ed !== form) throw cause;
-    const newer = agentToForm(row), merged = mergeEdit($state.snapshot(a), JSON.parse(form.initial), newer);
-    const rows = merged.changes.map(c => ({label: FIELDS[c.field] ?? c.field, value: shownValue(c), kept: c.kept}));
-    a = merged.form; ed = {...form, revision: row.revision, initial: JSON.stringify(newer), saved: false, conflict: {rows}};
-    throw new Error('The agent changed after you opened it. Your changes are not saved; the newer version is shown.', {cause});
+    if (ed !== form) return;
+    a = merged; aPending = []; ed = {...form, revision: row.revision, initial: JSON.stringify(original), saved: false, conflict: {rows: conflictRows(changes, FIELDS, shownValue)}};
   }
   function useNewer() {
     const dirty = ed.initial !== JSON.stringify(a) || aPending.length > 0;
@@ -140,8 +143,12 @@
     const {scope, name: editing, project} = form;
     const payload = agentPayload(withPending(a), scope === 'project' ? {project} : 'global');
     if (editing) {
-      try { saved = await api(editPath(form), {method: 'PATCH', body: JSON.stringify({...payload, ...(form.revision ? {before_revision: form.revision} : {})})}); }
-      catch (e) { if (e.status === 409) await showNewer(form, e); throw e; }
+      const read = async () => { const row = (await storedRows(form)).find(x => x.name === editing); return row ? {form: agentToForm(row), version: row.revision, row} : null; };
+      try {
+        const done = await saveOver({what: 'agent', form: agentToForm(payload), original: JSON.parse(form.initial), version: form.revision, read,
+          write: () => api(editPath(form), {method: 'PATCH', body: JSON.stringify({...payload, ...(form.revision ? {before_revision: form.revision} : {})})})});
+        saved = done.result ?? done.stored.row;
+      } catch (e) { if (e.newer) takeNewer(form, e.newer); else if (e.gone) reloadAll(); throw e; }
     } else saved = await post(scope === 'project' ? projectCreatePath(project) : globalCreatePath, payload);
     await reloadAll(); return scope;
   }, s => `${s === 'global' ? 'Global' : 'Project'} agent ${nm} saved. Only the definition was written.`, nm);
@@ -155,15 +162,27 @@
     scope === 'global' ? `Global agent ${d.name} removed.` : `Project agent ${d.name} removed.`, d.name);
 
   function openPhase(d) {
-    close(); phaseProfile = d; phaseError = ''; planner = d.planner_model ?? null; editor = d.editor_model ?? null;
+    close(); phaseProfile = d; phaseError = ''; phaseConflict = null; planner = d.planner_model ?? null; editor = d.editor_model ?? null;
   }
+  const phaseForm = d => ({planner_model: d.planner_model ?? null, editor_model: d.editor_model ?? null});
   async function savePhase() {
     if (!phaseDirty || phaseNeed || !phaseProfile) return;
     const profile = phaseProfile;
     phaseError = '';
     const ok = await submit(async () => {
       const {name, scope} = profile;
-      await api('/agents/phase-models', {method: 'PATCH', body: JSON.stringify({name, scope, planner_model: planner, editor_model: editor})});
+      const form = {planner_model: $state.snapshot(planner), editor_model: $state.snapshot(editor)};
+      try {
+        await saveOver({what: 'agent', form, original: phaseForm(profile), read: async () => {
+          const row = (await storedRows(typeof scope === 'object' ? {scope: 'project', project: scope.project} : {scope: 'global'})).find(x => x.name === name);
+          return row ? {form: phaseForm(row), row} : null;
+        }, write: () => api('/agents/phase-models', {method: 'PATCH', body: JSON.stringify({name, scope, ...form})})});
+      } catch (e) {
+        if (e.newer && phaseProfile === profile) {
+          phaseProfile = e.newer.row; planner = e.newer.form.planner_model ?? null; editor = e.newer.form.editor_model ?? null; phaseConflict = {rows: conflictRows(e.newer.changes, FIELDS, shownValue)};
+        }
+        throw e;
+      }
       await reloadAll();
     }, 'Phase models saved.', profile.name);
     if (phaseProfile === profile) { if (ok) phaseProfile = null; else phaseError = ui.failure; }
@@ -212,6 +231,7 @@
           <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={o.soul_md}></textarea></label>
           <label class="field"><span>System prompt</span><textarea rows="4" bind:value={o.system_prompt}></textarea></label>
           <RulePicker label="Tool allowlist" multiple bind:values={o.tools} bind:pending={oPending} mode="exact" placeholder="Search tools, or type a name" />
+          {#if oConflict}{#key oConflict}<EditConflict what="orchestrator" save="Save orchestrator" rows={oConflict.rows} disabled={ui.busy} onuse={useNewerOrch} />{/key}{/if}
           <div class="cluster">
             <button class="btn primary" disabled={ui.busy || !!saveOrchNeed}>Save orchestrator</button>
             {#if orch.is_default === false}
@@ -272,6 +292,7 @@
           <PhaseModelFields bind:planner bind:editor project={phaseProfile.scope?.project} disabled={ui.busy || !!phaseNeed} onproviders={openProviders} />
         </div>
         <div class="agent-editor-actions">
+          {#if phaseConflict}{#key phaseConflict}<EditConflict what="agent" save="Save phase models" rows={phaseConflict.rows} disabled={ui.busy} onuse={() => { if (allowDiscard({label: 'phase models', dirty: () => phaseDirty, discard: () => {}})) openPhase(phaseProfile); }} />{/key}{/if}
           {#if phaseError}<p class="note bad" role="alert" data-row-error>{phaseError}</p>{/if}
           <div class="cluster">
             <button class="btn primary" disabled={ui.busy || !!phaseNeed || !phaseDirty}>Save phase models</button>
