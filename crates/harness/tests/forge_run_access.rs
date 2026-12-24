@@ -92,7 +92,7 @@ impl Fixture {
             project,
             card,
             state,
-            at: (Utc::now() + TimeDelta::seconds(1)).to_rfc3339(),
+            at: (Utc::now() + TimeDelta::minutes(10)).to_rfc3339(),
             _repo: repo,
         };
         fixture.set(run, list, checks);

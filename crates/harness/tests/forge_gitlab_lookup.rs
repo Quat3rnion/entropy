@@ -80,7 +80,7 @@ impl Fixture {
     fn new(source_project: u64, first_status: u16, running: bool) -> Self {
         let dir = Controller::scratch("gitlab-lookup");
         let status = Arc::new(AtomicU16::new(first_status));
-        let at = (Utc::now() + TimeDelta::seconds(30)).to_rfc3339();
+        let at = (Utc::now() + TimeDelta::minutes(10)).to_rfc3339();
         let client = serve(source_project, status.clone(), at);
         let api = Api::new(Arc::new(
             Controller::open_fixture(&dir, 2)

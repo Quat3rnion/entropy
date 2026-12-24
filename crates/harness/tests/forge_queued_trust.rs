@@ -307,7 +307,7 @@ const NOT_A_MEMBER: u16 = 299;
 fn gitlab(users: Arc<AtomicU16>, bot: Arc<AtomicU16>, members: Arc<AtomicU16>) -> Arc<GitLab> {
     let server = Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr());
-    let at = (Utc::now() + TimeDelta::seconds(30)).to_rfc3339();
+    let at = (Utc::now() + TimeDelta::minutes(10)).to_rfc3339();
     std::thread::spawn(move || {
         while let Ok(request) = server.recv() {
             let url = request.url().to_owned();
