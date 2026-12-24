@@ -39,6 +39,7 @@
 - Keep one scratch controller for the whole check. Do not stop and start a controller between checks.
 - The `attributed_edit` tool reports what each edit changed. Do not run `git status` or `git diff` after every edit to confirm it.
 - Browser suite is read-only by default: non-GET `/api` requests fail the test. `BASE_URL` selects the target; `test/browser/scratch.sh` builds, seeds and runs against a scratch controller. See `web/test/browser/README.md`.
+- For a change to a form or a save path, also run its suites with `WITH_WRITES=1 bash web/test/browser/scratch.sh`. The read pass uses mocked answers and cannot show how the real controller stores a record and then reports an error.
 - Release install/backup/restore: `scripts/install.sh`, `scripts/backup.sh`, `scripts/restore.sh`. `ENTROPY_SKIP_SYSTEM=1` skips useradd/systemd when testing locally.
 
 ### Reproduce GitHub CI locally
@@ -63,6 +64,7 @@
 - Do not let two worktrees build into one `CARGO_TARGET_DIR` at the same time. Cargo can link the `harness` library of the other worktree into your test binaries, and the results are then false. Use one target directory per worktree, or hold one lock for the whole build and test and `touch` the changed sources first.
 - The full `cargo test -p harness` build needs about 30 GiB for the test binaries. When the disk is short, run the integration tests in batches with `--test <name>` and delete each batch's binaries from `debug/deps`.
 - Use the newest crate version that meets the dependency cooldown. Check `cargo search <crate> --limit 1` before adding a crate.
+- In Rust tests, give a wait for something that must come at least 60 seconds (`TEST_WAIT`), and date fixture events some minutes ahead. A loaded disk makes shorter limits fail. Keep `TMPDIR` short: a socket path has a limit of about 108 characters.
 - For tests with loopback fixtures, set `NO_PROXY=127.0.0.1,localhost` and `no_proxy=127.0.0.1,localhost` inside the transient `systemd-run` user service. Also pass `--setenv=PATH` (or `-E PATH`): the user manager's default PATH has no `~/.cargo/bin`, so m38 cannot find `rust-analyzer`.
 - Use `Controller::open_fixture` in Rust tests. It seeds a local pricing catalog and disables downloads. For a spawned controller binary, seed with `Controller::seed_fixture_catalog` and set a loopback pricing URL. To check for accidental default pricing requests, run `python3 scripts/test-rust-offline-pricing.py`.
 
