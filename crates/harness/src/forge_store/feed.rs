@@ -173,6 +173,7 @@ impl ForgeStore {
         now: DateTime<Utc>,
         interval: u32,
         state: Option<&str>,
+        incomplete: bool,
         events: &[(Activity, Access)],
     ) -> Result<()> {
         let mut db = self.lock()?;
@@ -206,7 +207,14 @@ impl ForgeStore {
             added += new;
         }
         // Keep a lookback for late-arriving records; the unique ID absorbs overlap.
-        row.since = link.created_at.max(now - TimeDelta::hours(1));
+        // After a read that failed, keep the start so that it is read again,
+        // but not so far back that each poll grows without end.
+        let back = if incomplete {
+            row.since.max(now - TimeDelta::days(7))
+        } else {
+            now - TimeDelta::hours(1)
+        };
+        row.since = link.created_at.max(back);
         row.quiet = if added > 0 { 0 } else { (row.quiet + 1).min(4) };
         row.next_at = delay(now, interval, row.quiet.saturating_sub(1));
         save_poll(&tx, &link.card_id, item, &row)?;
@@ -253,9 +261,85 @@ impl ForgeStore {
     }
 
     pub(crate) fn finish_feed_delivery(&self, event: &str) -> Result<()> {
+        // The access record stays until the review of handed over text ends it.
+        self.lock()?
+            .execute("UPDATE forge_activity SET pending=0 WHERE id=?1", [event])
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// The card, project and row of one event.
+    pub(crate) fn feed_event(&self, id: &str) -> Result<Option<(String, String, Activity)>> {
+        self.lock()?
+            .query_row(
+                "SELECT card,project,payload FROM forge_activity WHERE id=?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(err)?
+            .map(|(card, project, payload)| {
+                Ok((card, project, serde_json::from_str(&payload).map_err(err)?))
+            })
+            .transpose()
+    }
+
+    /// Delivered events whose text can still wait for a model.
+    pub(crate) fn handed_over_feed(&self) -> Result<Vec<(String, String, Activity)>> {
+        let db = self.lock()?;
+        let mut stmt = db
+            .prepare(
+                "SELECT a.card,a.project,a.payload FROM forge_access x
+                 JOIN forge_activity a ON a.id=x.event WHERE NOT a.pending",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(err)?;
+        rows.map(|row| {
+            let (card, project, payload) = row.map_err(err)?;
+            Ok((card, project, serde_json::from_str(&payload).map_err(err)?))
+        })
+        .collect()
+    }
+
+    pub(crate) fn forget_feed_access(&self, event: &str) -> Result<()> {
+        self.lock()?
+            .execute("DELETE FROM forge_access WHERE event=?1", [event])
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Keep a refusal of a handed over event for good.
+    pub(crate) fn refuse_feed_event(&self, event: &Activity) -> Result<()> {
         let mut db = self.lock()?;
         let tx = db.transaction().map_err(err)?;
-        tx.execute("UPDATE forge_activity SET pending=0 WHERE id=?1", [event])
+        tx.execute(
+            "UPDATE forge_activity SET payload=?2,pending=0 WHERE id=?1",
+            params![event.id, serde_json::to_string(event).map_err(err)?],
+        )
+        .map_err(err)?;
+        tx.execute("DELETE FROM forge_access WHERE event=?1", [&event.id])
+            .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    pub(crate) fn drop_feed_event(&self, event: &str) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction().map_err(err)?;
+        tx.execute("DELETE FROM forge_activity WHERE id=?1", [event])
             .map_err(err)?;
         tx.execute("DELETE FROM forge_access WHERE event=?1", [event])
             .map_err(err)?;

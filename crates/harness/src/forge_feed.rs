@@ -7,11 +7,14 @@ use crate::forge::{
     CardChange, CardContext, ForgeError,
 };
 pub use crate::forge::{EventKind, FeedForge, Item, Observation, RemoteEvent};
-use crate::forge_store::{ForgeLink, ForgeLinkKind};
+use crate::forge::{BOT_CHECK, RUN_DENIED, RUN_GONE};
+use crate::forge_store::{ForgeLink, ForgeLinkKind, ForgeStore};
+use crate::notifications::NotificationStore;
+use crate::sessions::InjectionState;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
@@ -130,6 +133,99 @@ pub(crate) struct Access {
     subject: Option<String>,
     tries: u32,
     next_at: DateTime<Utc>,
+    /// The token cannot read the workflow run of this check.
+    #[serde(default)]
+    unreadable: bool,
+    /// While the bot check waits: the settings at the poll permitted the
+    /// author. A confirmed person does not undo a refusal.
+    #[serde(default)]
+    allowed: bool,
+}
+
+const DENIED_NOTICE: &str = "Entropy did not trust this check. GitHub did not let Entropy read its workflow run. Give the GitHub token read access to Actions.";
+const GONE_NOTICE: &str =
+    "Entropy did not trust this check. GitHub has no record of its workflow run.";
+
+#[derive(PartialEq, Eq)]
+enum Verdict {
+    Allowed,
+    /// The last access lookup got no answer.
+    Unknown,
+    Refused,
+}
+
+/// Decides whether forge text that waits for a model can still reach it.
+/// Each handover and each settings change holds the same turn, so that a
+/// change cannot fall between a check and a read. No forge call is made here.
+pub(crate) struct ForgeGate {
+    turn: Mutex<()>,
+    store: Arc<ForgeStore>,
+    notifications: Arc<NotificationStore>,
+}
+
+impl std::fmt::Debug for ForgeGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ForgeGate")
+    }
+}
+
+impl ForgeGate {
+    pub(crate) fn new(store: Arc<ForgeStore>, notifications: Arc<NotificationStore>) -> Self {
+        Self {
+            turn: Mutex::new(()),
+            store,
+            notifications,
+        }
+    }
+
+    pub(crate) fn hold(&self) -> MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn verdict(&self, project: &str, event: &Activity) -> Result<Verdict, String> {
+        let settings = self.store.feed_settings(project)?;
+        if event.not_on_allowlist || !settings.enabled {
+            return Ok(Verdict::Refused);
+        }
+        let allowed = match settings.mode() {
+            FeedMode::Anyone => true,
+            FeedMode::Listed => settings.lists(&event.item.host, event.author.as_deref()),
+            FeedMode::Collaborators => match self.store.feed_access(&event.id)? {
+                Some(access) if access.subject.is_some() => return Ok(Verdict::Unknown),
+                access => access.is_some_and(|access| has_access(event.kind, access.write)),
+            },
+        };
+        Ok(if allowed {
+            Verdict::Allowed
+        } else {
+            Verdict::Refused
+        })
+    }
+
+    /// Record that the text of this event cannot guide a run, and notify.
+    fn refuse(&self, card: &str, event: &mut Activity) -> Result<(), String> {
+        self.notifications.forge_event(
+            &event.id,
+            card,
+            &format!("Forge: {}", event.label),
+            &event.untrusted_quote(),
+        )?;
+        event.not_on_allowlist = true;
+        self.store.refuse_feed_event(event)
+    }
+
+    /// Whether a queued entry can reach a model now. A refusal is final.
+    /// The caller holds the turn.
+    pub(crate) fn admit(&self, event: &str) -> Result<bool, String> {
+        let Some((card, project, mut event)) = self.store.feed_event(event)? else {
+            return Ok(false);
+        };
+        if self.verdict(&project, &event)? == Verdict::Allowed {
+            return Ok(true);
+        }
+        self.refuse(&card, &mut event)?;
+        Ok(false)
+    }
 }
 
 fn is_check(kind: EventKind) -> bool {
@@ -303,7 +399,16 @@ impl Controller {
                 ready.people.push(person);
             }
         }
-        self.forge.save_feed_settings(project, &ready)?;
+        let gate = self.sessions.forge_gate();
+        {
+            let _turn = gate.map(|gate| gate.hold());
+            self.forge.save_feed_settings(project, &ready)?;
+        }
+        // Take back what the new settings refuse. The check at the handover
+        // still applies if this fails.
+        if let Err(err) = self.review_forge_handovers(Utc::now(), false) {
+            eprintln!("Could not review queued forge events: {err}");
+        }
         Ok(ready)
     }
 
@@ -394,6 +499,7 @@ impl Controller {
             self.forge.remember_published_link(&link)?;
         }
         self.deliver_forge_events(now)?;
+        self.review_forge_handovers(now, true)?;
         for project in self.board.projects().map_err(|err| err.to_string())? {
             let settings = self.forge.feed_settings(&project.id)?;
             if !settings.enabled {
@@ -460,13 +566,35 @@ impl Controller {
                     {
                         continue;
                     }
-                    let trusted = settings.trusts(&item.host, &event);
+                    let notice = match event.access_pending.as_deref() {
+                        Some(RUN_DENIED) => Some(DENIED_NOTICE),
+                        Some(RUN_GONE) => Some(GONE_NOTICE),
+                        _ => None,
+                    };
+                    let pending = event.access_pending.as_ref().filter(|_| notice.is_none());
+                    // An author who can be a bot waits in every mode.
+                    let bot_unknown = pending.is_some_and(|s| s.starts_with(BOT_CHECK));
+                    let allowed = settings.trusts(&item.host, &event);
+                    let trusted = !bot_unknown && allowed;
                     // A refusal by the list is final. Only a missing access
                     // answer is asked for again.
-                    let subject = event
-                        .access_pending
-                        .filter(|_| trusted || settings.mode() == FeedMode::Collaborators);
+                    let unknown_access = allowed || settings.mode() == FeedMode::Collaborators;
+                    let subject =
+                        pending
+                            .filter(|_| bot_unknown || unknown_access)
+                            .map(|pending| {
+                                match pending.strip_prefix(BOT_CHECK) {
+                                    // The list refused: no access answer changes it.
+                                    Some(rest) if !unknown_access => {
+                                        let id = rest.split(':').next().unwrap_or(rest);
+                                        format!("{BOT_CHECK}{id}")
+                                    }
+                                    _ => pending.clone(),
+                                }
+                            });
                     let access = Access {
+                        unreadable: !trusted && notice == Some(DENIED_NOTICE),
+                        allowed,
                         write: event.write_access,
                         tries: 0,
                         next_at: now
@@ -496,6 +624,9 @@ impl Controller {
                             _ => {}
                         }
                     }
+                    if let Some(notice) = notice.filter(|_| !trusted) {
+                        body = format!("{notice}\n\n{body}");
+                    }
                     let row = Activity {
                         id,
                         item: item.clone(),
@@ -518,6 +649,7 @@ impl Controller {
                     now,
                     settings.interval_seconds,
                     observed.state.as_deref(),
+                    observed.incomplete,
                     &activity,
                 )?;
                 self.deliver_forge_events(now)
@@ -576,8 +708,8 @@ impl Controller {
 
     /// Whether a pending event is trusted under the present mode, people and
     /// access. It never trusts an event that was refused before. `None` means
-    /// that the access is not known yet. No database lock is held while the
-    /// forge is asked.
+    /// that the answer is not known yet, or that the author is a bot and the
+    /// event is removed. No database lock is held while the forge is asked.
     fn trust_now(
         &self,
         card: &str,
@@ -587,7 +719,7 @@ impl Controller {
     ) -> Result<Option<bool>, String> {
         let stored = self.forge.feed_access(&event.id)?;
         // An event that waits for its first access answer is not refused yet.
-        let held =
+        let mut held =
             event.not_on_allowlist && stored.as_ref().is_some_and(|row| row.subject.is_some());
         if event.not_on_allowlist && !held {
             return Ok(Some(false));
@@ -598,10 +730,19 @@ impl Controller {
             subject: None,
             tries: 0,
             next_at: now,
+            unreadable: false,
+            allowed: false,
         });
-        let needs_access =
-            held || self.forge.feed_settings(project)?.mode() == FeedMode::Collaborators;
-        if needs_access {
+        let present = self.forge.feed_settings(project)?;
+        // With the feed off nothing guides a run, and nothing is asked.
+        if !present.enabled {
+            event.not_on_allowlist = true;
+            access.subject = None;
+            self.forge.save_feed_decision(event, &access)?;
+            return Ok(Some(false));
+        }
+        let mut notice = None;
+        if held || present.mode() == FeedMode::Collaborators {
             let recheck = !is_check(event.kind)
                 && access.write == Some(true)
                 && now >= access.next_at
@@ -612,16 +753,50 @@ impl Controller {
                 None => event.author.clone().filter(|_| recheck),
             };
             if let Some(subject) = subject {
-                let settings = self.forge.feed_settings(project)?;
-                if !settings.enabled || self.forge.feed_rate_limited(&event.item.host, now)? {
+                if self.forge.feed_rate_limited(&event.item.host, now)? {
                     return Ok(None);
                 }
-                let project = self.board.project(project).map_err(|err| err.to_string())?;
-                match self
-                    .event_reader(&project, card, &event.item)
-                    .and_then(|reader| reader.write_access(&event.item, &subject))
-                {
-                    Ok(answer) => {
+                // A bot check can come before an access lookup.
+                let (asked, next) = match subject.strip_prefix(BOT_CHECK) {
+                    Some(rest) => {
+                        let (id, next) = rest
+                            .split_once(':')
+                            .map_or((rest, None), |(id, next)| (id, Some(next.to_owned())));
+                        (format!("{BOT_CHECK}{id}"), Some(next))
+                    }
+                    None => (subject.clone(), None),
+                };
+                match (self.ask_access(card, project, &event.item, &asked), next) {
+                    (Err(ForgeError::RateLimited(retry)), _) => {
+                        self.defer_forge_feed(&event.item, retry, &present, now)?;
+                        access.subject = Some(subject);
+                        self.forge.save_feed_decision(event, &access)?;
+                        return Ok(None);
+                    }
+                    // A confirmed bot stays skipped.
+                    (Ok(Some(false)), Some(_)) => {
+                        self.forge.drop_feed_event(&event.id)?;
+                        return Ok(None);
+                    }
+                    (Ok(Some(true)), Some(next)) => {
+                        // An event that waits for an access answer keeps the
+                        // strict path. One that was refused stays refused.
+                        if !access.allowed && next.is_none() {
+                            access.subject = None;
+                            self.forge.save_feed_decision(event, &access)?;
+                            return Ok(Some(false));
+                        }
+                        // Only this mode asks for more than the list does.
+                        let ask = !access.allowed || present.mode() == FeedMode::Collaborators;
+                        held &= ask;
+                        access.subject = next.filter(|_| ask);
+                        if access.subject.is_some() {
+                            access.next_at = now;
+                            self.forge.save_feed_decision(event, &access)?;
+                            return Ok(None);
+                        }
+                    }
+                    (Ok(answer), None) => {
                         if let Some(write) = answer {
                             // A check that is not from outside has no value.
                             access.write = (!is_check(event.kind) || !write).then_some(write);
@@ -629,13 +804,19 @@ impl Controller {
                         access.subject = None;
                         access.next_at = now + TimeDelta::seconds(ACCESS_FRESH_SECONDS);
                     }
-                    Err(ForgeError::RateLimited(retry)) => {
-                        self.defer_forge_feed(&event.item, retry, &settings, now)?;
-                        access.subject = Some(subject);
-                        self.forge.save_feed_decision(event, &access)?;
-                        return Ok(None);
+                    (Err(err @ (ForgeError::Denied | ForgeError::MissingReview)), None)
+                        if asked.starts_with("run:") =>
+                    {
+                        access.unreadable = matches!(err, ForgeError::Denied);
+                        notice = Some(if access.unreadable {
+                            DENIED_NOTICE
+                        } else {
+                            GONE_NOTICE
+                        });
+                        access.write = Some(false);
+                        access.subject = None;
                     }
-                    Err(_) => {
+                    (_, bot_check) => {
                         access.tries += 1;
                         if access.tries < ACCESS_TRIES {
                             let wait = (60_i64 << access.tries.min(6)).min(3_600);
@@ -646,6 +827,12 @@ impl Controller {
                         }
                         access.write = Some(false);
                         access.subject = None;
+                        // An author who can be a bot is refused in every mode.
+                        if bot_check.is_some() {
+                            event.not_on_allowlist = true;
+                            self.forge.save_feed_decision(event, &access)?;
+                            return Ok(Some(false));
+                        }
                     }
                 }
             }
@@ -656,10 +843,189 @@ impl Controller {
             || settings.lists(&event.item.host, event.author.as_deref());
         let by_access = !(held || settings.mode() == FeedMode::Collaborators)
             || has_access(event.kind, access.write);
-        let trusted = listed && by_access;
+        let trusted = settings.enabled && listed && by_access;
         event.not_on_allowlist = !trusted;
+        if let Some(notice) = notice.filter(|_| !trusted) {
+            event.text = clean_text(&format!("{notice}\n\n{}", event.text));
+        }
         self.forge.save_feed_decision(event, &access)?;
         Ok(Some(trusted))
+    }
+
+    /// Ask the forge about the author. No database lock is held.
+    fn ask_access(
+        &self,
+        card: &str,
+        project: &str,
+        item: &Item,
+        subject: &str,
+    ) -> Result<Option<bool>, ForgeError> {
+        let project = self
+            .board
+            .project(project)
+            .map_err(|err| ForgeError::Read(err.to_string()))?;
+        self.event_reader(&project, card, item)
+            .and_then(|reader| reader.write_access(item, subject))
+    }
+
+    /// The session that holds this event unread.
+    fn unread_forge_entry(&self, card: &str, event: &str) -> Result<Option<String>, String> {
+        let id = format!("forge-{event}");
+        for session in self
+            .sessions
+            .card_sessions(card)
+            .map_err(|err| err.to_string())?
+        {
+            if self
+                .sessions
+                .injections(&session)
+                .map_err(|err| err.to_string())?
+                .iter()
+                .any(|entry| entry.id == id && entry.state == InjectionState::Pending)
+            {
+                return Ok(Some(session));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Check the text that was handed over and that no model has read: queued
+    /// entries and rework text for the next run. A refused one is taken back.
+    /// With `ask`, an old access answer is asked for again.
+    fn review_forge_handovers(&self, now: DateTime<Utc>, ask: bool) -> Result<(), String> {
+        let Some(gate) = self.sessions.forge_gate() else {
+            return Ok(());
+        };
+        for (card_id, project, event) in self.forge.handed_over_feed()? {
+            let mut queued = self.unread_forge_entry(&card_id, &event.id)?;
+            if queued.is_none() {
+                let quoted = event.untrusted_quote();
+                let events = self.board.events(&card_id).map_err(|err| err.to_string())?;
+                let kept = events
+                    .iter()
+                    .rposition(|row| row.kind == "forge.feed_rework" && row.detail == quoted);
+                let taken = kept.is_some_and(|at| {
+                    events[at..]
+                        .iter()
+                        .any(|row| row.kind == "attempt.reserved")
+                });
+                let running = taken
+                    && self
+                        .board
+                        .card(&card_id)
+                        .map_err(|err| err.to_string())?
+                        .status
+                        == CardStatus::Running;
+                // The run that takes the text can still be at its start.
+                if running {
+                    continue;
+                }
+                if kept.is_none() || taken {
+                    self.forge.forget_feed_access(&event.id)?;
+                    continue;
+                }
+            }
+            if ask {
+                self.refresh_forge_access(&card_id, &project, &event, now, gate)?;
+            }
+            let _turn = gate.hold();
+            let Some((_, _, mut event)) = self.forge.feed_event(&event.id)? else {
+                continue;
+            };
+            // Read again under the turn: a model can have taken the entry.
+            if queued.is_some() {
+                queued = self.unread_forge_entry(&card_id, &event.id)?;
+                if queued.is_none() {
+                    continue;
+                }
+            }
+            if event.not_on_allowlist || gate.verdict(&project, &event)? != Verdict::Refused {
+                continue;
+            }
+            if let Some(session) = queued {
+                self.sessions
+                    .update_queue(&session, &format!("forge-{}", event.id), None, None, true)
+                    .map_err(|err| err.to_string())?;
+            }
+            gate.refuse(&card_id, &mut event)?;
+        }
+        Ok(())
+    }
+
+    /// Ask again for an access answer that a handed over event relies on.
+    /// Without an answer the access is unknown.
+    fn refresh_forge_access(
+        &self,
+        card: &str,
+        project: &str,
+        event: &Activity,
+        now: DateTime<Utc>,
+        gate: &ForgeGate,
+    ) -> Result<(), String> {
+        let settings = self.forge.feed_settings(project)?;
+        let Some(access) = self.forge.feed_access(&event.id)? else {
+            return Ok(());
+        };
+        if !settings.enabled
+            || settings.mode() != FeedMode::Collaborators
+            || event.not_on_allowlist
+            || now < access.next_at
+        {
+            return Ok(());
+        }
+        let author = event
+            .author
+            .clone()
+            .filter(|_| !is_check(event.kind) && access.write == Some(true));
+        let Some(subject) = access.subject.clone().or(author) else {
+            return Ok(());
+        };
+        let answer = if self.forge.feed_rate_limited(&event.item.host, now)? {
+            Err(ForgeError::Read("rate limited".into()))
+        } else {
+            self.ask_access(card, project, &event.item, &subject)
+        };
+        if let Err(ForgeError::RateLimited(retry)) = &answer {
+            self.defer_forge_feed(&event.item, *retry, &settings, now)?;
+        }
+        let _turn = gate.hold();
+        let Some((_, _, event)) = self.forge.feed_event(&event.id)? else {
+            return Ok(());
+        };
+        if event.not_on_allowlist {
+            return Ok(());
+        }
+        let mut access = access;
+        access.next_at = now + TimeDelta::seconds(ACCESS_FRESH_SECONDS);
+        access.subject = None;
+        match answer {
+            Ok(Some(write)) => {
+                access.write = (!is_check(event.kind) || !write).then_some(write);
+            }
+            Ok(None) => {}
+            Err(ForgeError::Denied | ForgeError::MissingReview) if subject.starts_with("run:") => {
+                access.write = Some(false);
+            }
+            Err(_) => {
+                access.subject = Some(subject);
+                access.next_at = now + TimeDelta::seconds(60);
+            }
+        }
+        self.forge.save_feed_decision(&event, &access)
+    }
+
+    /// Whether rework text that was kept for a run can reach its model now.
+    pub(crate) fn admit_forge_rework(&self, card: &str, quoted: &str) -> Result<bool, String> {
+        let Some(gate) = self.sessions.forge_gate() else {
+            return Ok(false);
+        };
+        let _turn = gate.hold();
+        for event in self.forge.feed_activity(card)? {
+            if event.untrusted_quote() == quoted && gate.admit(&event.id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn deliver_forge_events(&self, now: DateTime<Utc>) -> Result<(), String> {
@@ -689,6 +1055,8 @@ impl Controller {
             let Some(allowed) = self.trust_now(&card_id, &card.project_id, &mut event, now)? else {
                 continue;
             };
+            // The decision can add the reason to the text.
+            let quoted = event.untrusted_quote();
             let did_deliver = if allowed {
                 let queued = self
                     .sessions
@@ -710,9 +1078,21 @@ impl Controller {
                         card_change(CardContext::Activity, &outcome) == CardChange::Rework
                     })
                 {
-                    self.board
-                        .forge_rework(&card_id, &event, &quoted)
-                        .map_err(|err| err.to_string())?
+                    let gate = self.sessions.forge_gate();
+                    let _turn = gate.map(|gate| gate.hold());
+                    match gate {
+                        // The settings can have changed since the decision.
+                        Some(gate)
+                            if gate.verdict(&card.project_id, &event)? != Verdict::Allowed =>
+                        {
+                            gate.refuse(&card_id, &mut event)?;
+                            true
+                        }
+                        _ => self
+                            .board
+                            .forge_rework(&card_id, &event, &quoted)
+                            .map_err(|err| err.to_string())?,
+                    }
                 } else {
                     false
                 }
@@ -720,8 +1100,19 @@ impl Controller {
                 false
             };
             if !did_deliver {
+                // One notice a day for each card and repository tells that the
+                // token cannot read workflow runs.
+                let unreadable = self
+                    .forge
+                    .feed_access(&event.id)?
+                    .is_some_and(|access| access.unreadable);
+                let notice = if unreadable {
+                    format!("actions:{card_id}:{}:{}", event.item.repo, now.date_naive())
+                } else {
+                    event.id.clone()
+                };
                 self.notifications.forge_event(
-                    &event.id,
+                    &notice,
                     &card_id,
                     &format!("Forge: {}", event.label),
                     &quoted,

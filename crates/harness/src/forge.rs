@@ -15,7 +15,9 @@ mod publication;
 mod reading;
 mod remote;
 
-pub(crate) use activity::{feed_reader, github_item, github_items};
+pub(crate) use activity::{
+    feed_reader, github_item, github_items, BOT_CHECK, RUN_DENIED, RUN_GONE,
+};
 pub use activity::{EventKind, FeedForge, Observation, RemoteEvent};
 pub(crate) use disposition::{card_change, CardChange, Context as CardContext};
 pub(crate) use outcomes::{log_tail, WaitFor};

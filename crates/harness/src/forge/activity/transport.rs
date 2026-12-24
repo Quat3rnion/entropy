@@ -1,4 +1,5 @@
 use super::{EventKind, FeedForge, Item, Observation, RemoteEvent};
+use super::{BOT_CHECK, RUN_DENIED, RUN_GONE};
 use crate::board::Project;
 use crate::controller::Controller;
 use crate::forge::github_client::GitHub;
@@ -119,6 +120,35 @@ fn outside_run(item: &Item, pull: &Value, run: &Value, identity: &str) -> bool {
 /// it. Another try gives the same answer.
 fn refused(err: &ForgeError, status: u16) -> bool {
     matches!(err, ForgeError::Read(message) if message.contains(&format!("HTTP {status}")))
+}
+
+/// What GitHub says about the workflow run of a check.
+enum RunRead {
+    Run(Value),
+    /// The token cannot read workflow runs.
+    Denied,
+    /// The token can read runs and this one does not exist.
+    Gone,
+    /// A temporary failure.
+    Unknown,
+}
+
+fn read_run(cli: &GitHub, repo: &str, run: u64) -> Result<RunRead, ForgeError> {
+    let denied = |err: &ForgeError| refused(err, 403) || refused(err, 404);
+    match cli.feed_api(&format!("repos/{repo}/actions/runs/{run}")) {
+        Ok(details) => Ok(RunRead::Run(details)),
+        // GitHub also answers 404 for what a token cannot see. The list of
+        // runs shows which of the two it is.
+        Err(err) if refused(&err, 404) => {
+            match cli.feed_api(&format!("repos/{repo}/actions/runs?per_page=1")) {
+                Ok(_) => Ok(RunRead::Gone),
+                Err(err) if denied(&err) => Ok(RunRead::Denied),
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) if refused(&err, 403) => Ok(RunRead::Denied),
+        Err(err) => Err(err),
+    }
 }
 
 fn required(value: &Value, field: &str) -> Result<String, ForgeError> {
@@ -283,6 +313,7 @@ impl FeedForge for GitHub {
         }
         let mut state = gh_item_state(&issue_row);
         let mut outside = false;
+        let mut incomplete = false;
         if item.kind == ForgeLinkKind::MergeRequest {
             let pull = format!("repos/{}/pulls/{}", item.repo, item.number);
             let pr = self.feed_api(&pull)?;
@@ -321,7 +352,10 @@ impl FeedForge for GitHub {
                 }
             }
             if let Some(revision) = &sha(text(&pr, "/head/sha")) {
-                events.extend(github_pushes(self, item, &pr, since)?);
+                match github_pushes(self, item, &pr, since)? {
+                    Some(pushes) => events.extend(pushes),
+                    None => incomplete = true,
+                }
                 let mut workflows = HashMap::new();
                 let no_longer_head =
                     |row: &Value| row["head_sha"].as_str().is_some_and(|sha| sha != revision);
@@ -363,28 +397,33 @@ impl FeedForge for GitHub {
                                     entry.into_mut()
                                 }
                                 std::collections::hash_map::Entry::Vacant(entry) => {
-                                    let details = self.feed_api(&format!(
-                                        "repos/{}/actions/runs/{run}",
-                                        item.repo
-                                    ));
-                                    let details = match details {
-                                        Ok(details) => details,
+                                    entry.insert(match read_run(self, &item.repo, run) {
+                                        Ok(read) => read,
                                         Err(err @ ForgeError::RateLimited(_)) => return Err(err),
-                                        Err(err) if refused(&err, 403) || refused(&err, 404) => {
-                                            Value::Null
-                                        }
-                                        // Unknown: the run can be from outside.
-                                        Err(_) => json!({"unread": true}),
-                                    };
-                                    entry.insert(details)
+                                        // The run can be from outside.
+                                        Err(_) => RunRead::Unknown,
+                                    })
                                 }
                             };
-                            (check.author, check.bot) = actor(workflow, "triggering_actor");
-                            if workflow["unread"] == true {
+                            let details = match workflow {
+                                RunRead::Run(details) => &*details,
+                                _ => &Value::Null,
+                            };
+                            (check.author, check.bot) = actor(details, "triggering_actor");
+                            let pending = match workflow {
+                                RunRead::Run(details) => {
+                                    if outside_run(item, &pr, details, &identity) {
+                                        check.write_access = Some(false);
+                                    }
+                                    None
+                                }
+                                RunRead::Denied => Some(RUN_DENIED.to_owned()),
+                                RunRead::Gone => Some(RUN_GONE.to_owned()),
+                                RunRead::Unknown => Some(format!("run:{run}")),
+                            };
+                            if pending.is_some() {
                                 check.write_access = Some(false);
-                                check.access_pending = Some(format!("run:{run}"));
-                            } else if outside_run(item, &pr, workflow, &identity) {
-                                check.write_access = Some(false);
+                                check.access_pending = pending;
                             }
                         }
                         events.push(check);
@@ -432,6 +471,7 @@ impl FeedForge for GitHub {
             identity,
             events,
             state: state.map(str::to_owned),
+            incomplete,
         })
     }
 
@@ -479,12 +519,13 @@ impl FeedForge for GitHub {
                 .map_err(|_| ForgeError::Read("Invalid workflow run".into()))?;
             let identity = required(&self.feed_api("user")?, "login")?;
             let pr = self.feed_api(&format!("repos/{repo}/pulls/{}", item.number))?;
-            return match self.feed_api(&format!("repos/{repo}/actions/runs/{run}")) {
-                Ok(run) => Ok(Some(
+            return match read_run(self, repo, run)? {
+                RunRead::Run(run) => Ok(Some(
                     !outside_pull(item, &pr, &identity) && !outside_run(item, &pr, &run, &identity),
                 )),
-                Err(err) if refused(&err, 403) || refused(&err, 404) => Ok(None),
-                Err(err) => Err(err),
+                RunRead::Denied => Err(ForgeError::Denied),
+                RunRead::Gone => Err(ForgeError::MissingReview),
+                RunRead::Unknown => Err(ForgeError::Read("The run lookup failed.".into())),
             };
         }
         if !crate::forge::safe_part(subject) {
@@ -545,7 +586,7 @@ fn github_pushes(
     item: &Item,
     pr: &Value,
     since: DateTime<Utc>,
-) -> Result<Vec<RemoteEvent>, ForgeError> {
+) -> Result<Option<Vec<RemoteEvent>>, ForgeError> {
     let repo = text(pr, "/head/repo/full_name");
     let branch = text(pr, "/head/ref");
     if repo.split('/').count() != 2
@@ -553,7 +594,7 @@ fn github_pushes(
         || (cli.as_host_cli().is_none() && !repo.eq_ignore_ascii_case(&item.repo))
         || branch.is_empty()
     {
-        return Ok(vec![]);
+        return Ok(Some(vec![]));
     }
     let age = (Utc::now() - since).num_hours();
     let period = if age < 24 {
@@ -575,7 +616,10 @@ fn github_pushes(
     ) {
         Ok(rows) => rows,
         Err(err @ ForgeError::RateLimited(_)) => return Err(err),
-        Err(_) => return Ok(vec![]),
+        // The token cannot read this repository: another try gives the same.
+        Err(err) if refused(&err, 403) || refused(&err, 404) => return Ok(Some(vec![])),
+        // `None`: the list is not known. The other events do not wait.
+        Err(_) => return Ok(None),
     };
     let expected_ref = format!("refs/heads/{branch}");
     let mut events = Vec::new();
@@ -608,7 +652,7 @@ fn github_pushes(
             observed
         }));
     }
-    Ok(events)
+    Ok(Some(events))
 }
 
 fn gh_run(item: &Item, url: &str) -> Option<u64> {
@@ -907,6 +951,7 @@ impl FeedForge for GitLab {
         // The note and job API embed UserBasic, which omits the bot flag.
         // Resolve each reported identity on this same authenticated host.
         let mut bots = HashSet::new();
+        let mut unknown = HashMap::new();
         for (name, &id) in &authors {
             let name = name.clone();
             if name.eq_ignore_ascii_case(&identity) {
@@ -915,8 +960,16 @@ impl FeedForge for GitLab {
             match gl_get(self, &format!("users/{id}")) {
                 Ok(user) if !actor(&json!({"user": user}), "user").1 => {}
                 Err(err @ ForgeError::RateLimited(_)) => return Err(err),
-                _ => {
+                Ok(_) => {
                     bots.insert(name);
+                }
+                // The account does not exist.
+                Err(ForgeError::Read(message)) if message.starts_with("not found") => {
+                    bots.insert(name);
+                }
+                // The event stays and waits for the answer.
+                Err(_) => {
+                    unknown.insert(name, id);
                 }
             }
         }
@@ -925,6 +978,12 @@ impl FeedForge for GitLab {
                 .author
                 .as_ref()
                 .is_some_and(|name| bots.contains(name));
+            if let Some(id) = event.author.as_ref().and_then(|name| unknown.get(name)) {
+                event.access_pending = Some(match &event.access_pending {
+                    Some(next) => format!("{BOT_CHECK}{id}:{next}"),
+                    None => format!("{BOT_CHECK}{id}"),
+                });
+            }
         }
         Ok(Observation {
             identity,
@@ -933,6 +992,8 @@ impl FeedForge for GitLab {
                 Some(state @ ("opened" | "closed" | "merged")) => Some(state.to_owned()),
                 _ => None,
             },
+            // Every GitLab read above fails the whole poll.
+            incomplete: false,
         })
     }
 
@@ -963,6 +1024,14 @@ impl FeedForge for GitLab {
     }
 
     fn write_access(&self, item: &Item, subject: &str) -> Result<Option<bool>, ForgeError> {
+        // Here the answer is whether the account is a person.
+        if let Some(id) = subject.strip_prefix(BOT_CHECK) {
+            let id: u64 = id
+                .parse()
+                .map_err(|_| ForgeError::Read("Invalid account".into()))?;
+            let user = gl_get(self, &format!("users/{id}"))?;
+            return Ok(Some(!actor(&json!({"user": user}), "user").1));
+        }
         let users = rows(gl_get(
             self,
             &format!("users?username={}", url_encode(subject)),

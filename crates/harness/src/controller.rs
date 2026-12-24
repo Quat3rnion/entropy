@@ -547,6 +547,12 @@ impl Controller {
             storage_health: storage.health,
             state_lock,
         };
+        controller
+            .sessions
+            .set_forge_gate(Arc::new(crate::forge_feed::ForgeGate::new(
+                controller.forge.clone(),
+                controller.notifications.clone(),
+            )));
         controller.usage.backfill(
             &controller.sessions,
             &controller.providers.list().map_err(|e| e.to_string())?,

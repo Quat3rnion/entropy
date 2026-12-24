@@ -209,7 +209,8 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     field stop_board: std::sync::OnceLock<Arc<crate::board::Board>>;
     field event_log: Option<Arc<EventLog>>;
     field resources: Option<Arc<crate::resource_guard::Store>>;
-    field event_order: Mutex<()>;]
+    field event_order: Mutex<()>;
+    field forge_gate: std::sync::OnceLock<Arc<crate::forge_feed::ForgeGate>>;]
     @storage [
         fn switch_profile(&self, id: &str, agent: &str, profile: &str) -> Result<(), SessionError>;
         fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError>;
@@ -220,6 +221,7 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
         fn deliver_injection(&self, id: &str, kind: Option<InjectionKind>, transcript: bool, close_if_empty: bool) -> Result<Option<Injection>, SessionError>;
         fn finish_subagent(&self, parent: &str, index: i64, text: &str, child: &Session, thinking: &str, instructions: Option<&crate::instructions::Instructions>, failed: bool) -> Result<(), SessionError>;
         fn operator_evidence(&self, project: &str, profile: &str, id: &str) -> Result<Vec<(i64, String)>, String>;
+        fn queue_forge_event(&self, card: &str, event: &str, running: bool, text: &str) -> Result<bool, SessionError>;
         fn resume_stopped(&self, id: &str) -> Result<(), SessionError>;
         fn link_card(&self, card_id: &str, session_id: &str) -> Result<(), SessionError>;
         fn inject(&self, session_id: &str, kind: InjectionKind, text: &str) -> Result<Injection, SessionError>;
@@ -256,8 +258,6 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     pub(crate) fn recorded_transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError>;
     #[cfg(target_os = "linux")]
     pub(crate) fn recent_shell_commands(&self, id: &str, terminal: &str) -> Result<Vec<String>, SessionError>;
-    /// Insert once across sessions and restarts, without interrupting a turn.
-    pub(crate) fn queue_forge_event(&self, card: &str, event: &str, running: bool, text: &str) -> Result<bool, SessionError>;
     pub fn injections(&self, session_id: &str) -> Result<Vec<Injection>, SessionError>;
     /// Search goals and transcript text in one project. Results carry the
     /// session id so the operator can open the exact context.
@@ -298,6 +298,61 @@ impl SessionRegistry {
         self.event_log
             .as_ref()
             .map(|_| self.event_order.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn set_forge_gate(&self, gate: Arc<crate::forge_feed::ForgeGate>) {
+        let _ = self.forge_gate.set(gate);
+    }
+
+    pub(crate) fn forge_gate(&self) -> Option<&crate::forge_feed::ForgeGate> {
+        self.forge_gate.get().map(Arc::as_ref)
+    }
+
+    /// Insert once across sessions and restarts, without interrupting a turn.
+    pub(crate) fn queue_forge_event(
+        &self,
+        card: &str,
+        event: &str,
+        running: bool,
+        text: &str,
+    ) -> Result<bool, SessionError> {
+        let _turn = self.forge_gate().map(|gate| gate.hold());
+        self.storage.queue_forge_event(card, event, running, text)
+    }
+
+    /// Take back each forge entry that is next for a model and that the
+    /// present settings refuse.
+    fn refuse_forge_entries(
+        &self,
+        id: &str,
+        kind: Option<InjectionKind>,
+        transcript: bool,
+        gate: &crate::forge_feed::ForgeGate,
+    ) -> Result<(), SessionError> {
+        loop {
+            // The same choice as the delivery makes.
+            let next = self
+                .storage
+                .injections(id)?
+                .into_iter()
+                .filter(|item| {
+                    item.state == InjectionState::Pending
+                        && kind.is_none_or(|kind| kind == item.kind)
+                })
+                .min_by_key(|item| match (transcript, item.kind) {
+                    (false, _) | (_, InjectionKind::Stop) => 0,
+                    (_, InjectionKind::Steer) => 1,
+                    (_, InjectionKind::Queue) => 2,
+                });
+            let Some(next) = next else { return Ok(()) };
+            let Some(event) = next.id.strip_prefix("forge-") else {
+                return Ok(());
+            };
+            if gate.admit(event).map_err(SessionError::Io)? {
+                return Ok(());
+            }
+            self.storage.update_queue(id, &next.id, None, None, true)?;
+        }
     }
 
     pub(crate) fn switch_profile(
@@ -477,6 +532,15 @@ impl SessionRegistry {
         close_if_empty: bool,
     ) -> Result<Option<Injection>, SessionError> {
         require_operator_session(id)?;
+        // Forge entries are queue entries. The turn is held until the delivery
+        // commits, so no settings change falls between the check and the read.
+        let gate = self
+            .forge_gate()
+            .filter(|_| kind.is_none_or(|kind| kind == InjectionKind::Queue));
+        let _turn = gate.map(|gate| gate.hold());
+        if let Some(gate) = gate {
+            self.refuse_forge_entries(id, kind, transcript, gate)?;
+        }
         let _order = self.event_guard();
         let item = self
             .storage

@@ -64,6 +64,7 @@ impl FeedForge for MockForge {
                 .map(|(_, e)| e.clone())
                 .collect(),
             state: None,
+            incomplete: false,
         })
     }
 

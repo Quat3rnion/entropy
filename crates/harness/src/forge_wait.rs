@@ -322,8 +322,8 @@ fn next_poll(now: DateTime<Utc>, delay: Duration) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
-pub(crate) fn goal_context(board: &Board, card: &str, attempt: &str) -> Option<String> {
-    let events = board.events(card).ok()?;
+pub(crate) fn goal_context(controller: &Controller, card: &str, attempt: &str) -> Option<String> {
+    let events = controller.board.events(card).ok()?;
     let mut details = None;
     let mut reviews = Vec::new();
     for event in events {
@@ -338,6 +338,16 @@ pub(crate) fn goal_context(board: &Board, card: &str, attempt: &str) -> Option<S
             _ => {}
         }
     }
+    // The settings can have changed since the text was kept. A failed check
+    // leaves the text out.
+    reviews.retain(|quoted| {
+        controller
+            .admit_forge_rework(card, quoted)
+            .unwrap_or_else(|err| {
+                eprintln!("Could not check forge feedback: {err}");
+                false
+            })
+    });
     if reviews.is_empty() {
         details
     } else {
@@ -488,5 +498,96 @@ impl Controller {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod goal_tests {
+    use super::*;
+    use crate::forge_feed::{EventKind, FeedForge, Item, Observation, RemoteEvent};
+    use crate::forge_store::{link_payload, ForgeLinkKind};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Mock(Mutex<bool>);
+
+    impl FeedForge for Mock {
+        fn poll(&self, _: &Item, _: DateTime<Utc>) -> Result<Observation, ForgeError> {
+            Ok(Observation {
+                identity: "entropy".into(),
+                events: vec![RemoteEvent {
+                    id: "r1".into(),
+                    kind: EventKind::ChangesRequested,
+                    author: Some("helper".into()),
+                    bot: false,
+                    write_access: Some(true),
+                    access_pending: None,
+                    url: "https://github.com/example/project/pull/7#r1".into(),
+                    text: "Rename the field".into(),
+                    at: Utc::now() + TimeDelta::seconds(1),
+                }],
+                state: None,
+                incomplete: false,
+            })
+        }
+
+        fn people(&self, _: &Item) -> Result<Vec<String>, ForgeError> {
+            Ok(vec![])
+        }
+
+        fn validate_user(&self, _: &Item, name: &str) -> Result<String, ForgeError> {
+            Ok(name.into())
+        }
+
+        fn write_access(&self, _: &Item, _: &str) -> Result<Option<bool>, ForgeError> {
+            if *self.0.lock().unwrap() {
+                Err(ForgeError::Read("unavailable".into()))
+            } else {
+                Ok(Some(true))
+            }
+        }
+    }
+
+    #[test]
+    fn kept_rework_text_is_checked_again_when_a_run_takes_it() {
+        for outage in [false, true] {
+            let dir = Controller::scratch("forge-goal");
+            let mock = Arc::new(Mock::default());
+            let controller = Controller::open_fixture(&dir, 2)
+                .unwrap()
+                .with_feed_forge(mock.clone());
+            let project = controller.board.create_project("goal").unwrap().id;
+            let card = controller
+                .board
+                .create_card(&project, "Change", "Do the work", 1, &[])
+                .unwrap()
+                .id;
+            controller
+                .forge
+                .link(&link_payload(
+                    &card,
+                    &project,
+                    ForgeLinkKind::MergeRequest,
+                    "github.com/example/project",
+                    &serde_json::json!({"iid":7,"title":"Change","state":"opened",
+                        "web_url":"https://github.com/example/project/pull/7"}),
+                ))
+                .unwrap();
+            controller.board.ready(&card).unwrap();
+            controller.board.mark_running(&card).unwrap();
+            controller.board.request_review(&card).unwrap();
+            controller.sweep_forge_feed(Utc::now()).unwrap();
+            let text = goal_context(&controller, &card, "next").unwrap_or_default();
+            assert!(text.contains("Rename the field"), "{text}");
+            if outage {
+                *mock.0.lock().unwrap() = true;
+                controller
+                    .sweep_forge_feed(Utc::now() + TimeDelta::minutes(6))
+                    .unwrap();
+                assert_eq!(goal_context(&controller, &card, "next"), None);
+            }
+            drop(controller);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

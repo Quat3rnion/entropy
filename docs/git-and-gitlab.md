@@ -60,8 +60,10 @@ the operator. Set the mode in the panel under **Forge activity**.
 | `listed` | The people in the list. |
 | `anyone` | All events. |
 
-- A failed or finished check counts as before, except on a pull or merge
-  request from a fork whose author has no write access.
+- A failed or finished check counts, except on a pull or merge request from a
+  fork whose author has no write access.
+- A GitHub Actions check does not count when Entropy cannot read its workflow
+  run. See [Workflow runs](#workflow-runs).
 - GitHub does not state the relation of an author on label, assignment, close
   and reopen events. In `collaborators` mode these events only notify.
 - Events of the account that the controller uses to read the forge are not
@@ -80,6 +82,39 @@ A refused event stays refused when you select a wider mode.
 If the forge does not answer an access lookup, the event cannot guide a run
 yet. The controller tries again for about 3 hours. After that the event only
 notifies.
+
+When the feed is off, no event can guide a run or return a card to Ready. The
+controller asks the forge nothing. An event that was recorded before and still
+waits only notifies. It stays refused when you turn the feed on again.
+
+### Text that waits for a model
+
+Event text can wait in the queue of a running session, or for the next run of a
+card. The controller checks it again when you save the settings and when a
+model is to read it. If the feed is off, or the mode or the people no longer
+permit the author, the controller takes the text back. The queue entry shows
+`rejected`, the activity row shows `not_on_allowlist: true`, and you get the
+usual notification. Text that was already given to a model stays.
+
+In `collaborators` mode, the controller also asks for write access again while
+the text waits, at most one time in 5 minutes. If the forge does not answer and
+a model is to read the text at that moment, the controller takes the text back.
+
+### Workflow runs
+
+To find a check that comes from outside, Entropy reads the workflow run of each
+GitHub Actions check. The token needs read access to Actions. If GitHub does
+not permit the read, the check does not count in `collaborators` mode. The
+activity text gives the reason. You get at most one such notification a day for
+each card and repository. A run that GitHub does not have also does not count.
+
+### GitLab accounts
+
+GitLab comments and jobs do not say if the author is a bot, so the controller
+reads the account. If GitLab does not answer, the event shows in the card
+activity but cannot guide a run in any mode. The controller tries again for
+about 3 hours. After that the event only notifies. When GitLab confirms a bot,
+the controller removes the event.
 
 `PUT /api/projects/:id/forge/activity` takes `mode`. It still accepts
 `allowlist_enabled`: `true` selects `listed`, `false` leaves `listed` for

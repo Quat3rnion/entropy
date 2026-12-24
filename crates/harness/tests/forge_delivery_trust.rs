@@ -30,6 +30,7 @@ impl FeedForge for Mock {
             identity: "entropy-publisher".into(),
             events: self.0.lock().unwrap().events.clone(),
             state: None,
+            incomplete: false,
         })
     }
 
