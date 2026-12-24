@@ -118,8 +118,10 @@ mod tests {
         sandbox::ProjectSettings,
     };
     use serde_json::json;
-    use std::time::Duration;
     use tiny_http::{Response, Server};
+
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
     #[test]
     fn busy_provider_does_not_hold_up_another_project() {
@@ -183,7 +185,7 @@ mod tests {
 
         std::thread::scope(|scope| {
             let mock = scope.spawn(|| {
-                if let Some(request) = servers[1].recv_timeout(Duration::from_secs(3)).unwrap() {
+                if let Some(request) = servers[1].recv_timeout(TEST_WAIT).unwrap() {
                     let plan = json!({"kind": "single", "specification": {
                         "goal": "Show total", "approach": "Sum rows", "acceptance_checks": ["Show zero when empty"]
                     }});
@@ -276,7 +278,7 @@ mod tests {
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 let request = server
-                    .recv_timeout(Duration::from_secs(4))
+                    .recv_timeout(TEST_WAIT)
                     .unwrap()
                     .expect("enabling dispatch must schedule the pending idea");
                 let text = json!({
@@ -464,7 +466,7 @@ mod tests {
         std::thread::scope(|scope| {
             let mock = scope.spawn(|| {
                 let mut requests = 0;
-                while let Some(request) = server.recv_timeout(Duration::from_secs(2)).unwrap() {
+                while let Some(request) = server.recv_timeout(TEST_WAIT).unwrap() {
                     requests += 1;
                     let plan = json!({"kind": "single", "specification": {
                         "goal": "Show total", "approach": "Sum rows", "acceptance_checks": ["Zero when empty"]
@@ -479,6 +481,7 @@ mod tests {
                 requests
             });
             c.sweep_auto_triage().unwrap();
+            server.unblock();
             assert_eq!(mock.join().unwrap(), 1);
         });
     }
@@ -524,9 +527,9 @@ mod tests {
     fn sweep_with_reply(c: &Controller, server: &Server) -> usize {
         std::thread::scope(|scope| {
             let mock = scope.spawn(|| {
-                let Some(request) = server.recv_timeout(Duration::from_secs(3)).unwrap() else {
-                    return 0;
-                };
+                let mut requests = 0;
+                while let Some(request) = server.recv_timeout(TEST_WAIT).unwrap() {
+                    requests += 1;
                 let plan = json!({"kind": "single", "specification": {
                     "goal": "Show total", "approach": "Sum rows", "acceptance_checks": ["Zero when empty"]
                 }});
@@ -536,9 +539,11 @@ mod tests {
                             .to_string(),
                     ))
                     .unwrap();
-                1
+                }
+                requests
             });
             c.sweep_auto_triage().unwrap();
+            server.unblock();
             mock.join().unwrap()
         })
     }

@@ -357,7 +357,7 @@ fn facts_ride_as_one_trailing_message_and_never_enter_history() {
     std::thread::spawn(move || {
         for reply in replies {
             let Some(mut request) = server
-                .recv_timeout(std::time::Duration::from_secs(30))
+                .recv_timeout(std::time::Duration::from_secs(60))
                 .unwrap()
             else {
                 return;

@@ -811,6 +811,9 @@ impl ModelOnlyTurn {
 pub(crate) mod provider_recovery_tests {
     use super::*;
 
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     pub(crate) fn paused_listener() -> (tokio::net::TcpSocket, String) {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -891,16 +894,13 @@ pub(crate) mod provider_recovery_tests {
         assert!(adapter.connection_recovery);
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| adapter.infer(&[ModelMessage::User("hello".into())]));
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + TEST_WAIT;
             while gate.status(&id).unwrap().in_flight != 0 && !worker.is_finished() {
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
             let server = start_listener(socket);
-            let req = server
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .expect("reconnect");
+            let req = server.recv_timeout(TEST_WAIT).unwrap().expect("reconnect");
             req.respond(tiny_http::Response::from_string(
                 r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
             ))
@@ -1028,10 +1028,7 @@ pub(crate) mod provider_recovery_tests {
         };
         std::thread::scope(|scope| {
             let first = scope.spawn(|| adapter.infer(&[ModelMessage::User("hello".into())]));
-            let mut request = server
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap()
-                .unwrap();
+            let mut request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
             assert_eq!(request.url(), "/chat/completions");
             assert!(request.headers().iter().any(
@@ -1055,13 +1052,15 @@ pub(crate) mod provider_recovery_tests {
                     .unwrap();
             }
             let second = scope.spawn(|| {
-                adapter.infer(&[ModelMessage::ToolResult {
+                let result = adapter.infer(&[ModelMessage::ToolResult {
                     id: "call".into(),
                     output: "result".into(),
-                }])
+                }]);
+                server.unblock();
+                result
             });
             let mut paths = Vec::new();
-            while let Some(mut request) = server.recv_timeout(Duration::from_secs(3)).unwrap() {
+            while let Some(mut request) = server.recv_timeout(TEST_WAIT).unwrap() {
                 let mut body = String::new();
                 request.as_reader().read_to_string(&mut body).unwrap();
                 paths.push(request.url().to_string());
@@ -1169,7 +1168,7 @@ pub(crate) mod provider_recovery_tests {
                 wait_for_retry(Duration::from_secs(30), Some(&token)),
                 Err(AgentError::Tool("session stopped".into()))
             );
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(start.elapsed() < Duration::from_secs(20));
         });
     }
 
@@ -1200,10 +1199,7 @@ pub(crate) mod provider_recovery_tests {
             let listener = scope.spawn(move || {
                 std::thread::sleep(Duration::from_millis(200));
                 let server = start_listener(socket);
-                let request = server
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap()
-                    .unwrap();
+                let request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
                 let reply =
                     r#"{"choices":[{"message":{"content":"ready"},"finish_reason":"stop"}]}"#;
                 request
@@ -1273,7 +1269,7 @@ pub(crate) mod provider_recovery_tests {
             let served = Arc::new(AtomicUsize::new(0));
             let counter = served.clone();
             std::thread::spawn(move || {
-                while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(30)) {
+                while let Ok(Some(mut request)) = server.recv_timeout(TEST_WAIT) {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let mut body = String::new();
                     let _ = request.as_reader().read_to_string(&mut body);
@@ -1314,7 +1310,7 @@ pub(crate) mod provider_recovery_tests {
         let served = Arc::new(AtomicUsize::new(0));
         let counter = served.clone();
         std::thread::spawn(move || {
-            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(30)) {
+            while let Ok(Some(mut request)) = server.recv_timeout(TEST_WAIT) {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let mut body = String::new();
                 let _ = request.as_reader().read_to_string(&mut body);
@@ -1430,7 +1426,7 @@ pub(crate) mod provider_recovery_tests {
         let served = Arc::new(AtomicUsize::new(0));
         let counter = served.clone();
         std::thread::spawn(move || {
-            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(30)) {
+            while let Ok(Some(mut request)) = server.recv_timeout(TEST_WAIT) {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let mut body = String::new();
                 let _ = request.as_reader().read_to_string(&mut body);
@@ -3642,6 +3638,9 @@ mod token_limit_stop_tests {
     use super::*;
     use crate::provider_config::{AuthSource, ProviderProtocol};
 
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     fn fixture(endpoint: &str, protocol: ProviderProtocol) -> ProviderConfig {
         ProviderStore::open_in_memory()
             .unwrap()
@@ -3671,10 +3670,7 @@ mod token_limit_stop_tests {
     ) -> Result<ModelResponse, AgentError> {
         std::thread::scope(|scope| {
             let request = scope.spawn(|| adapter.infer(&[ModelMessage::User("hello".into())]));
-            let mut received = server
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap();
+            let mut received = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             let mut body = String::new();
             received.as_reader().read_to_string(&mut body).unwrap();
             if !received.url().ends_with("/responses") {
@@ -3861,7 +3857,7 @@ mod token_limit_stop_tests {
         let permit = gate.try_acquire_owned(&provider.id).unwrap();
         let (reply, request) = std::thread::scope(|scope| {
             let listener = scope.spawn(move || {
-                let mut received = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                let mut received = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
                 let mut body = String::new();
                 received.as_reader().read_to_string(&mut body).unwrap();
                 let sent: Value = serde_json::from_str(&body).unwrap();

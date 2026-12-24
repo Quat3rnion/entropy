@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Fixture {
     _repo: DisposableRepo,
     api: Api,
@@ -89,7 +92,7 @@ impl Fixture {
         let seen = count.clone();
         std::thread::spawn(move || {
             let mut replies = replies.into_iter();
-            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(10)) {
+            while let Ok(Some(mut request)) = server.recv_timeout(TEST_WAIT) {
                 std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
                 seen.fetch_add(1, Ordering::SeqCst);
                 let (status, reply) = replies.next().unwrap_or((200, answer("Finished")));
@@ -679,7 +682,7 @@ fn a_long_scheduled_prompt_does_not_stall_the_schedule_sweep() {
     std::thread::spawn(move || {
         let _ = done.send(controller.sweep_due_schedules());
     });
-    let swept = finished.recv_timeout(Duration::from_secs(10));
+    let swept = finished.recv_timeout(TEST_WAIT);
     // Let the prompt end whatever happened, so the test never hangs.
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();

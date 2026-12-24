@@ -51,7 +51,7 @@ impl Relay {
         };
         let mut stream = TcpStream::connect(&self.address).expect("connect relay");
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(60)))
             .expect("timeout");
         write!(
             stream,

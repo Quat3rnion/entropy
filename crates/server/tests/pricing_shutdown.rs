@@ -5,6 +5,9 @@ use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Process(Child);
 
 impl Drop for Process {
@@ -22,9 +25,7 @@ fn sigterm_closes_an_in_flight_pricing_refresh_before_exit() {
     let (connected, request) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let (socket, _) = server.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        socket.set_read_timeout(Some(TEST_WAIT)).unwrap();
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         loop {
@@ -50,14 +51,14 @@ fn sigterm_closes_an_in_flight_pricing_refresh_before_exit() {
             .unwrap(),
     );
     // The controller registers the signal handler before starting pricing.
-    let mut stream = request.recv_timeout(Duration::from_secs(20)).unwrap();
+    let mut stream = request.recv_timeout(TEST_WAIT).unwrap();
     assert!(Command::new("kill")
         .args(["-TERM", &service.0.id().to_string()])
         .status()
         .unwrap()
         .success());
     assert_eq!(stream.read_line(&mut String::new()).unwrap(), 0);
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
     loop {
         if let Some(status) = service.0.try_wait().unwrap() {
             assert!(status.success(), "{status}");

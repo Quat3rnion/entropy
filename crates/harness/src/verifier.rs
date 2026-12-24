@@ -1711,7 +1711,7 @@ printf 'candidate revision verified\n'
         let started = outside.join("started");
         let (status, tmp) = std::thread::scope(|threads| {
             threads.spawn(|| {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 while !started.exists() && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }

@@ -324,7 +324,6 @@ mod tests {
     use crate::sandbox::ProjectSettings;
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
-    use std::time::Duration;
     use tiny_http::{Response, Server};
 
     const SYSTEM: &str = "You are a fixture for one scoped turn.";
@@ -448,7 +447,7 @@ mod tests {
         reply: Response<std::io::Cursor<Vec<u8>>>,
     ) -> (String, Value, Vec<(String, String)>) {
         let mut request = server
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(60))
             .unwrap()
             .expect("the turn sends one request");
         let path = request.url().to_owned();

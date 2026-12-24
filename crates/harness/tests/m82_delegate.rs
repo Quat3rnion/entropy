@@ -9,6 +9,9 @@ use harness::tool_permissions::{PermissionSet, ToolPermission, ToolRule};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Fixture {
     api: Api,
     repo: DisposableRepo,
@@ -258,7 +261,7 @@ fn pausing_parent_interrupts_assembly_verification() {
             }
             send.send(()).unwrap();
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let deadline = std::time::Instant::now() + TEST_WAIT;
         while !marker.is_file() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -271,7 +274,7 @@ fn pausing_parent_interrupts_assembly_verification() {
             .handle("POST", &format!("/api/cards/{}/pause", f.parent), "{}");
         assert_eq!(status, 200, "{body}");
         assert!(
-            done.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            done.recv_timeout(TEST_WAIT).is_ok(),
             "assembly did not stop"
         );
         assert_eq!(
@@ -354,16 +357,10 @@ fn pasted_or_replayed_chat_call_returns_the_same_child() {
             )
         };
         for _ in 0..2 {
-            let mut req = server
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap()
-                .unwrap();
+            let mut req = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             let _: Value = serde_json::from_reader(req.as_reader()).unwrap();
             req.respond(reply(json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"same","type":"function","function":{"name":"delegate","arguments":args.to_string()}}]}}]}))).unwrap();
-            let mut req = server
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap()
-                .unwrap();
+            let mut req = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             let request: Value = serde_json::from_reader(req.as_reader()).unwrap();
             let output = request["messages"].as_array().unwrap().last().unwrap()["content"]
                 .as_str()

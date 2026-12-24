@@ -5,8 +5,11 @@ use harness::provider_config::{AuthSource, ProviderConfig, ProviderKind, Provide
 use harness::{controller::Controller, server::Api};
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tiny_http::{Response, Server};
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn controller(label: &str) -> Arc<Controller> {
     Arc::new(Controller::open_fixture(&Controller::scratch(label), 1).unwrap())
@@ -141,7 +144,7 @@ fn mock(replies: Vec<Value>) -> (String, Receiver<Value>) {
     std::thread::spawn(move || {
         for reply in replies {
             let mut request = server
-                .recv_timeout(Duration::from_secs(20))
+                .recv_timeout(TEST_WAIT)
                 .unwrap()
                 .expect("missing mock request");
             let mut bytes = Vec::new();
@@ -283,7 +286,7 @@ fn vision_chat_uploads_send_image_parts_and_record_ids_not_payloads() {
     }).to_string(), &mut |frame| frames.push_str(frame)).unwrap();
     assert!(frames.contains("event: done"));
     assert!(!frames.contains(IMAGE));
-    let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    let request = requests.recv_timeout(TEST_WAIT).unwrap();
     let user = &request["messages"].as_array().unwrap().last().unwrap()["content"];
     let user_text = user[0]["text"].as_str().unwrap();
     assert!(user_text.contains(&format!("[attachment {}: pixel.png]", image.id)));
@@ -308,7 +311,7 @@ fn vision_chat_uploads_send_image_parts_and_record_ids_not_payloads() {
         "project_id":project,"session_id":session,"provider_id":provider.id,"input":"What about its size?"
     }).to_string());
     assert_eq!(status, 200, "{body}");
-    let history = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    let history = requests.recv_timeout(TEST_WAIT).unwrap();
     assert_eq!(
         history["messages"][1]["content"][1], user[1],
         "recorded attachments map back into history"
@@ -350,7 +353,7 @@ fn non_vision_chat_gets_a_text_note_and_invalid_requests_are_400() {
         "attachment_ids":[image.id],
     }).to_string());
     assert_eq!(status, 200, "{body}");
-    let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    let request = requests.recv_timeout(TEST_WAIT).unwrap();
     let user = &request["messages"].as_array().unwrap().last().unwrap()["content"];
     assert!(user
         .as_str()
@@ -389,7 +392,7 @@ fn anthropic_and_gemini_encode_user_images() {
             "project_id":project,"provider_id":provider.id,"input":"See this","attachment_ids":[image.id]
         }).to_string());
         assert_eq!(status, 200, "{body}");
-        let wire = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let wire = requests.recv_timeout(TEST_WAIT).unwrap();
         match protocol {
             ProviderProtocol::Anthropic => {
                 assert_eq!(wire["messages"][0]["content"][0]["type"], "text");
@@ -558,7 +561,7 @@ fn screenshot_is_a_scoped_attachment_and_legacy_png_route_still_works() {
     let address = site.server_addr().to_string();
     let url = format!("http://{address}");
     std::thread::spawn(move || {
-        let request = site.recv_timeout(Duration::from_secs(15)).unwrap().unwrap();
+        let request = site.recv_timeout(TEST_WAIT).unwrap().unwrap();
         let _ = request.respond(
             Response::from_string("<title>M59 image</title><p>Test</p>")
                 .with_header(tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap()),
@@ -625,7 +628,7 @@ fn image_only_stream_and_provider_errors_never_return_the_payload() {
     let api = http_api(controller.clone());
     let model = std::thread::spawn(move || {
         let mut request = server
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(TEST_WAIT)
             .unwrap()
             .expect("image-only chat did not request the provider");
         let mut text = String::new();

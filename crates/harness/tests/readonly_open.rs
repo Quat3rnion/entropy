@@ -79,7 +79,7 @@ fn quiet_open_never_refreshes_pricing_over_the_network() {
     let cold = Controller::scratch("pricing-cold");
     let normal = Controller::open(&cold, 1).unwrap();
     assert!(
-        wait_for_hits(&hits, 1, Duration::from_secs(10)),
+        wait_for_hits(&hits, 1, Duration::from_secs(60)),
         "a cold normal open must refresh the stale pricing cache over the network"
     );
     drop(normal);

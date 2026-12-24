@@ -26,7 +26,7 @@ fn serve(replies: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
     std::thread::spawn(move || {
         for reply in replies {
             let Some(mut request) = server
-                .recv_timeout(std::time::Duration::from_secs(30))
+                .recv_timeout(std::time::Duration::from_secs(60))
                 .unwrap()
             else {
                 return;

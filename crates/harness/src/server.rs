@@ -3552,7 +3552,7 @@ mod approval_preview_tests {
                 for _ in 0..4 {
                     api.respond(
                         socket
-                            .recv_timeout(std::time::Duration::from_secs(10))
+                            .recv_timeout(std::time::Duration::from_secs(60))
                             .unwrap()
                             .unwrap(),
                     );

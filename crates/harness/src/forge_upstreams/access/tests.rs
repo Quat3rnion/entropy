@@ -4,6 +4,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[test]
 fn targeted_pages_and_links_read_only_the_selected_repo_with_its_token() {
     let controller = Controller::open_fixture(&Controller::scratch("targeted-forge"), 1).unwrap();
@@ -101,7 +104,7 @@ fn targeted_pages_and_links_read_only_the_selected_repo_with_its_token() {
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
                 for body in [json!([row]), row.clone(), row.clone()] {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let deadline = std::time::Instant::now() + TEST_WAIT;
                     let (mut socket, _) = loop {
                         match listener.accept() {
                             Ok(pair) => break pair,
@@ -114,9 +117,7 @@ fn targeted_pages_and_links_read_only_the_selected_repo_with_its_token() {
                             Err(e) => panic!("missing fixture request: {e}"),
                         }
                     };
-                    socket
-                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                        .unwrap();
+                    socket.set_read_timeout(Some(TEST_WAIT)).unwrap();
                     let mut req = String::new();
                     for line in BufReader::new(&socket).lines() {
                         let line = line.unwrap();
@@ -355,7 +356,7 @@ fn draft_lookup_requires_one_exact_open_same_repo_draft() {
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
                 for (body, headers) in responses {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let deadline = std::time::Instant::now() + TEST_WAIT;
                     let (mut socket, _) = loop {
                         match listener.accept() {
                             Ok(pair) => break pair,
@@ -369,7 +370,7 @@ fn draft_lookup_requires_one_exact_open_same_repo_draft() {
                         }
                     };
                     socket
-                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .set_read_timeout(Some(TEST_WAIT))
                         .unwrap();
                     let mut req = String::new();
                     for line in BufReader::new(&socket).lines() {
@@ -470,7 +471,7 @@ fn secondary_default_branch_accepts_nested_names_and_rejects_empty() {
                     json!({"default_branch": "release/1.0"}),
                     json!({"default_branch": ""}),
                 ] {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let deadline = std::time::Instant::now() + TEST_WAIT;
                     let (mut socket, _) = loop {
                         match listener.accept() {
                             Ok(pair) => break pair,
@@ -483,9 +484,7 @@ fn secondary_default_branch_accepts_nested_names_and_rejects_empty() {
                             Err(e) => panic!("missing fixture request: {e}"),
                         }
                     };
-                    socket
-                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                        .unwrap();
+                    socket.set_read_timeout(Some(TEST_WAIT)).unwrap();
                     let mut req = String::new();
                     for line in BufReader::new(&socket).lines() {
                         let line = line.unwrap();

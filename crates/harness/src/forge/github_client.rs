@@ -362,6 +362,9 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     const TOKEN: &str = "fixture-only-secret";
 
     fn fixture(response: String) -> (GitHub, thread::JoinHandle<String>) {
@@ -369,12 +372,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let request = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            socket
-                .set_write_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            socket.set_read_timeout(Some(TEST_WAIT)).unwrap();
+            socket.set_write_timeout(Some(TEST_WAIT)).unwrap();
             let mut reader = BufReader::new(&mut socket);
             let mut request = String::new();
             loop {

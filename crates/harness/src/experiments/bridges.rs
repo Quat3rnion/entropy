@@ -1198,6 +1198,9 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     const MODEL: &str = "fixture-model";
     const PROMPT: &str = "Answer with the fixture text.";
     const ANSWER: &str = "Fixture answer. Second part.";
@@ -1760,7 +1763,7 @@ if MODE.startswith("acp"):
             .expect_err("tool use must fail the turn");
         assert!(error.contains("tool"), "{error}");
         assert!(
-            wait_for_marker(&dir, "interrupted", Duration::from_secs(2)),
+            wait_for_marker(&dir, "interrupted", TEST_WAIT),
             "the bridge must interrupt the turn it denies"
         );
     }
@@ -1775,7 +1778,7 @@ if MODE.startswith("acp"):
             marker(&dir, "approval-response").expect("the bridge must answer server requests");
         assert!(response.contains("error"), "{response}");
         assert!(
-            wait_for_marker(&dir, "interrupted", Duration::from_secs(2)),
+            wait_for_marker(&dir, "interrupted", TEST_WAIT),
             "the bridge must interrupt the turn it denies"
         );
     }
@@ -1868,7 +1871,7 @@ if MODE.startswith("acp"):
         let error = result.expect_err("a cancelled turn must fail");
         assert!(error.contains("cancelled"), "{error}");
         assert!(
-            wait_for_marker(&dir, "interrupted", Duration::from_secs(2)),
+            wait_for_marker(&dir, "interrupted", TEST_WAIT),
             "cancellation must interrupt the turn"
         );
         assert!(started.elapsed() < Duration::from_secs(10));
@@ -1895,7 +1898,7 @@ if MODE.startswith("acp"):
             .expect_err("a tool call must fail the turn");
         assert!(error.contains("tool"), "{error}");
         assert!(
-            wait_for_marker(&dir, "cancelled", Duration::from_secs(2)),
+            wait_for_marker(&dir, "cancelled", TEST_WAIT),
             "the bridge must cancel the turn it denies"
         );
     }
@@ -1910,7 +1913,7 @@ if MODE.startswith("acp"):
             marker(&dir, "permission-outcome").expect("the bridge must answer permission requests");
         assert!(outcome.contains("cancelled"), "{outcome}");
         assert!(
-            wait_for_marker(&dir, "cancelled", Duration::from_secs(2)),
+            wait_for_marker(&dir, "cancelled", TEST_WAIT),
             "the bridge must cancel the turn it denies"
         );
     }
@@ -1987,7 +1990,7 @@ if MODE.startswith("acp"):
         let error = result.expect_err("a cancelled turn must fail");
         assert!(error.contains("cancelled"), "{error}");
         assert!(
-            wait_for_marker(&dir, "cancelled", Duration::from_secs(2)),
+            wait_for_marker(&dir, "cancelled", TEST_WAIT),
             "cancellation must reach the agent"
         );
         assert!(started.elapsed() < Duration::from_secs(10));

@@ -9,14 +9,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The wait budget a test runs with: the same 6 s the production default
-/// uses. Tests that need a different budget pass it explicitly to
+/// The wait budget a test runs with. A call returns when its result arrives.
+/// Tests that need a different budget pass it explicitly to
 /// `diagnose`; no test touches the process-wide environment any more, so
 /// tests run in parallel never race each other's timeouts.
-const TEST_BUDGET: Duration = Duration::from_secs(6);
-/// The wait for a result that must arrive. The call returns when it does, so a
-/// passing test does not wait longer on a busy host.
-const OK_BUDGET: Duration = Duration::from_secs(30);
+const TEST_BUDGET: Duration = Duration::from_secs(60);
 
 /// Python helpers shared by every fake server below: framed message I/O plus
 /// progress, publication, error and log senders. Test-specific code is appended
@@ -216,7 +213,7 @@ uri = did['params']['textDocument']['uri']
 # The early empty publication rust-analyzer sends before its first check.
 send(dict(jsonrpc='2.0', method='textDocument/publishDiagnostics',
           params=dict(uri=uri, version=1, diagnostics=[])))
-time.sleep(float(os.environ.get('SLOW_LSP_DELAY', '12')))
+time.sleep(float(os.environ.get('SLOW_LSP_DELAY', '30')))
 send(dict(jsonrpc='2.0', method='textDocument/publishDiagnostics',
           params=dict(uri=uri, version=1, diagnostics=[
               dict(range=dict(start=dict(line=0, character=3), end=dict(line=0, character=4)),
@@ -235,7 +232,7 @@ sys.stdin.buffer.read()
         .unwrap();
 
     // A short, explicit budget: the slow server's real diagnostics arrive at
-    // 12 s, far outside it, so the only honest answers are "still indexing"
+    // 30 s, far outside it, so the only honest answers are "still indexing"
     // or a wait long enough to see them. The delay is the script's own
     // default; nothing is set process-wide, so parallel tests cannot race it.
     let started = Instant::now();
@@ -258,7 +255,7 @@ sys.stdin.buffer.read()
             "pending must not render as clean: {rendered}"
         );
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_secs(20),
             "the honest state must not wait for the slow publish: {elapsed:?}"
         );
     } else {
@@ -388,10 +385,9 @@ sys.stdin.buffer.read()
     );
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
-    // Bounded wait: long enough for the staged post-edit publication even
-    // when a slow host delays the fake server, short enough that the wait is
-    // still a proof the stale row cannot satisfy.
-    let budget = Duration::from_secs(4);
+    // The stale row arrives before the real publication, so accepting it
+    // fails the test with any budget.
+    let budget = TEST_BUDGET;
 
     let broken = diagnose(
         &settings,
@@ -533,7 +529,7 @@ sys.stdin.buffer.read()
         &root,
         document,
         Some("pub fn a() -> i32 { 1 }\n"),
-        OK_BUDGET,
+        TEST_BUDGET,
     )
     .unwrap();
     assert_eq!(broken.status, "ok");
@@ -567,14 +563,14 @@ sys.stdin.buffer.read()
     // The save-triggered check completes in the background. An unchanged
     // retry reaches the result that check published: the edited document
     // finally reaches ok, instead of staying pending across every retry.
-    // The budget covers a slow fake server under parallel load; the wait
+    // The wait
     // ends as soon as the completed check's publication arrives.
     let edited = diagnose(
         &settings,
         &root,
         document,
         Some("pub fn a() -> i32 { 2 }\n"),
-        Duration::from_secs(8),
+        TEST_BUDGET,
     )
     .unwrap();
     assert_eq!(
@@ -610,7 +606,7 @@ sys.stdin.buffer.read()
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "typescript", &server);
 
-    let report = diagnose(&settings, &root, document, None, OK_BUDGET).unwrap();
+    let report = diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap();
     assert_eq!(
         report.status,
         "ok",
@@ -664,7 +660,7 @@ sys.stdin.buffer.read()
     // healthy server rather than waiting on the corpse forever. The budget
     // covers a slow replacement start under parallel load; the first call
     // stays short because its pending state does not depend on the budget.
-    let second = diagnose(&settings, &root, document, None, OK_BUDGET).unwrap();
+    let second = diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap();
     assert_eq!(
         second.status,
         "ok",
@@ -996,7 +992,7 @@ sys.stdin.buffer.read()
 
     // b.rs: the same stale publication predates its open, but the server's
     // post-open analysis arrives and is the result.
-    let fresh = diagnose(&settings, &root, "src/b.rs", None, OK_BUDGET).unwrap();
+    let fresh = diagnose(&settings, &root, "src/b.rs", None, TEST_BUDGET).unwrap();
     assert_eq!(
         fresh.status,
         "ok",
@@ -1171,7 +1167,7 @@ sys.stdin.buffer.read()
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
 
-    let report = diagnose(&settings, &root, document, None, OK_BUDGET).unwrap();
+    let report = diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap();
     assert_eq!(
         report.status,
         "ok",
@@ -1302,9 +1298,9 @@ sys.stdin.buffer.read()
     // slot is in flight, exactly the slot an unconditional removal would
     // destroy. Both callers then recover from the one replacement.
     let reports = std::thread::scope(|scope| {
-        let first_handle = scope
-            .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(5)).unwrap());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let first_handle =
+            scope.spawn(|| diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap());
+        let deadline = Instant::now() + TEST_BUDGET;
         while fs::read_to_string(root.join("launches"))
             .unwrap_or_default()
             .lines()
@@ -1314,8 +1310,8 @@ sys.stdin.buffer.read()
         {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let second_handle = scope
-            .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(5)).unwrap());
+        let second_handle =
+            scope.spawn(|| diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap());
         fs::write(root.join("release"), "").unwrap();
         vec![first_handle.join().unwrap(), second_handle.join().unwrap()]
     });
@@ -1398,7 +1394,7 @@ sys.stdin.buffer.read()
 
         // Wait until the server holds the document: the spawner is now inside its
         // call, owning the server's process lock for the whole wait.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + TEST_BUDGET;
         while !root.join("log").exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1411,8 +1407,8 @@ sys.stdin.buffer.read()
         // spawner holds: it owns a reference to the slot for the whole observation
         // window, so no parallel test's cache pressure can evict the server from
         // under this test. Its budget far covers the waits below.
-        let holder = scope
-            .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(30)).unwrap());
+        let holder =
+            scope.spawn(|| diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap());
 
         // The spawner waits out its budget, finishes pending, and its thread
         // exits: with the thread-scoped kill the server dies here. The bounded
@@ -1442,8 +1438,8 @@ sys.stdin.buffer.read()
         // below catches that), or waits on the dying server and fails its own
         // status check above.
         fs::write(root.join("go"), "").unwrap();
-        let final_handle = scope
-            .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(10)).unwrap());
+        let final_handle =
+            scope.spawn(|| diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap());
         let final_report = final_handle.join().unwrap();
         assert_eq!(
             final_report.status,

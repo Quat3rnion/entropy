@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 use tiny_http::{Request, Response, Server, StatusCode};
 use url::Url;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 const BASE: &str = "/api/providers/oauth";
 const CALLBACK: &str = "https://panel.example/api/providers/oauth/callback";
 const ACCESS: &str = "mock-oauth-access-never-serialized";
@@ -81,7 +84,7 @@ fn mock(mut handler: impl FnMut(&str, &str, &Request) -> (u16, Value) + Send + '
     let server = Server::http("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", server.server_addr());
     std::thread::spawn(move || {
-        while let Some(mut request) = server.recv_timeout(Duration::from_secs(15)).unwrap() {
+        while let Some(mut request) = server.recv_timeout(TEST_WAIT).unwrap() {
             let mut body = String::new();
             request.as_reader().read_to_string(&mut body).unwrap();
             let (status, response) = handler(request.url(), &body, &request);
@@ -147,7 +150,7 @@ fn new_sign_in_adds_the_authenticated_catalogue_without_a_default() {
                     && header.value.as_str() == format!("Bearer {ACCESS}")));
             if std::mem::take(&mut first) {
                 listing_started.send(()).unwrap();
-                released.recv_timeout(Duration::from_secs(5)).unwrap();
+                released.recv_timeout(TEST_WAIT).unwrap();
             }
             (
                 200,
@@ -186,7 +189,7 @@ fn new_sign_in_adds_the_authenticated_catalogue_without_a_default() {
     let providers = || ok(&api, &operator, "GET", "/api/providers", Value::Null);
     let (status, message) = std::thread::scope(|scope| {
         let request = scope.spawn(|| api.handle("GET", &callback, ""));
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        started.recv_timeout(TEST_WAIT).unwrap();
         assert_eq!(providers(), json!([]));
         assert_eq!(
             ok(&api, &operator, "GET", &attempt, Value::Null)["status"],
@@ -567,7 +570,7 @@ fn device_poll_honors_pending_slow_down_expiry_and_denial() {
             Value::Null,
         )
     };
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + TEST_WAIT;
     let mut slowed = false;
     loop {
         let value = progress(&ready);
@@ -879,7 +882,7 @@ fn cli_device_specs_use_the_vendors_current_grants() {
         .collect();
     for (preset, attempt) in attempts {
         let path = format!("{BASE}/attempts/{}", id(&attempt));
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + TEST_WAIT;
         let result = loop {
             let result = ok(&api, &operator, "GET", &path, Value::Null);
             if result["status"] == "complete" {
@@ -1298,7 +1301,7 @@ fn cancel_stops_a_pending_sign_in_and_keeps_finished_ones() {
         json!({"client_id":"fixture-hf-client","client_secret":CLIENT_SECRET}),
     );
     let attempt = start(&api, &operator, "hugging_face");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + TEST_WAIT;
     while *polls.lock().unwrap() == 0 {
         assert!(Instant::now() < deadline, "the device thread never polled");
         std::thread::sleep(Duration::from_millis(50));

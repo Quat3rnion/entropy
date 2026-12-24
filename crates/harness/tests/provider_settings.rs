@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tiny_http::{Response, Server, StatusCode};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn parsed(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or(Value::Null)
 }
@@ -851,12 +854,8 @@ fn self_signed_completion_server() -> (String, Arc<AtomicUsize>) {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             counter.fetch_add(1, Ordering::SeqCst);
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
+            stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
+            stream.set_write_timeout(Some(TEST_WAIT)).unwrap();
             let mut tls = ServerConnection::new(config.clone()).unwrap();
             tls.complete_io(&mut stream).ok();
             let mut conn = StreamOwned::new(tls, stream);
@@ -1151,7 +1150,7 @@ fn a_connection_reset_before_response_headers_is_retried() {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let attempt = sink.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_read_timeout(Some(TEST_WAIT));
             let mut buf = [0u8; 8192];
             let _ = stream.read(&mut buf);
             if attempt < 2 {
@@ -1199,7 +1198,7 @@ fn a_reset_before_the_first_event_is_retried_but_a_partial_stream_is_not() {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let attempt = sink.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_read_timeout(Some(TEST_WAIT));
             let mut buf = [0u8; 8192];
             let _ = stream.read(&mut buf);
             if attempt < 2 {
@@ -1235,7 +1234,7 @@ fn a_reset_before_the_first_event_is_retried_but_a_partial_stream_is_not() {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             sink.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_read_timeout(Some(TEST_WAIT));
             let mut buf = [0u8; 8192];
             let _ = stream.read(&mut buf);
             let sse =
@@ -1318,7 +1317,7 @@ fn an_sse_stream_that_closes_before_its_first_event_is_retried() {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let attempt = sink.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_read_timeout(Some(TEST_WAIT));
             let mut buf = [0u8; 8192];
             let _ = stream.read(&mut buf);
             if attempt < 2 {
@@ -1372,7 +1371,7 @@ fn a_streaming_retry_respects_retry_after() {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             sink.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_read_timeout(Some(TEST_WAIT));
             let mut buf = [0u8; 8192];
             let _ = stream.read(&mut buf);
             let admitted = {
@@ -1439,7 +1438,7 @@ fn an_oauth_stream_that_emitted_a_delta_is_never_resent() {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             sink.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_read_timeout(Some(TEST_WAIT));
             let mut buf = [0u8; 8192];
             let _ = stream.read(&mut buf);
             let sse = concat!(
@@ -1500,7 +1499,7 @@ fn an_empty_oauth_stream_is_still_retried() {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let attempt = sink.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_read_timeout(Some(TEST_WAIT));
             let mut buf = [0u8; 8192];
             let _ = stream.read(&mut buf);
             if attempt < 2 {
@@ -1611,7 +1610,7 @@ fn a_streaming_retry_respects_a_gateway_retry_after() {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             sink.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_read_timeout(Some(TEST_WAIT));
             let mut buf = [0u8; 8192];
             let _ = stream.read(&mut buf);
             let admitted = {
@@ -1676,7 +1675,7 @@ fn a_tool_only_oauth_stream_is_never_resent() {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             sink.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_read_timeout(Some(TEST_WAIT));
             let mut buf = [0u8; 8192];
             let _ = stream.read(&mut buf);
             let sse = concat!(

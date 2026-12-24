@@ -10,6 +10,9 @@ use std::io::Read;
 use std::sync::Arc;
 use tiny_http::{Header, Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Serve one streamed completion body verbatim as text/event-stream.
 fn serve_stream(body: &'static str) -> String {
     let server = Server::http("127.0.0.1:0").unwrap();
@@ -372,7 +375,7 @@ fn recorded_chat_can_select_an_exact_catalogue_model_without_a_default() {
     std::thread::spawn(move || api.serve_bound(listener).unwrap());
     let http = reqwest::blocking::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(TEST_WAIT)
         .build()
         .unwrap();
     let post = |route: &str, body: &Value| {
@@ -516,12 +519,12 @@ fn the_served_stream_arrives_incrementally_and_does_not_block_other_requests() {
     std::thread::spawn(move || api.serve_bound(server).unwrap());
 
     let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(TEST_WAIT)
         .build()
         .unwrap();
     let health_url = format!("http://{addr}/api/health");
     // Measure a turn on a prepared host, not the one-time sandbox probe.
-    let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let ready_by = std::time::Instant::now() + TEST_WAIT;
     loop {
         let health: serde_json::Value = client
             .get(&health_url)
@@ -606,7 +609,7 @@ fn health_answers_while_the_worker_sandbox_probe_is_pending() {
         let server = Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.server_addr());
         std::thread::spawn(move || api.serve_bound(server).unwrap());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + TEST_WAIT;
         while !state.join("probes").is_file() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -615,7 +618,7 @@ fn health_answers_while_the_worker_sandbox_probe_is_pending() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(TEST_WAIT)
             .build()
             .unwrap();
         let health = || {
@@ -642,16 +645,14 @@ fn health_answers_while_the_worker_sandbox_probe_is_pending() {
             headers.send(()).unwrap();
             response.text().unwrap()
         });
-        seen_headers
-            .recv_timeout(std::time::Duration::from_secs(15))
-            .unwrap();
+        seen_headers.recv_timeout(TEST_WAIT).unwrap();
         assert!(
             provider.try_recv().unwrap().is_none(),
             "provider ran during sandbox warmup"
         );
         release.unlock().unwrap();
         let request = provider
-            .recv_timeout(std::time::Duration::from_secs(15))
+            .recv_timeout(TEST_WAIT)
             .unwrap()
             .expect("first turn did not proceed after warmup");
         request

@@ -10,7 +10,7 @@ use tiny_http::{Header, Request, Response, Server};
 
 fn next(server: &Server) -> Request {
     server
-        .recv_timeout(std::time::Duration::from_secs(25))
+        .recv_timeout(std::time::Duration::from_secs(60))
         .unwrap()
         .expect("model request")
 }

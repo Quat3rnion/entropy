@@ -115,7 +115,7 @@ SetEnv PATH={path}:/usr/bin:/bin XDG_CONFIG_HOME={path}
             .spawn()
             .unwrap(),
     );
-    for _ in 0..100 {
+    for _ in 0..3000 {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             break;
         }

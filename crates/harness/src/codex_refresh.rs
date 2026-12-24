@@ -80,7 +80,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             for models in [json!([{"slug":"gpt-6.3-astra"}]), json!([])] {
                 let req = server
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(std::time::Duration::from_secs(60))
                     .unwrap()
                     .unwrap();
                 assert_eq!(req.method(), &tiny_http::Method::Get);

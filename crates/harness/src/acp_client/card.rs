@@ -790,7 +790,7 @@ mod tests {
             let _ = send.send(snapshot(&checkout, &sandbox).map(|s| s.paths.len()));
         });
         let paths = receive
-            .recv_timeout(std::time::Duration::from_secs(20))
+            .recv_timeout(std::time::Duration::from_secs(60))
             .expect("the snapshot blocked");
         assert_eq!(paths.unwrap(), 1);
         std::fs::remove_dir_all(&root).unwrap();

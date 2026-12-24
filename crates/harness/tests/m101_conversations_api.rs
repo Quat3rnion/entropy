@@ -5,7 +5,9 @@ use harness::fixture::DisposableRepo;
 use harness::server::Api;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Duration;
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn fixture(
     name: &str,
@@ -261,7 +263,7 @@ fn multipart_channel_send_keeps_files_threads_and_wakes_only_mentions() {
     std::fs::write(&note, b"design note").unwrap();
     let metadata = json!({"project":project,"channel":"design","body":"Here is the draft.","mentions":["alice"]});
     let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(TEST_WAIT)
         .build()
         .unwrap()
         .post(endpoint)
@@ -922,7 +924,7 @@ fn separate_room_key_routes_writes_and_counts_per_room() {
     let metadata =
         json!({"project":project,"channel":"dup","room_key":"named:dup","body":"multipart note"});
     let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(TEST_WAIT)
         .build()
         .unwrap()
         .post(endpoint)

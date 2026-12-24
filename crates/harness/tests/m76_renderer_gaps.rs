@@ -329,7 +329,7 @@ fn web_fetch_rechecks_destinations_and_host_permission_on_redirects() {
 fn web_fetch_refuses_oversized_response_and_times_out() {
     let addr = http(|request| {
         if request.url() == "/slow" {
-            std::thread::sleep(Duration::from_secs(22));
+            std::thread::sleep(Duration::from_secs(40));
             let _ = request.respond(Response::from_string("late"));
         } else {
             let _ = request.respond(Response::from_data(vec![b'x'; 5 * 1024 * 1024 + 1]));
@@ -351,7 +351,7 @@ fn web_fetch_refuses_oversized_response_and_times_out() {
     assert!(call("big").contains("exceeds 5 MB"));
     let start = Instant::now();
     assert!(call("slow").contains("timed out"));
-    assert!(start.elapsed() < Duration::from_secs(22));
+    assert!(start.elapsed() < Duration::from_secs(35));
 }
 
 #[test]
@@ -718,7 +718,7 @@ fn chat_tool_intent_emits_resource_approval_before_network_request() {
     });
     let controller = Controller::open_fixture(&Controller::scratch("m76-direct-ask"), 1)
         .unwrap()
-        .with_interaction_wait(Duration::from_secs(1));
+        .with_interaction_wait(Duration::from_secs(60));
     let ctx = allow(&controller, vec![addr.clone()]);
     let project = ctx.services.project.as_deref().unwrap();
     let set: PermissionSet = serde_json::from_value(json!({

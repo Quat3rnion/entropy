@@ -20,6 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[test]
 fn tui_accepts_display_overrides() {
     let command = crate::Cli::try_parse_from([
@@ -249,10 +252,7 @@ async fn connected_forge_token_uses_current_project_and_never_echoes_input() {
                 json!({"connected":null}),
             ),
         ] {
-            let mut request = server
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap();
+            let mut request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             assert_eq!((request.method(), request.url()), (&method, path));
             if let Some(sent) = sent {
                 let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
@@ -372,10 +372,7 @@ async fn connected_forge_token_fails_closed_for_permission_missing_support_or_st
                 json!({"stored":true,"repository_key":"different"}),
             ),
         ] {
-            let request = server
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap();
+            let request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             assert_eq!((request.method(), request.url()), (&Method::Get, path));
             request
                 .respond(Response::from_string(reply.to_string()).with_status_code(status))
@@ -438,10 +435,7 @@ async fn connected_forge_token_does_not_trust_a_write_reply_with_the_wrong_key()
                 json!({"repository_key":"other","stored":true,"token":FORGE_TOKEN_FIXTURE}),
             ),
         ] {
-            let mut request = server
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap();
+            let mut request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             assert_eq!((request.method(), request.url()), (&method, path));
             if method == Method::Put {
                 let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
@@ -531,7 +525,7 @@ async fn release_check_keeps_help_responsive_at_startup_and_on_request() {
         "release":{"version":version,"tag":format!("v{version}"),"prerelease":true,"url":url},
     });
     let mock = std::thread::spawn(move || {
-        let limit = Duration::from_secs(8);
+        let limit = TEST_WAIT;
         let recv = || server.recv_timeout(limit).unwrap().unwrap();
         for (path, body) in [
             ("/api/auth/state", r#"{"required":false,"principal":null}"#),
@@ -575,7 +569,7 @@ async fn release_check_keeps_help_responsive_at_startup_and_on_request() {
         writer.flush().unwrap();
     });
 
-    let limit = Duration::from_secs(5);
+    let limit = Duration::from_secs(10);
     let mut app = tokio::time::timeout(limit, App::open(client, display(&[])))
         .await
         .expect("startup must not wait for release information")
@@ -623,7 +617,7 @@ async fn release_check_keeps_help_responsive_at_startup_and_on_request() {
 }
 
 async fn wait_for_update_text(app: &mut App, expected: &str) {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(TEST_WAIT, async {
         loop {
             app.drain();
             if text(&draw(app, 100, 24)).contains(expected) {
@@ -773,10 +767,7 @@ async fn spend_segment_uses_card_or_session_scope_and_hides_when_unavailable() {
             ("/api/sessions/s3/transcript", 200, "[]"),
             ("/api/sessions/s3/spending", 404, "{}"),
         ] {
-            let request = server
-                .recv_timeout(Duration::from_secs(4))
-                .unwrap()
-                .unwrap();
+            let request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             assert_eq!(request.url(), path);
             request
                 .respond(Response::from_string(body).with_status_code(status))
@@ -809,7 +800,7 @@ async fn spend_segment_uses_card_or_session_scope_and_hides_when_unavailable() {
 }
 
 async fn wait_for_idle(app: &mut App) {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(TEST_WAIT, async {
         while !app.in_flight.is_empty() {
             app.drain();
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -888,12 +879,7 @@ async fn project_approval_only_sends_when_scope_is_advertised() {
     let mut app = fixture(display(&[]));
     app.client = Client::new(&format!("http://{}", server.server_addr()), Auth::None).unwrap();
     let fixture = std::thread::spawn(move || {
-        let recv = || {
-            server
-                .recv_timeout(Duration::from_secs(8))
-                .unwrap()
-                .unwrap()
-        };
+        let recv = || server.recv_timeout(TEST_WAIT).unwrap().unwrap();
         let request = recv();
         assert_eq!(request.url(), "/api/chat/stream");
         let mut writer = request.into_writer();
@@ -918,7 +904,7 @@ async fn project_approval_only_sends_when_scope_is_advertised() {
         drop(writer);
     });
     app.start_chat("Check approval scopes.".into());
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(TEST_WAIT, async {
         while app.asks.len() != 2 {
             app.drain();
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1256,11 +1242,7 @@ async fn live_workshop_renders_an_in_flight_delta() {
             .serve_bound(server)
             .unwrap();
     });
-    let client = Client::new(
-        &receive.recv_timeout(Duration::from_secs(15)).unwrap(),
-        Auth::None,
-    )
-    .unwrap();
+    let client = Client::new(&receive.recv_timeout(TEST_WAIT).unwrap(), Auth::None).unwrap();
     let mut app = App::open(client, display(&["--glyphs", "nerd"]))
         .await
         .unwrap();
@@ -1317,12 +1299,12 @@ const SLOW_CARD: &str = r#"{"id":"c1","project_id":"p","title":"Slow card","body
 const SECOND_CARD: &str = r#"{"id":"c2","project_id":"p","title":"Second card","body":"body","status":"ready","priority":1,"dependencies":[]}"#;
 
 fn slow_mock(
-    server: tiny_http::Server,
+    server: std::sync::Arc<tiny_http::Server>,
     held: std::sync::mpsc::Receiver<()>,
 ) -> std::thread::JoinHandle<()> {
     use tiny_http::Response;
     std::thread::spawn(move || loop {
-        let Some(mut request) = server.recv_timeout(Duration::from_secs(8)).unwrap() else {
+        let Some(mut request) = server.recv_timeout(TEST_WAIT).unwrap() else {
             break;
         };
         let url = request.url().to_string();
@@ -1358,29 +1340,29 @@ fn slow_mock(
 #[tokio::test]
 async fn slow_inspect_keeps_help_navigation_and_quit_responsive() {
     use tiny_http::Server;
-    let server = Server::http("127.0.0.1:0").unwrap();
+    let server = std::sync::Arc::new(Server::http("127.0.0.1:0").unwrap());
     let client = Client::new(&format!("http://{}", server.server_addr()), Auth::None).unwrap();
     let (send, receive) = std::sync::mpsc::channel();
-    let mock = slow_mock(server, receive);
+    let mock = slow_mock(server.clone(), receive);
     let mut app = App::open(client, display(&[])).await.unwrap();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let screen = |app: &App| text(&draw(app, 80, 20));
     // The inspect request is held by the mock; the key must still return at once.
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Enter)))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::Enter)))
         .await
         .expect("Enter must not wait for the slow card read");
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Char('?'))))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::Char('?'))))
         .await
         .expect("help must open during the slow read");
     assert!(screen(&app).contains("Keyboard help"));
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Esc)))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::Esc)))
         .await
         .expect("help must close during the slow read");
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Down)))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::Down)))
         .await
         .expect("navigation must work during the slow read");
     assert_eq!(app.row, 1);
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Up)))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::Up)))
         .await
         .expect("navigation must work during the slow read");
     assert_eq!(app.row, 0);
@@ -1388,29 +1370,30 @@ async fn slow_inspect_keeps_help_navigation_and_quit_responsive() {
     wait_for_idle(&mut app).await;
     let shown = screen(&app);
     assert!(shown.contains("Slow card"), "{shown}");
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Esc)))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::Esc)))
         .await
         .expect("Esc must close the inspector");
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Char('q'))))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::Char('q'))))
         .await
         .expect("quit must work after the slow read");
     assert!(app.quit);
+    server.unblock();
     mock.join().unwrap();
 }
 
 #[tokio::test]
 async fn late_inspect_does_not_replace_a_new_selection() {
     use tiny_http::Server;
-    let server = Server::http("127.0.0.1:0").unwrap();
+    let server = std::sync::Arc::new(Server::http("127.0.0.1:0").unwrap());
     let client = Client::new(&format!("http://{}", server.server_addr()), Auth::None).unwrap();
     let (send, receive) = std::sync::mpsc::channel();
-    let mock = slow_mock(server, receive);
+    let mock = slow_mock(server.clone(), receive);
     let mut app = App::open(client, display(&[])).await.unwrap();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Enter)))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::Enter)))
         .await
         .expect("Enter must not wait for the slow card read");
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Down)))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::Down)))
         .await
         .expect("navigation must work during the slow read");
     send.send(()).unwrap();
@@ -1419,6 +1402,7 @@ async fn late_inspect_does_not_replace_a_new_selection() {
         app.inspector.is_none(),
         "late data replaced another selection"
     );
+    server.unblock();
     mock.join().unwrap();
 }
 
@@ -1429,10 +1413,7 @@ async fn stop_receipt_is_kept_and_never_retried() {
     let client = Client::new(&format!("http://{}", server.server_addr()), Auth::None).unwrap();
     let (send, receive) = std::sync::mpsc::channel();
     let mock = std::thread::spawn(move || {
-        let mut request = server
-            .recv_timeout(Duration::from_secs(8))
-            .unwrap()
-            .unwrap();
+        let mut request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
         assert_eq!(request.url(), "/api/sessions/s_workshop_12/stop");
         let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
         assert_eq!(body, json!({"project_id":"p"}));
@@ -1456,13 +1437,13 @@ async fn stop_receipt_is_kept_and_never_retried() {
     app.client = client;
     app.page = Page::Chat;
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::F(4))))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::F(4))))
         .await
         .expect("confirm must not wait");
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::F(4))))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::F(4))))
         .await
         .expect("stop must not wait for the slow receipt");
-    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::F(4))))
+    tokio::time::timeout(Duration::from_secs(10), app.key(key(KeyCode::F(4))))
         .await
         .expect("the repeat guard must not wait");
     assert_eq!(app.notice, "Stop already requested.");

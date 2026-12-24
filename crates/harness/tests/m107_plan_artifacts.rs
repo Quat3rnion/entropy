@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tiny_http::{Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Model {
     provider: String,
     prompts: Arc<Mutex<Vec<String>>>,
@@ -433,7 +436,7 @@ fn the_swarm_cap_bounds_concurrent_role_runs() {
 
     // Wait for the builder to finish and the first two fan-out roles to be
     // held by the fixture.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + TEST_WAIT;
     while held_count.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -2474,7 +2477,7 @@ fn a_built_in_role_cannot_read_what_the_worker_rules_deny() {
 #[test]
 fn a_built_in_role_asks_the_operator_as_a_worker_does() {
     let bodies = critic_reads("builtin-ask", Some(read_rule("ask")), |controller| {
-        let limit = Instant::now() + Duration::from_secs(40);
+        let limit = Instant::now() + TEST_WAIT;
         loop {
             if let Some(request) = controller.permissions.pending(None).unwrap().pop() {
                 assert_eq!(request.agent, "worker");

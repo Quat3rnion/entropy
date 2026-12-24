@@ -1548,13 +1548,14 @@ mod refresh_failure_tests {
     fn refresh_with(preset: &str, replies: Vec<(u16, serde_json::Value)>) -> Vec<(bool, bool)> {
         let dir = Controller::scratch("oauth-refresh-replies");
         let ctl = Controller::open_fixture(&dir, 1).unwrap();
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
         let provider = signed_in(&ctl, preset, &format!("http://{}", server.server_addr()));
+        let mock = server.clone();
         let calls = replies.len();
         let worker = std::thread::spawn(move || {
             for (status, body) in replies {
-                let Some(request) = server
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                let Some(request) = mock
+                    .recv_timeout(std::time::Duration::from_secs(60))
                     .unwrap()
                 else {
                     return;
@@ -1576,6 +1577,7 @@ mod refresh_failure_tests {
                 (refreshed, present)
             })
             .collect();
+        server.unblock();
         worker.join().unwrap();
         drop(ctl);
         std::fs::remove_dir_all(dir).unwrap();

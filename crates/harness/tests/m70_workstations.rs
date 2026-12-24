@@ -1,4 +1,7 @@
 #![cfg(target_os = "linux")]
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 #[path = "support/workstation.rs"]
 mod fixture;
 
@@ -339,7 +342,7 @@ fn snapshot_list_and_restore_are_scoped_and_require_admin() {
             f.shell("touch started; for i in $(seq 100); do test ! -f release || exit 0; sleep 0.1; done; exit 1")
         });
         let started = f.repo.path("started");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + TEST_WAIT;
         while !started.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -470,7 +473,7 @@ fn parallel_card_runs_merge_disjoint_installs_and_preserve_the_first_conflicting
                 *arrivals += 1;
                 signal.notify_all();
                 let (_arrivals, result) = signal
-                    .wait_timeout_while(arrivals, std::time::Duration::from_secs(10), |n| *n < 2)
+                    .wait_timeout_while(arrivals, TEST_WAIT, |n| *n < 2)
                     .unwrap();
                 assert!(
                     !result.timed_out(),
@@ -524,11 +527,7 @@ fn parallel_card_runs_merge_disjoint_installs_and_preserve_the_first_conflicting
                 // cards: start the second once the first owns its Run.
                 let (count, signal) = &*gate;
                 let got_first = signal
-                    .wait_timeout_while(
-                        count.lock().unwrap(),
-                        std::time::Duration::from_secs(10),
-                        |n| *n == 0,
-                    )
+                    .wait_timeout_while(count.lock().unwrap(), TEST_WAIT, |n| *n == 0)
                     .unwrap();
                 assert!(
                     !got_first.1.timed_out(),

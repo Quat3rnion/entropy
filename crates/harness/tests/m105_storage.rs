@@ -16,6 +16,9 @@ use harness::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[path = "support/surreal.rs"]
 mod surreal;
@@ -374,7 +377,6 @@ fn matrix(state: &State, backend: &str) {
 
 fn interaction_scenario(c: &Controller, project: &str, session: &str) {
     use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
-    use std::time::Duration;
     use tiny_http::{Header, Response, Server};
     let remote = Server::http("127.0.0.1:0").unwrap();
     let url = format!("http://{}", remote.server_addr());
@@ -396,7 +398,7 @@ fn interaction_scenario(c: &Controller, project: &str, session: &str) {
             reply,
             json!({"choices":[{"delta":{"content":"Answered."}}]}),
         ] {
-            if let Some(mut request) = remote.recv_timeout(Duration::from_secs(20)).unwrap() {
+            if let Some(mut request) = remote.recv_timeout(TEST_WAIT).unwrap() {
                 std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
                 let body = format!("data: {payload}\n\ndata: [DONE]\n\n");
                 request
@@ -411,7 +413,7 @@ fn interaction_scenario(c: &Controller, project: &str, session: &str) {
     let api = Api::new(Arc::new(
         Controller::open_fixture(&c.dir, 1)
             .unwrap()
-            .with_interaction_wait(Duration::from_secs(20)),
+            .with_interaction_wait(TEST_WAIT),
     ));
     let input =
         json!({"project_id":project,"session_id":session,"input":"Ask about color"}).to_string();
@@ -427,7 +429,7 @@ fn interaction_scenario(c: &Controller, project: &str, session: &str) {
         let mut diagnostics = Vec::new();
         let item = loop {
             let frame = recv
-                .recv_timeout(Duration::from_secs(20))
+                .recv_timeout(TEST_WAIT)
                 .unwrap_or_else(|error| panic!("interaction frame: {error}: {diagnostics:?}"));
             if let Some(payload) = frame.strip_prefix("event: interaction\ndata: ") {
                 break serde_json::from_str::<Value>(payload.trim()).unwrap();

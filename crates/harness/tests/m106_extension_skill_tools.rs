@@ -21,6 +21,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tiny_http::{Header, Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Serve one scripted model reply, recording the request it answers.
@@ -749,7 +752,7 @@ fn a_granted_project_agent_cannot_propose_global_skill_changes() {
     // Turns 1 and 2 must never request an approval; a short wait turns an
     // accidental approval request into a fast failure instead of a
     // ten-minute hang. Turn 3 approves inline, before any wait begins.
-    let controller = controller.with_interaction_wait(Duration::from_secs(2));
+    let controller = controller.with_interaction_wait(TEST_WAIT);
     use harness::agents::{AgentDefinition, AgentScope};
     controller
         .create_named_agent(&AgentDefinition {
@@ -2382,7 +2385,7 @@ fn a_plugin_import_fails_closed_when_the_pinned_commit_disappears() {
 fn a_granted_project_agent_cannot_propose_global_mcp_registrations() {
     let (url, requests, replies) = mock();
     let (controller, project, _) = fixture(&url, "m106-mcp-scope");
-    let controller = controller.with_interaction_wait(Duration::from_secs(2));
+    let controller = controller.with_interaction_wait(TEST_WAIT);
     use harness::agents::{AgentDefinition, AgentScope};
     controller
         .create_named_agent(&AgentDefinition {

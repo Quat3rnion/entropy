@@ -8,6 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 thread_local! { static OPERATOR: RefCell<Option<String>> = const { RefCell::new(None) }; }
 
 fn call(api: &Api, method: &str, path: &str, body: Value, token: Option<&str>) -> (u16, Value) {
@@ -43,7 +46,7 @@ fn checked(command: &mut Command) -> String {
 }
 
 fn await_true(mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + TEST_WAIT;
     while !predicate() {
         assert!(Instant::now() < deadline, "fixture did not become ready");
         std::thread::sleep(Duration::from_millis(100));
@@ -508,7 +511,7 @@ fn local_ssh_runbooks_fence_changes_and_leave_card_evidence() {
         json!({"type":"http","scheme":"http","port":http.server_addr().to_ip().unwrap().port(),"path":"/ready"}),
     );
     let responder = std::thread::spawn(move || {
-        let req = http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let req = http.recv_timeout(TEST_WAIT).unwrap().unwrap();
         assert_eq!(req.url(), "/ready");
         req.respond(tiny_http::Response::empty(503)).unwrap();
     });

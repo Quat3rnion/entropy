@@ -26,7 +26,7 @@ fn registration_requires_a_session_even_without_panel_auth_and_defaults_disabled
         .bearer_auth(s.token)
         .header("Content-Type", "application/json")
         .body("{}")
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(60))
         .send()
         .unwrap();
     assert_eq!(response.status(), 503);

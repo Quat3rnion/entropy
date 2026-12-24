@@ -48,7 +48,7 @@ impl Fixture {
         let fixture = Self {
             client: reqwest::blocking::Client::builder()
                 .no_proxy()
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
                 .build()
                 .unwrap(),
             sql_url: sql_url.to_string(),

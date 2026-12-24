@@ -48,7 +48,7 @@ fn preset_paths(id: &str, expected_models: &str, expected_inference: &str) {
     let sink = seen.clone();
     let anthropic = preset.kind == WireKind::Anthropic;
     std::thread::spawn(move || {
-        while let Ok(Some(mut request)) = server.recv_timeout(std::time::Duration::from_secs(30)) {
+        while let Ok(Some(mut request)) = server.recv_timeout(std::time::Duration::from_secs(60)) {
             let mut body = String::new();
             let _ = request.as_reader().read_to_string(&mut body);
             let url = request.url().to_string();

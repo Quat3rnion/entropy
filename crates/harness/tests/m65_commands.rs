@@ -9,8 +9,10 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tiny_http::{Header, Response, Server};
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct Fixture {
     state: PathBuf,
@@ -55,7 +57,7 @@ fn provider(f: &Fixture, replies: usize) -> (String, Arc<Mutex<Vec<Value>>>) {
     let record = seen.clone();
     std::thread::spawn(move || {
         for _ in 0..replies {
-            let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(10)) else {
+            let Ok(Some(mut request)) = server.recv_timeout(TEST_WAIT) else {
                 break;
             };
             let mut body = String::new();
@@ -405,7 +407,7 @@ fn managed_shell_output_is_inlined_and_bounded_after_approval() {
             }
         })
     });
-    let id = answered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let id = answered.recv_timeout(TEST_WAIT).unwrap();
     assert!(!turn.is_finished());
     assert!(seen.lock().unwrap().is_empty());
     assert_eq!(f.controller.permissions.pending(None).unwrap()[0].id, id);

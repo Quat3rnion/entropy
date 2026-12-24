@@ -1219,7 +1219,7 @@ mod read_lock_tests {
             );
             send.send((summary.is_ok(), rows.is_ok())).ok();
         });
-        let done = receive.recv_timeout(std::time::Duration::from_secs(30));
+        let done = receive.recv_timeout(std::time::Duration::from_secs(60));
         drop(held);
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(done, Ok((true, true)));

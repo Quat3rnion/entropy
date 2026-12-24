@@ -126,7 +126,7 @@ fn operator_creates_named_agents_in_the_url_scope_without_granting_permissions()
     let base = format!("http://{}", socket.server_addr());
     std::thread::spawn(move || api.serve_bound(socket).unwrap());
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
         .build()
         .unwrap();
     let request = |method, path: &str, token: &str, input: Option<&Value>| {

@@ -5,6 +5,9 @@
 
 use std::time::{Duration, Instant};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[test]
 fn an_advertisement_is_discoverable_and_removed_on_stop() {
     const FLAG: &str = "ENTROPY_MDNS_ROUNDTRIP";
@@ -28,11 +31,11 @@ fn an_advertisement_is_discoverable_and_removed_on_stop() {
 
     let browser = mdns_sd::ServiceDaemon::new().unwrap();
     let receiver = browser.browse(harness::mdns::SERVICE_TYPE).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + TEST_WAIT;
     let discovered = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            panic!("the advertisement was not discoverable within 10s");
+            panic!("the advertisement was not discoverable within 60s");
         }
         match receiver.recv_timeout(remaining.min(Duration::from_millis(200))) {
             Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) if info.get_fullname() == expected => {
@@ -61,7 +64,7 @@ fn an_advertisement_is_discoverable_and_removed_on_stop() {
     );
 
     responder.stop();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + TEST_WAIT;
     let mut removed = false;
     while Instant::now() < deadline {
         match receiver.recv_timeout(Duration::from_millis(200)) {

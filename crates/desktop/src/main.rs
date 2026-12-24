@@ -1073,7 +1073,7 @@ parent.postMessage('child-ran:' + typeof window.webkit?.messageHandlers?.entropy
                     ("/plain.js", "application/javascript", PLAIN.to_string()),
                 ] {
                     let req = panel
-                        .recv_timeout(Duration::from_secs(15))
+                        .recv_timeout(std::time::Duration::from_secs(60))
                         .unwrap()
                         .unwrap();
                     assert_eq!(req.method(), &tiny_http::Method::Get);

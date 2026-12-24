@@ -8,6 +8,9 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tiny_http::{Request, Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Fixture {
     controller: Arc<Controller>,
     repo: DisposableRepo,
@@ -118,7 +121,7 @@ impl Fixture {
 
     fn next(&self) -> (Value, Request) {
         self.requests
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(TEST_WAIT)
             .expect("model request")
     }
 
@@ -489,10 +492,7 @@ fn both_phases_wait_their_turn_and_a_route_can_fail_over() {
                 assert_eq!(item.target_id, f.card);
                 break;
             }
-            assert!(
-                now.elapsed() < Duration::from_secs(10),
-                "phase did not queue"
-            );
+            assert!(now.elapsed() < TEST_WAIT, "phase did not queue");
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(f.requests.try_recv().is_err());
@@ -798,7 +798,7 @@ fn a_waiting_phase_does_not_take_capacity_in_another_controller() {
     let a_job = a.start("/auto-run", json!({}));
     let waiting = std::time::Instant::now();
     while a.controller.queue.depth(&a.provider).unwrap() == 0 {
-        assert!(waiting.elapsed() < Duration::from_secs(10));
+        assert!(waiting.elapsed() < TEST_WAIT);
         std::thread::sleep(Duration::from_millis(15));
     }
     let b_job = b.start("/auto-run", json!({}));

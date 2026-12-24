@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 /// How long the test waits for the first server to hold its handshake open.
 /// The wait is orchestration, not the diagnostic budget: a server that never
 /// starts must fail the test with a clear message, not hang it.
-const HELD_TIMEOUT: Duration = Duration::from_secs(30);
+const HELD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Python helpers shared by the fake servers, copied from m38_lsp_wire.rs:
 /// framed message I/O plus a publication sender.

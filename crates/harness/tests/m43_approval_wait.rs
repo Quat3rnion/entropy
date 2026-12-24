@@ -13,6 +13,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn context<'a>(repo: &'a DisposableRepo) -> ToolContext<'a> {
     ToolContext {
         root: repo.root.clone(),
@@ -81,7 +84,7 @@ fn an_operator_approval_during_the_wait_executes_in_run() {
             &ctx,
             RunOptions {
                 permissions: Some(&approver),
-                approval_wait: Some(Duration::from_secs(10)),
+                approval_wait: Some(TEST_WAIT),
                 ..RunOptions::default()
             },
         )
@@ -128,7 +131,7 @@ fn a_deny_during_the_wait_fails_the_tool() {
             &ctx,
             RunOptions {
                 permissions: Some(&store),
-                approval_wait: Some(Duration::from_secs(10)),
+                approval_wait: Some(TEST_WAIT),
                 ..RunOptions::default()
             },
         )

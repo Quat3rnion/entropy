@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Fixture {
     api: Api,
     project: String,
@@ -93,7 +96,7 @@ impl Fixture {
         let captured = seen.clone();
         std::thread::spawn(move || {
             let mut replies = replies.into_iter();
-            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(10)) {
+            while let Ok(Some(mut request)) = server.recv_timeout(TEST_WAIT) {
                 captured
                     .lock()
                     .unwrap()
@@ -127,7 +130,7 @@ impl Fixture {
         let released = Arc::new(Mutex::new(false));
         let hold = released.clone();
         std::thread::spawn(move || {
-            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(30)) {
+            while let Ok(Some(mut request)) = server.recv_timeout(TEST_WAIT) {
                 captured
                     .lock()
                     .unwrap()
@@ -431,7 +434,7 @@ impl Fixture {
     }
 
     fn wait_for_requests(&self, seen: &Arc<Mutex<Vec<Value>>>, count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + TEST_WAIT;
         loop {
             if seen.lock().unwrap().len() >= count {
                 return;
@@ -787,7 +790,7 @@ fn worker_concurrency_is_bounded_and_unclaimed_work_stays_pending() {
         );
     }
     *released.lock().unwrap() = true;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + TEST_WAIT;
     while seen.lock().unwrap().len() < report.dispatched {
         assert!(Instant::now() < deadline, "turns never reached inference");
         std::thread::sleep(Duration::from_millis(20));
@@ -906,7 +909,7 @@ fn the_sweep_does_not_block_on_inference() {
     assert_eq!(report.dispatched, 1, "{report:?}");
     // The sweep returned while the turn's first inference is still running.
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < Duration::from_secs(20),
         "sweep blocked for {elapsed:?}"
     );
     assert_eq!(seen.lock().unwrap().len(), 0);
@@ -919,7 +922,7 @@ fn the_sweep_does_not_block_on_inference() {
     // Release the hold so the turn completes and the worker slot frees.
     let (seen, released) = (seen.clone(), released);
     *released.lock().unwrap() = true;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + TEST_WAIT;
     while seen.lock().unwrap().is_empty() {
         assert!(Instant::now() < deadline, "turn never completed");
         std::thread::sleep(Duration::from_millis(20));

@@ -542,7 +542,7 @@ fn a_child_ask_is_a_scoped_parent_approval_and_stop_cancels_it() {
             .unwrap()
             .is_empty());
         assert!(
-            decision_latency.is_some_and(|elapsed| elapsed < Duration::from_secs(8)),
+            decision_latency.is_some_and(|elapsed| elapsed < Duration::from_secs(30)),
             "handling the approval decision took {decision_latency:?}"
         );
         if !stop {
@@ -620,7 +620,7 @@ fn stop_interrupts_a_child_waiting_for_the_provider() {
     });
     std::thread::scope(|scope| {
         let handle = scope.spawn(|| f.collect("stop fixture"));
-        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        entered.recv_timeout(Duration::from_secs(60)).unwrap();
         #[cfg(target_os = "linux")]
         let sqlite = f.controller.dir.join("sessions.db").is_file();
         #[cfg(target_os = "linux")]

@@ -4,11 +4,11 @@
 //! replaces a working choice. Loopback fixtures only: no real network and
 //! no controller state.
 
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Response, Server};
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 const AUTH_STATE: &str = r#"{"required":false,"principal":null}"#;
 
@@ -23,7 +23,7 @@ fn verifies_a_reachable_controller_through_its_auth_state_endpoint() {
     let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = paths.clone();
     let responder = std::thread::spawn(move || {
-        while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(10)) {
+        while let Ok(Some(req)) = server.recv_timeout(TEST_WAIT) {
             sink.lock().expect("paths lock").push(req.url().to_string());
             if req.url() == "/" {
                 let _ = req.respond(
@@ -50,7 +50,7 @@ fn rejects_an_api_only_controller() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", server.server_addr());
     std::thread::spawn(move || {
-        while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(5)) {
+        while let Ok(Some(req)) = server.recv_timeout(TEST_WAIT) {
             let _ = req.respond(Response::from_string(AUTH_STATE).with_header(json_header()));
         }
     });
@@ -62,7 +62,7 @@ fn rejects_an_http_failure() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", server.server_addr());
     let responder = std::thread::spawn(move || {
-        while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(10)) {
+        while let Ok(Some(req)) = server.recv_timeout(TEST_WAIT) {
             let _ = req.respond(Response::from_string("nope").with_status_code(404));
         }
     });
@@ -77,7 +77,7 @@ fn rejects_a_non_controller_response() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", server.server_addr());
     let responder = std::thread::spawn(move || {
-        while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(10)) {
+        while let Ok(Some(req)) = server.recv_timeout(TEST_WAIT) {
             let _ = req.respond(Response::from_string("<html>").with_header(json_header()));
         }
     });

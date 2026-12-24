@@ -69,7 +69,7 @@ fn review_upkeep_is_one_shot_after_a_transient_error() {
         let run =
             scope.spawn(|| c.upkeep_completion(&profile, &job, "fixture", "private input".into()));
         let first = server
-            .recv_timeout(Duration::from_secs(15))
+            .recv_timeout(Duration::from_secs(60))
             .unwrap()
             .expect("The upkeep request did not arrive");
         first

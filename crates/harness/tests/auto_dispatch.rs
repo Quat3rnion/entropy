@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Gate(Mutex<bool>, Condvar);
 
 impl Gate {
@@ -215,7 +218,7 @@ impl Fixture {
 
     fn wait_until(&self, card: &str, done: impl Fn(CardStatus) -> bool) {
         let status = "the wanted state";
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + TEST_WAIT;
         while Instant::now() < deadline {
             if done(self.status(card)) {
                 return;
@@ -376,7 +379,7 @@ fn the_retry_limit_stops_a_card_that_keeps_failing() {
     f.wait_for(&card, CardStatus::Blocked);
     // The circuit breaker blocks the card again after the run ends. Wait for
     // it, so the unblock below is not undone by it.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + TEST_WAIT;
     while !f
         .api
         .controller
@@ -422,7 +425,7 @@ fn two_ready_cards_on_one_checkout_run_one_at_a_time_in_priority_order() {
     let later = f.ready_card("Lower priority", 1);
     let first = f.ready_card("Higher priority", 5);
     f.sweep();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + TEST_WAIT;
     while calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }

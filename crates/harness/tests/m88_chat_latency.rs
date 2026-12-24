@@ -6,6 +6,9 @@ use harness::controller::Controller;
 use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
 use std::io::Write;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[path = "support/syncs.rs"]
 #[allow(dead_code)]
 mod syncs;
@@ -34,7 +37,7 @@ fn cold_chat_syncs_the_intent_but_not_terminal_metadata_before_its_first_delta()
         let state = &state;
         let provider = scope.spawn(move || {
             let mut request = server
-                .recv_timeout(std::time::Duration::from_secs(15))
+                .recv_timeout(TEST_WAIT)
                 .unwrap()
                 .expect("no provider request");
             let mut body = String::new();
@@ -57,7 +60,7 @@ fn cold_chat_syncs_the_intent_but_not_terminal_metadata_before_its_first_delta()
             write!(writer, "{:x}\r\n{chunk}\r\n", chunk.len()).unwrap();
             writer.flush().unwrap();
             first_delta
-                .recv_timeout(std::time::Duration::from_secs(15))
+                .recv_timeout(TEST_WAIT)
                 .expect("first delta was not forwarded");
             writer.write_all(b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n").unwrap();
             writer.flush().unwrap();

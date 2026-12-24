@@ -6,6 +6,9 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tiny_http::{Header, Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(not(target_os = "android"))]
 #[path = "support/surreal.rs"]
 mod surreal;
@@ -21,7 +24,7 @@ fn mock(replies: Vec<Value>) -> (String, mpsc::Receiver<String>) {
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
         for reply in replies {
-            let Some(mut request) = server.recv_timeout(Duration::from_secs(15)).unwrap() else {
+            let Some(mut request) = server.recv_timeout(TEST_WAIT).unwrap() else {
                 break;
             };
             let mut body = String::new();
@@ -403,15 +406,14 @@ fn notify_creates_notification() {
 fn streaming_http_does_not_block_the_answer_request() {
     use std::io::{BufRead, BufReader, Read};
     let (base, _) = mock(vec![question(), json!({"content":"Done"})]);
-    let (controller, project, session) = setup_with(&base, |ctl| {
-        ctl.with_interaction_wait(Duration::from_secs(10))
-    });
+    let (controller, project, session) =
+        setup_with(&base, |ctl| ctl.with_interaction_wait(TEST_WAIT));
     let api = Arc::new(Api::new(controller));
     let server = Server::http("127.0.0.1:0").unwrap();
     let address = format!("http://{}", server.server_addr());
     std::thread::spawn(move || api.serve_bound(server).unwrap());
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(90))
         .build()
         .unwrap();
     let response = client
@@ -720,7 +722,7 @@ fn check_chromium_read_pages(window: u64, cap: usize, long_title: bool) {
     let address = site.server_addr().to_string();
     let url = format!("http://{address}/");
     std::thread::spawn(move || {
-        if let Some(request) = site.recv_timeout(Duration::from_secs(15)).unwrap() {
+        if let Some(request) = site.recv_timeout(TEST_WAIT).unwrap() {
             let _ = request.respond(
                 Response::from_string(format!(
                     "<title>{}</title><p>{}</p>",

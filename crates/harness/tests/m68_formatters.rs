@@ -240,7 +240,7 @@ fn redo_restores_the_formatted_edit() {
         ];
         for reply in replies {
             let mut request = server
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(60))
                 .unwrap()
                 .unwrap();
             std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();

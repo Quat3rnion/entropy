@@ -518,6 +518,9 @@ pub(crate) mod tests {
     use tiny_http::{Header, Response, Server};
     use webkit2gtk::{WebContext, WebContextExt, WebView, WebViewExt};
 
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     // Run on the native bridge test's GTK thread; GTK cannot be initialized
     // independently on two Rust test worker threads in the same process.
     pub(crate) fn foreground_control_uses_webkit_session_and_only_scoped_counts() {
@@ -531,10 +534,7 @@ pub(crate) mod tests {
                 ("GET", "/api/foreground/registrations/install/notifications"),
                 ("DELETE", "/api/foreground/registrations/install"),
             ] {
-                let req = server
-                    .recv_timeout(Duration::from_secs(12))
-                    .unwrap()
-                    .expect(path);
+                let req = server.recv_timeout(TEST_WAIT).unwrap().expect(path);
                 assert_eq!((req.method().as_str(), req.url()), (method, path));
                 if path == "/" {
                     req.respond(
@@ -622,10 +622,7 @@ pub(crate) mod tests {
             let reg = |muted: &[&str]| json!({"controller_id":"controller","registration_id":"install","expires_at":now()+120,"muted_projects":muted});
             let inbox = |registration: serde_json::Value, notifications: serde_json::Value| json!({"registration":registration,"notifications":notifications});
             let step = |method: &str, path: &str, body: String, status: Option<u16>| {
-                let req = server
-                    .recv_timeout(Duration::from_secs(30))
-                    .unwrap()
-                    .expect(path);
+                let req = server.recv_timeout(TEST_WAIT).unwrap().expect(path);
                 assert_eq!((req.method().as_str(), req.url()), (method, path));
                 let mut response = Response::from_string(body);
                 if let Some(code) = status {
@@ -633,10 +630,7 @@ pub(crate) mod tests {
                 }
                 req.respond(response).unwrap();
             };
-            let req = server
-                .recv_timeout(Duration::from_secs(30))
-                .unwrap()
-                .unwrap();
+            let req = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             assert_eq!((req.method().as_str(), req.url()), ("GET", "/"));
             req.respond(
                 Response::from_string("<title>ready</title>")
@@ -692,10 +686,7 @@ pub(crate) mod tests {
                 None,
             );
             for (attempt, status) in [(0u16, 503u16), (1, 200u16)] {
-                let mut req = server
-                    .recv_timeout(Duration::from_secs(30))
-                    .unwrap()
-                    .unwrap();
+                let mut req = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
                 assert_eq!(
                     (req.method().as_str(), req.url()),
                     ("PUT", "/api/foreground/registrations/install/mutes")
@@ -716,10 +707,7 @@ pub(crate) mod tests {
             }
             // The resumed poll runs until the test toggles off.
             loop {
-                let req = server
-                    .recv_timeout(Duration::from_secs(30))
-                    .unwrap()
-                    .expect("tail");
+                let req = server.recv_timeout(TEST_WAIT).unwrap().expect("tail");
                 if req.method().as_str() == "DELETE" {
                     assert_eq!(req.url(), "/api/foreground/registrations/install");
                     req.respond(Response::from_string(json!({"revoked":true}).to_string()))
@@ -864,7 +852,7 @@ pub(crate) mod tests {
     }
 
     async fn wait_for(what: &str, mut probe: impl FnMut() -> bool) {
-        for _ in 0..600 {
+        for _ in 0..1200 {
             if probe() {
                 return;
             }
@@ -874,7 +862,7 @@ pub(crate) mod tests {
     }
 
     async fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-        for _ in 0..600 {
+        for _ in 0..1200 {
             if let Some(value) = probe() {
                 return value;
             }

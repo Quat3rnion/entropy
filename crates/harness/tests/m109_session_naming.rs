@@ -12,9 +12,12 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Request, Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn next(server: &Server) -> Request {
     server
-        .recv_timeout(Duration::from_secs(25))
+        .recv_timeout(TEST_WAIT)
         .unwrap()
         .expect("model request")
 }
@@ -272,7 +275,7 @@ fn first_operator_chat_gets_one_title() {
         .chat(&project, Some(&session_id), "Fix the login bug", None, None)
         .unwrap();
     assert!(response.error.is_none(), "{:?}", response.error);
-    let title = wait_for_title(&controller, &session_id, Duration::from_secs(30))
+    let title = wait_for_title(&controller, &session_id, TEST_WAIT)
         .expect("the naming model titled the session");
     assert_eq!(title, "Fix login bug");
     let session = controller.sessions.get(&session_id).unwrap().unwrap();
@@ -310,9 +313,7 @@ fn concurrent_model(release: Release) -> (String, Arc<AtomicUsize>) {
                 peak.fetch_max(now, Ordering::SeqCst);
                 let (lock, ready) = &*release;
                 let (released, _) = ready
-                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(30), |done| {
-                        !*done
-                    })
+                    .wait_timeout_while(lock.lock().unwrap(), TEST_WAIT, |done| !*done)
                     .unwrap();
                 drop(released);
                 active.fetch_sub(1, Ordering::SeqCst);

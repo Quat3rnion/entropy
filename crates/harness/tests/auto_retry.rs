@@ -235,7 +235,7 @@ fn series(f: &Fixture, card: &str, class: &str) {
     let attempts = f.controller().board.attempts(card).unwrap();
     assert_eq!(attempts.len(), 3);
     assert_eq!(f.status(card), CardStatus::Blocked);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while f.notices("Circuit breaker") == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }

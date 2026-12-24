@@ -21,6 +21,9 @@ use {
     },
 };
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn request(api: &Api, method: &str, path: &str, payload: Value, token: Option<&str>) -> Value {
     let (code, body) = api.handle_with_auth(method, path, &payload.to_string(), token);
     assert_eq!(code, 200, "{method} {path}: {body}");
@@ -259,7 +262,7 @@ impl Workers {
     }
 
     fn wait_for(&self, field: &str, session: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + TEST_WAIT;
         loop {
             let snapshot = self.snapshot();
             if let Some(row) = snapshot[field]
@@ -726,10 +729,7 @@ fn review_custom_command_shell_wait_preserves_operator_edit_on_undo() {
         )
         .unwrap();
     let model = thread::spawn(move || {
-        let response = server
-            .recv_timeout(Duration::from_secs(40))
-            .unwrap()
-            .unwrap();
+        let response = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
         response
             .respond(tiny_http::Response::from_string(
                 r#"{"choices":[{"message":{"role":"assistant","content":"Done."}}]}"#,
@@ -806,7 +806,7 @@ fn review_sessionless_chats_use_both_build_slots() {
         })
     };
     let first = build(w.clone(), w.project.clone());
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + TEST_WAIT;
     while w.snapshot()["holders"].as_array().unwrap().is_empty() {
         assert!(
             Instant::now() < deadline,
@@ -815,7 +815,7 @@ fn review_sessionless_chats_use_both_build_slots() {
         thread::sleep(Duration::from_millis(40));
     }
     let second = build(w.clone(), other);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + TEST_WAIT;
     let owners = loop {
         let holders = w.snapshot()["holders"].as_array().unwrap().clone();
         if holders.len() == 2 || second.is_finished() || Instant::now() >= deadline {
@@ -921,10 +921,7 @@ read = "./cargo test"
         )
         .unwrap();
     let model = thread::spawn(move || {
-        let response = server
-            .recv_timeout(Duration::from_secs(40))
-            .unwrap()
-            .unwrap();
+        let response = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
         response
             .respond(tiny_http::Response::from_string(
                 r#"{"choices":[{"message":{"role":"assistant","content":"Done."}}]}"#,
@@ -944,7 +941,7 @@ read = "./cargo test"
             serde_json::from_str::<Value>(&result).unwrap()
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + TEST_WAIT;
     loop {
         let snapshot = w.snapshot();
         if snapshot["queue"]
@@ -965,7 +962,7 @@ read = "./cargo test"
     std::fs::write(unblock, "").unwrap();
     hold.join().unwrap().unwrap();
     if block {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + TEST_WAIT;
         let held = loop {
             let snapshot = w.snapshot();
             if let Some(ticket) = snapshot["holders"]

@@ -5,6 +5,9 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn call(controller: &Arc<Controller>, method: &str, path: &str, data: Value) -> (u16, Value) {
     let (status, body) = Api::new(controller.clone()).handle(method, path, &data.to_string());
     (status, serde_json::from_str(&body).expect(&body))
@@ -48,7 +51,7 @@ impl Fixture {
 
     fn map(&self) -> Value {
         let path = format!("/api/projects/{}/repo-map", self.project);
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let deadline = std::time::Instant::now() + TEST_WAIT;
         while std::time::Instant::now() < deadline {
             let (status, map) = call(&self.controller, "GET", &path, Value::Null);
             assert_eq!(status, 200, "{map}");
@@ -292,10 +295,7 @@ fn planning_run_counts_its_map_and_the_tool_personalises_files_and_symbols() {
     let (send, recv) = mpsc::channel::<(Value, Request)>();
     let listener = std::thread::spawn(move || {
         for _ in 0..2 {
-            let mut req = server
-                .recv_timeout(Duration::from_secs(12))
-                .unwrap()
-                .unwrap();
+            let mut req = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             send.send((serde_json::from_reader(req.as_reader()).unwrap(), req))
                 .unwrap();
         }
@@ -303,7 +303,7 @@ fn planning_run_counts_its_map_and_the_tool_personalises_files_and_symbols() {
     let ctl = f.controller.clone();
     let path = format!("/api/cards/{card}/auto-run");
     let run = std::thread::spawn(move || call(&ctl, "POST", &path, json!({})));
-    let (first, req) = recv.recv_timeout(Duration::from_secs(12)).unwrap();
+    let (first, req) = recv.recv_timeout(TEST_WAIT).unwrap();
     assert!(first["tools"]
         .as_array()
         .unwrap()
@@ -334,7 +334,7 @@ fn planning_run_counts_its_map_and_the_tool_personalises_files_and_symbols() {
         "id":"map1", "type":"function", "function":{"name":"repo_map",
         "arguments":"{\"budget\":10,\"focus_paths\":[\"focal.rs\"],\"focus_symbols\":[\"preferred\"]}"}
     }]}}]}).to_string())).unwrap();
-    let (second, req) = recv.recv_timeout(Duration::from_secs(12)).unwrap();
+    let (second, req) = recv.recv_timeout(TEST_WAIT).unwrap();
     let messages = second["messages"].as_array().unwrap();
     let map: Value =
         serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();

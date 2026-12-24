@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Fixture {
     api: Api,
     project: String,
@@ -60,7 +63,7 @@ impl Fixture {
         let captured = seen.clone();
         std::thread::spawn(move || {
             let mut replies = replies.into_iter();
-            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(10)) {
+            while let Ok(Some(mut request)) = server.recv_timeout(TEST_WAIT) {
                 captured
                     .lock()
                     .unwrap()
@@ -309,10 +312,7 @@ fn review_heartbeat_does_not_resend_after_goal_is_paused() {
     let path = format!("/api/goals/{}", goal["id"].as_str().unwrap());
     std::thread::scope(|scope| {
         let run = scope.spawn(|| f.request("POST", &format!("{path}/run"), json!({}), 200));
-        let mut first = server
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap()
-            .expect("first POST");
+        let mut first = server.recv_timeout(TEST_WAIT).unwrap().expect("first POST");
         std::io::copy(first.as_reader(), &mut std::io::sink()).unwrap();
         first
             .respond(

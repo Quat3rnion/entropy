@@ -48,14 +48,13 @@ fn event_memory_halogen_recall_and_transfer() {
 
 #[test]
 fn event_memory_benchmark_plumbing_with_loopback_model() {
-    use std::time::Duration;
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1", server.server_addr());
     let mock = std::thread::spawn(move || {
         let mut read_results = 0;
         for _ in 0..4 + 3 * CASES.len() {
             let mut request = server
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(60))
                 .unwrap()
                 .expect("benchmark request");
             let body: Value = serde_json::from_reader(request.as_reader()).unwrap();

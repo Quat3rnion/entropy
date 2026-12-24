@@ -114,7 +114,7 @@ impl Fixture {
 
     fn next(&self) -> (Value, Request) {
         self.requests
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(60))
             .expect("model request")
     }
 

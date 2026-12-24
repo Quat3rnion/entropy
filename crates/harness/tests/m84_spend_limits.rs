@@ -11,7 +11,9 @@ use harness::tool_permissions::{PermissionSet, ToolPermission};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(not(target_os = "android"))]
 #[path = "support/surreal.rs"]
@@ -89,7 +91,7 @@ impl Fixture {
         let seen = count.clone();
         std::thread::spawn(move || {
             let mut replies = replies.into_iter();
-            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(10)) {
+            while let Ok(Some(mut request)) = server.recv_timeout(TEST_WAIT) {
                 std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
                 seen.fetch_add(1, Ordering::SeqCst);
                 let reply = replies.next().unwrap_or_else(|| answer("unexpected call"));
@@ -371,10 +373,7 @@ fn in_flight_intent_is_unpriced_even_with_a_tariff() {
         .unwrap();
     std::thread::scope(|scope| {
         let first = scope.spawn(|| f.run());
-        let mut request = server
-            .recv_timeout(Duration::from_secs(15))
-            .unwrap()
-            .unwrap();
+        let mut request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
         std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
         let spend = f.request("GET", &f.card_route(), Value::Null, 200);
         assert_eq!(
@@ -438,7 +437,7 @@ fn provider_capability_intent_is_visible_before_dispatch_and_unknown_cost_pauses
     std::thread::scope(|scope| {
         let run = scope.spawn(|| f.run());
         let mut request = server
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(TEST_WAIT)
             .unwrap()
             .expect("search dispatch");
         std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
@@ -529,7 +528,7 @@ fn image_generation_and_edit_price_one_unit_each_and_count_toward_limits() {
             "/images/edits",
         ] {
             let mut request = server
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(TEST_WAIT)
                 .unwrap()
                 .expect("image dispatch");
             assert_eq!(request.url(), path);

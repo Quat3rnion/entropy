@@ -13,6 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Fixture {
     root: std::path::PathBuf,
     controller: Arc<Controller>,
@@ -167,7 +170,7 @@ fn the_shell_gets_a_controlling_tty_and_ctrl_c_reaches_its_foreground_job() {
     // Any output at all proves the shell is up and reading its tty.
     session.send(b"echo shell-up\n");
     assert!(
-        session.wait_for(b"shell-up", Duration::from_secs(15)),
+        session.wait_for(b"shell-up", TEST_WAIT),
         "the shell never answered"
     );
     // Turn echo off so every later marker can only come from the shell itself.
@@ -187,7 +190,7 @@ fn the_shell_gets_a_controlling_tty_and_ctrl_c_reaches_its_foreground_job() {
 
     session.send(b"test -t 0 && echo controlling-tty-ok\n");
     assert!(
-        session.wait_for(b"controlling-tty-ok", Duration::from_secs(10)),
+        session.wait_for(b"controlling-tty-ok", TEST_WAIT),
         "fd 0 is not a terminal for the shell"
     );
 
@@ -196,14 +199,14 @@ fn the_shell_gets_a_controlling_tty_and_ctrl_c_reaches_its_foreground_job() {
     // stays busy until sleep ends, so "survived" never appears.
     session.send(b"echo ready; sleep 30\n");
     assert!(
-        session.wait_for(b"ready", Duration::from_secs(10)),
+        session.wait_for(b"ready", TEST_WAIT),
         "the shell never ran the background job setup"
     );
     std::thread::sleep(Duration::from_millis(500));
     session.send(b"\x03");
     session.send(b"echo survived\n");
     assert!(
-        session.wait_for(b"survived", Duration::from_secs(10)),
+        session.wait_for(b"survived", TEST_WAIT),
         "Ctrl-C did not interrupt the foreground job: {:?}",
         String::from_utf8_lossy(&session.collected)
     );
@@ -250,7 +253,7 @@ fn a_flooded_session_stays_responsive_and_keeps_its_output_bounded() {
     let mut session = Session::open(&api, &fixture, &token);
 
     session.send(b"seq 1 100000\necho flood-done\nexit 0\n");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + TEST_WAIT;
     let mut exited = false;
     while !exited && Instant::now() < deadline {
         exited = session.poll();

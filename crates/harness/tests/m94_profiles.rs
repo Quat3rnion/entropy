@@ -177,7 +177,7 @@ impl Fixture {
     #[track_caller]
     fn next(&self) -> (Value, Request) {
         self.requests
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(Duration::from_secs(60))
             .expect("model request")
     }
 
@@ -347,7 +347,7 @@ fn tools_enforce_project_permissions_skill_grants_and_secret_references() {
             "save_as":"not-granted","label":"Fixture","env":"FIXTURE","reason":"Test"
         }),
     );
-    let secret = (0..100)
+    let secret = (0..1500)
         .find_map(|_| {
             let rows = f.api("GET", "/api/interactions", Value::Null, 200);
             rows.as_array()

@@ -8,6 +8,9 @@ use harness::fixture::DisposableRepo;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(target_os = "linux")]
 #[path = "support/syncs.rs"]
 #[allow(dead_code)]
@@ -398,7 +401,7 @@ fn dispatch_tick_runs_the_card_to_a_terminal_handoff() {
 fn wait_for_scripted_handoff(controller: &Controller, card: &str) {
     // With no configured provider the fixture uses the empty ScriptedModel:
     // the attempted inference fails, but the worker must still hand off.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + TEST_WAIT;
     loop {
         let run = controller.lifecycle.run_for_card(card).unwrap();
         let attempts = controller.board.attempts(card).unwrap();
@@ -873,16 +876,13 @@ fn an_ignored_file_edit_keeps_its_fence_when_the_operator_blocks_the_card() {
     let api = harness::server::Api::new(controller.clone());
     assert_eq!(tick(&api, &project)["reserved"], json!([first]));
     model
-        .recv_timeout(std::time::Duration::from_secs(60))
+        .recv_timeout(TEST_WAIT)
         .unwrap()
         .unwrap()
         .respond(tiny_http::Response::from_string(edit))
         .unwrap();
     // The edit is applied before the next model request arrives.
-    let held = model
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .unwrap()
-        .unwrap();
+    let held = model.recv_timeout(TEST_WAIT).unwrap().unwrap();
     assert_eq!(repo.read("notes.txt"), "unpublished\nsecond\n");
     let (status, body) = api.handle(
         "POST",
@@ -926,10 +926,7 @@ fn checkout_contention_defers_the_schedule_and_does_not_abort_the_sweep() {
     }
     let api = harness::server::Api::new(controller.clone());
     assert_eq!(tick(&api, &project)["reserved"], json!([first]));
-    let pending = model
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .unwrap()
-        .unwrap();
+    let pending = model.recv_timeout(TEST_WAIT).unwrap().unwrap();
     let schedule = controller
         .schedules
         .create(
@@ -994,10 +991,7 @@ fn root_and_subfolder_enrollments_share_the_git_checkout_guard() {
     );
     let api = harness::server::Api::new(controller.clone());
     assert_eq!(tick(&api, &root)["reserved"], json!([first]));
-    let held = model
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .unwrap()
-        .unwrap();
+    let held = model.recv_timeout(TEST_WAIT).unwrap().unwrap();
     let report = tick(&api, &nested);
     held.respond(tiny_http::Response::from_string(EDIT_CALL))
         .unwrap();
@@ -1010,7 +1004,7 @@ fn root_and_subfolder_enrollments_share_the_git_checkout_guard() {
         "{report}"
     );
     model
-        .recv_timeout(std::time::Duration::from_secs(30))
+        .recv_timeout(TEST_WAIT)
         .unwrap()
         .unwrap()
         .respond(tiny_http::Response::from_string(EDIT_DONE))
@@ -1042,10 +1036,7 @@ fn blocking_a_live_card_closes_its_attempt_without_overwriting_the_block() {
     );
     let api = harness::server::Api::new(controller.clone());
     assert_eq!(tick(&api, &project)["reserved"], json!([card]));
-    let held = model
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .unwrap()
-        .unwrap();
+    let held = model.recv_timeout(TEST_WAIT).unwrap().unwrap();
     let (status, body) = api.handle(
         "POST",
         &format!("/api/cards/{card}/block"),
@@ -1098,10 +1089,7 @@ fn repeated_operator_block_closes_the_attempt_parked_in_triage() {
         &format!("http://{}", model.server_addr()),
     );
     assert_eq!(tick(&api, &project)["reserved"], json!([card]));
-    let _request = model
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .unwrap()
-        .unwrap();
+    let _request = model.recv_timeout(TEST_WAIT).unwrap().unwrap();
     let (status, body) = api.handle("POST", &path, block);
     assert_eq!(status, 200, "{body}");
     assert_eq!(
@@ -1187,10 +1175,7 @@ fn a_shared_checkout_admits_only_one_controller_card_at_a_time() {
         .contains("shared checkout"));
     assert!(controller.board.attempts(&low).unwrap().is_empty());
     for card in [&high, &low] {
-        let request = model
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .unwrap()
-            .unwrap();
+        let request = model.recv_timeout(TEST_WAIT).unwrap().unwrap();
         request
             .respond(tiny_http::Response::from_string(EDIT_DONE))
             .unwrap();

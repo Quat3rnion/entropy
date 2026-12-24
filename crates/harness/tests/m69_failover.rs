@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 const DONE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n";
 const CUT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
 const EMPTY: &str = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n";
@@ -182,7 +185,7 @@ fn retries_after_a_tool_then_switches_releases_gate_and_tracks_both_models() {
     let (tx, rx) = std::sync::mpsc::channel::<(Arc<Controller>, String, String)>();
     let (checked, check) = std::sync::mpsc::channel();
     let (b, b_count) = provider(vec![Reply(200, DONE, None, true)], move || {
-        let (controller, a, b) = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (controller, a, b) = rx.recv_timeout(TEST_WAIT).unwrap();
         checked
             .send((
                 controller.gate.try_acquire(&a).is_ok(),
@@ -214,10 +217,7 @@ fn retries_after_a_tool_then_switches_releases_gate_and_tracks_both_models() {
         sse.contains("\"window\":32000") && sse.contains("\"model\":\"B:model-b\""),
         "{sse}"
     );
-    assert_eq!(
-        check.recv_timeout(Duration::from_secs(1)).unwrap(),
-        (true, true)
-    );
+    assert_eq!(check.recv_timeout(TEST_WAIT).unwrap(), (true, true));
     let (status, body) = f.api.handle(
         "GET",
         &format!("/api/stats?project={}&kind=chat", f.project),
@@ -367,7 +367,7 @@ fn review_post_read_without_response_headers_is_not_replayed() {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut size = 0;
                 loop {
@@ -406,7 +406,7 @@ fn review_backoff_releases_the_permit_and_respects_a_pause_or_disable() {
         let (ready, observed) = std::sync::mpsc::channel();
         let (a, a_count) = provider(
             vec![
-                Reply(503, "", Some("2"), false),
+                Reply(503, "", Some("8"), false),
                 Reply(200, DONE, None, true),
             ],
             move || {
@@ -417,8 +417,8 @@ fn review_backoff_releases_the_permit_and_respects_a_pause_or_disable() {
         let f = Fixture::new(&a, &b);
         std::thread::scope(|scope| {
             let chat = scope.spawn(|| f.chat());
-            observed.recv_timeout(Duration::from_secs(20)).unwrap();
-            let deadline = Instant::now() + Duration::from_millis(1500);
+            observed.recv_timeout(TEST_WAIT).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(6);
             let held = loop {
                 if let Ok(permit) = f.controller.gate.try_acquire(&f.a) {
                     break permit;
@@ -916,7 +916,7 @@ fn review_retry_does_not_pass_explicit_provider_queue() {
     let f = Fixture::new(&a, &b);
     std::thread::scope(|scope| {
         let run = scope.spawn(|| f.chat());
-        observed.recv_timeout(Duration::from_secs(15)).unwrap();
+        observed.recv_timeout(TEST_WAIT).unwrap();
         let item = f
             .controller
             .queue
@@ -947,7 +947,7 @@ fn review_retry_stops_if_the_admitted_endpoint_changes() {
     let f = Fixture::new(&a, &b);
     std::thread::scope(|scope| {
         let run = scope.spawn(|| f.chat());
-        observed.recv_timeout(Duration::from_secs(15)).unwrap();
+        observed.recv_timeout(TEST_WAIT).unwrap();
         let mut p = f.controller.providers.get(&f.a).unwrap().unwrap();
         p.endpoint = Some(b);
         f.controller.providers.upsert(&p).unwrap();

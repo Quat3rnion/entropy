@@ -205,7 +205,7 @@ fn stopping_a_run_reaches_the_linux_workload() {
     let token = stopper.token();
     let marker = heartbeat.clone();
     let stop_after = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while std::time::Instant::now() < deadline {
             if std::fs::metadata(&marker).is_ok_and(|m| m.len() >= 3) {
                 break;

@@ -32,7 +32,7 @@ while True:
     sys.stdout.flush()
     time.sleep(0.2)
 "#;
-    let outcome = probe_within(&stdio_config(script), 30);
+    let outcome = probe_within(&stdio_config(script), 60);
     let probe = outcome.expect("unrelated output extended the deadline");
     assert!(!probe.ok, "{:?}", probe.error);
     let error = probe.error.unwrap();
@@ -186,7 +186,7 @@ fn http_matching_event_returns_before_stream_close() {
         _ if message.get("id").is_none() => (accepted(), false),
         _ => (json_response(&message["id"], json!({})), false),
     });
-    let outcome = probe_within(&json!({"url": url, "env_names": []}), 15);
+    let outcome = probe_within(&json!({"url": url, "env_names": []}), 60);
     let probe = outcome.expect("the client waited for stream close instead of the matching event");
     assert!(probe.ok, "{:?}", probe.error);
     assert_eq!(probe.tools[0]["name"], "ping");

@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use std::{fs, sync::Arc, time::Duration};
 use tiny_http::{Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Fixture {
     c: Arc<Controller>,
     api: Api,
@@ -106,7 +109,7 @@ impl Fixture {
 
 fn respond(server: &Server, text: &str) -> Value {
     let mut req = server
-        .recv_timeout(Duration::from_secs(15))
+        .recv_timeout(TEST_WAIT)
         .unwrap()
         .expect("provider request");
     let body = serde_json::from_reader(req.as_reader()).unwrap();
@@ -166,7 +169,7 @@ fn extraction_is_background_and_only_accepted_facts_enter_context() {
     let path = format!("{base}/facts/{}", fact["id"].as_str().unwrap());
     let chat = |profile| f.chat(profile, "Summarize this");
     let without = chat("general");
-    let baseline = seen.recv_timeout(Duration::from_secs(10)).unwrap();
+    let baseline = seen.recv_timeout(TEST_WAIT).unwrap();
     assert!(!baseline.to_string().contains("[operator profile facts"));
     f.call("PUT", &path, json!({"status":"accepted"}), 200);
     let with = chat("general");
@@ -174,10 +177,7 @@ fn extraction_is_background_and_only_accepted_facts_enter_context() {
         with["context"]["tokens"].as_u64().unwrap()
             > without["context"]["tokens"].as_u64().unwrap()
     );
-    let accepted = seen
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap()
-        .to_string();
+    let accepted = seen.recv_timeout(TEST_WAIT).unwrap().to_string();
     assert!(accepted.contains("[operator profile facts"));
     assert!(accepted.contains("Operator prefers tabular summaries."));
     let specialist = f.profile("Other");

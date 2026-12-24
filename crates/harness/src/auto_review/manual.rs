@@ -234,8 +234,10 @@ mod tests {
     use crate::sandbox::ProjectSettings;
     use crate::verifier::CandidatePatch;
     use serde_json::json;
-    use std::time::Duration;
     use tiny_http::{Response, Server};
+
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
     const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
     const REVISION: &str = "123456789abcdef0123456789abcdef012345678";
@@ -370,7 +372,7 @@ mod tests {
 
     fn respond(server: &Server, message: Value) -> Value {
         let mut request = server
-            .recv_timeout(Duration::from_secs(8))
+            .recv_timeout(TEST_WAIT)
             .unwrap()
             .expect("the configured loopback model should receive a request");
         let mut body = String::new();
@@ -432,7 +434,7 @@ mod tests {
         std::thread::scope(|scope| {
             let model = scope.spawn(|| {
                 reviewer
-                    .recv_timeout(Duration::from_secs(8))
+                    .recv_timeout(TEST_WAIT)
                     .unwrap()
                     .unwrap()
                     .respond(Response::from_string("private detail").with_status_code(503))
@@ -773,10 +775,7 @@ mod tests {
         let (c, _project, card, attempt, reviewer) = recovered_card(Policy::PatchOnly);
         let result = std::thread::scope(|scope| {
             let model = scope.spawn(|| {
-                let mut request = reviewer
-                    .recv_timeout(Duration::from_secs(8))
-                    .unwrap()
-                    .unwrap();
+                let mut request = reviewer.recv_timeout(TEST_WAIT).unwrap().unwrap();
                 request.respond(Response::empty(503)).unwrap();
             });
             let result = c.run_review_now(&card, &attempt, REVISION, "patch_only");

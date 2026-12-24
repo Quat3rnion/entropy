@@ -431,7 +431,9 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::{SocketAddr, TcpListener};
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
     #[test]
     fn instance_and_repo_reject_ambiguous_or_untrusted_url_parts() {
@@ -498,12 +500,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
+            stream.set_write_timeout(Some(TEST_WAIT)).unwrap();
             let request = BufReader::new(&stream)
                 .lines()
                 .map(Result::unwrap)

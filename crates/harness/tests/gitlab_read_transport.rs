@@ -29,7 +29,7 @@ fn stored_pat_does_not_redirect_and_sanitizes_errors() {
             (200, r#"{"id":12,"body":"private-synthetic-value"}"#),
         ] {
             let request = source
-                .recv_timeout(Duration::from_secs(3))
+                .recv_timeout(Duration::from_secs(60))
                 .unwrap()
                 .unwrap();
             if body.contains(r#""id":12"#) {

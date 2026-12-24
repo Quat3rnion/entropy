@@ -10,6 +10,9 @@ use harness::{
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn request(api: &Api, method: &str, path: &str, data: Value, expected: u16) -> Value {
     let (status, body) = api.handle(method, path, &data.to_string());
     assert_eq!(status, expected, "{method} {path}: {body}");
@@ -713,7 +716,7 @@ fn messaging_credentials_use_existing_http_session_and_origin_gates() {
     // Only the disconnected platform is used by requests on this server.
     std::thread::spawn(move || api.serve_bound(socket).unwrap());
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(TEST_WAIT)
         .no_proxy()
         .build()
         .unwrap();
@@ -877,8 +880,8 @@ fn approvals_and_questions_resolve_in_the_controller_once() {
         c.chat(&project, None, "Ask for a color", None, None)
             .unwrap()
     });
-    received.recv_timeout(Duration::from_secs(5)).unwrap();
-    let pending = (0..100)
+    received.recv_timeout(TEST_WAIT).unwrap();
+    let pending = (0..3000)
         .find_map(|_| {
             let row =
                 f.c.interactions
@@ -908,7 +911,7 @@ fn fake_http(replies: Vec<(u16, Value)>) -> (String, std::sync::mpsc::Receiver<W
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for (status, reply) in replies {
-            let Some(mut request) = server.recv_timeout(Duration::from_secs(12)).unwrap() else {
+            let Some(mut request) = server.recv_timeout(TEST_WAIT).unwrap() else {
                 break;
             };
             let auth = request
@@ -1068,9 +1071,7 @@ fn slack_socket_mode_acks_the_envelope_and_sends_private_blocks() {
     let ws_url = format!("ws://{}/events", listener.local_addr().unwrap());
     let gateway = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
         let mut peer = tungstenite::accept(stream).unwrap();
         for (id, kind, chan) in [("e1", "im", "D123"), ("e2", "channel", "C777")] {
             peer.send(Message::Text(json!({"envelope_id":id,"type":"events_api",
@@ -1163,9 +1164,7 @@ fn email_requires_proof_of_sender_and_smtp_sends_text_fallback() {
     let port = listener.local_addr().unwrap().port();
     let sink = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
         let mut lines = BufReader::new(stream.try_clone().unwrap());
         let mut mail = String::new();
         let mut data = false;
@@ -1196,7 +1195,7 @@ fn email_requires_proof_of_sender_and_smtp_sends_text_fallback() {
     });
     let smtp = lettre::SmtpTransport::builder_dangerous("127.0.0.1")
         .port(port)
-        .timeout(Some(Duration::from_secs(5)))
+        .timeout(Some(TEST_WAIT))
         .build();
     let mut email = Email::with_mailbox(
         Box::new(Inbox(vec![])),

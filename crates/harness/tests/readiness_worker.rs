@@ -10,6 +10,9 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration, time::Instant};
 use tiny_http::{Response, Server, StatusCode};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn parsed(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or(Value::Null)
 }
@@ -102,11 +105,11 @@ fn readiness_reports_ready_chat_with_an_unavailable_worker_and_a_reason() {
     let base = format!("http://{}", socket.server_addr());
     std::thread::spawn(move || api.serve_bound(socket).unwrap());
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(TEST_WAIT)
         .build()
         .unwrap();
     // The server starts the warmup thread; wait for it to settle.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + TEST_WAIT;
     let warmup = loop {
         let health: Value = client
             .get(format!("{base}/api/health"))

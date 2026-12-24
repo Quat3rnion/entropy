@@ -12,8 +12,10 @@ use harness::tools::{NetworkPolicy, ToolContext, ToolEgress, ToolRegistry, ToolS
 use harness::usage::{UsageRecord, UsageSample};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Duration;
 use tiny_http::{Response, Server};
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn get(api: &Api, path: &str) -> Value {
     let (status, body) = api.handle("GET", path, "");
@@ -239,7 +241,7 @@ fn operator_can_reply_in_the_project_but_cannot_link_a_foreign_message() {
         "project":project, "recipient":"bob", "body":"Multipart follow-up.", "reply_to":id,
     });
     let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(TEST_WAIT)
         .build()
         .unwrap()
         .post(endpoint)
@@ -435,10 +437,7 @@ fn agent_send_and_read_keep_matching_sse_and_transcript_entries_with_file_refere
                 json!({"tool_calls":[call]}),
                 json!({"content":"Tool complete."}),
             ] {
-                let mut request = server
-                    .recv_timeout(Duration::from_secs(30))
-                    .unwrap()
-                    .unwrap();
+                let mut request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
                 let _: Value = serde_json::from_reader(request.as_reader()).unwrap();
                 request
                     .respond(Response::from_string(

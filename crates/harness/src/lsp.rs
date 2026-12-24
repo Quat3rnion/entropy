@@ -1827,6 +1827,9 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex};
 
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     /// P1a: a cache hit must re-run the admission decision `Sandbox::spawn`
     /// would make. Importing an SSH key after an unconfined server started
     /// makes a fresh spawn refuse the run; the cached server must not be
@@ -2039,7 +2042,7 @@ mod tests {
         drop(entry);
         let log = root.join("log");
         let size = || std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + TEST_WAIT;
         while size() == 0 {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -2100,7 +2103,7 @@ mod tests {
             super::stop_idle_servers();
             let _ = done.send(());
         });
-        let result = stopped.recv_timeout(std::time::Duration::from_secs(10));
+        let result = stopped.recv_timeout(TEST_WAIT);
         unsafe { libc::kill(-pid, libc::SIGKILL) };
         result.expect("the stop must not block on the server input");
     }

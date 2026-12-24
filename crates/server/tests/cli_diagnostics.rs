@@ -29,7 +29,7 @@ fn run_promptly(args: &[&str], state: &Path) -> std::process::Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn entropy-server");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait for entropy-server") {
             break status;

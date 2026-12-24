@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use std::{io::Write, time::Duration};
 use tiny_http::{Header, Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn screen(app: &App, terminal: &mut Terminal<TestBackend>) -> String {
     terminal.draw(|frame| app.draw(frame)).unwrap();
     terminal
@@ -35,10 +38,7 @@ async fn viewer_can_read_but_cannot_send_a_turn() {
             ("/api/projects", json!([{"id":"p","name":"Work"}])),
             ("/api/projects/p/cards", json!([])),
         ] {
-            let req = server
-                .recv_timeout(Duration::from_secs(8))
-                .unwrap()
-                .unwrap();
+            let req = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             assert_eq!(req.url(), path);
             assert_eq!(
                 req.headers()
@@ -52,10 +52,7 @@ async fn viewer_can_read_but_cannot_send_a_turn() {
             req.respond(Response::from_string(body.to_string()))
                 .unwrap();
         }
-        let updates = server
-            .recv_timeout(Duration::from_secs(8))
-            .unwrap()
-            .unwrap();
+        let updates = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
         assert_eq!(updates.url(), "/api/updates");
         updates
             .respond(Response::from_string(
@@ -98,7 +95,7 @@ async fn text(app: &mut App, value: &str) {
 }
 
 async fn wait_for(app: &mut App, terminal: &mut Terminal<TestBackend>, expected: &str) {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(TEST_WAIT, async {
         loop {
             app.drain();
             if screen(app, terminal).contains(expected) {
@@ -123,7 +120,7 @@ async fn keyboard_drives_board_chat_guidance_and_asks() {
     let mock = std::thread::spawn(move || {
         let mut stream = None;
         let card = json!({"id":"c","project_id":"p","title":"Fix build","body":"Repair the test","status":"running","priority":2,"dependencies":[]});
-        while let Some(mut request) = server.recv_timeout(Duration::from_secs(12)).unwrap() {
+        while let Some(mut request) = server.recv_timeout(TEST_WAIT).unwrap() {
             let path = request.url().to_string();
             assert_eq!(
                 request
@@ -342,7 +339,7 @@ async fn live_halogen_renders_a_streamed_reply() {
             .serve_bound(server)
             .unwrap();
     });
-    let address = address_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    let address = address_rx.recv_timeout(TEST_WAIT).unwrap();
     let client = Client::new(&address, Auth::None).unwrap();
     let mut app = App::connect(client, Theme::Night, ColorMode::None)
         .await

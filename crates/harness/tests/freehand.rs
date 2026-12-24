@@ -1,8 +1,10 @@
 use harness::{controller::Controller, server::Api};
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
 use tiny_http::{Request, Response, Server};
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn request(api: &Api, method: &str, path: &str, body: Value) -> (u16, Value) {
     let (status, body) = api.handle(method, path, &body.to_string());
@@ -122,7 +124,7 @@ impl Fixture {
         let (send, requests) = mpsc::channel();
         if let Some(server) = server {
             std::thread::spawn(move || {
-                while let Ok(Some(mut req)) = server.recv_timeout(Duration::from_secs(30)) {
+                while let Ok(Some(mut req)) = server.recv_timeout(TEST_WAIT) {
                     let body = serde_json::from_reader(req.as_reader()).unwrap();
                     if send.send((body, req)).is_err() {
                         break;
@@ -171,7 +173,7 @@ impl Fixture {
     #[track_caller]
     fn next(&self) -> (Value, Request) {
         self.requests
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(TEST_WAIT)
             .expect("model request")
     }
 

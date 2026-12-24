@@ -128,7 +128,7 @@ for line in sys.stdin:
         let start = Instant::now();
         while !condition() {
             assert!(
-                start.elapsed() < Duration::from_secs(20),
+                start.elapsed() < TEST_WAIT,
                 "{:?}",
                 ctl.sessions.transcript(&id)
             );
@@ -436,7 +436,7 @@ fn outbound_acp_client_drives_one_prompt_turn() {
             .unwrap();
 
         let timeouts = AcpTimeouts {
-            approval: Duration::from_secs(5),
+            approval: TEST_WAIT,
             ..Default::default()
         };
         let run = run_turn(&fx, "capture", &timeouts, None);
@@ -548,10 +548,7 @@ fn outbound_acp_client_drives_one_prompt_turn() {
             .any(|(role, text)| role == "acp_git" && text.contains("agent-made.txt")));
 
         // Teardown: the agent saw stdin EOF and exited on its own.
-        assert!(wait_for_file(
-            &fx.checkout.join("agent-exited"),
-            Duration::from_secs(5)
-        ));
+        assert!(wait_for_file(&fx.checkout.join("agent-exited"), TEST_WAIT));
         std::fs::remove_dir_all(&fx.dir).unwrap();
     }
 
@@ -559,7 +556,7 @@ fn outbound_acp_client_drives_one_prompt_turn() {
     {
         let fx = Fixture::new("ask-approve");
         let timeouts = AcpTimeouts {
-            approval: Duration::from_secs(10),
+            approval: TEST_WAIT,
             ..Default::default()
         };
         let run = run_turn(&fx, "capture", &timeouts, Some(fx.controller.clone()));
@@ -617,7 +614,7 @@ fn outbound_acp_client_drives_one_prompt_turn() {
             .set(&fx.record.name, &rules)
             .unwrap();
         let timeouts = AcpTimeouts {
-            approval: Duration::from_secs(5),
+            approval: TEST_WAIT,
             ..Default::default()
         };
         let run = run_turn(&fx, "capture", &timeouts, None);
@@ -654,12 +651,9 @@ fn outbound_acp_client_drives_one_prompt_turn() {
         );
         assert!(wait_for_file(
             &fx.checkout.join("agent-cancel-received"),
-            Duration::from_secs(5)
+            TEST_WAIT
         ));
-        assert!(wait_for_file(
-            &fx.checkout.join("agent-exited"),
-            Duration::from_secs(5)
-        ));
+        assert!(wait_for_file(&fx.checkout.join("agent-exited"), TEST_WAIT));
         std::fs::remove_dir_all(&fx.dir).unwrap();
     }
 }
@@ -1075,7 +1069,7 @@ for line in sys.stdin:
     while ctl.sessions.get(&id).unwrap().unwrap().status
         == harness::sessions::SessionStatus::Running
     {
-        assert!(start.elapsed() < Duration::from_secs(30));
+        assert!(start.elapsed() < TEST_WAIT);
         std::thread::sleep(Duration::from_millis(50));
     }
     let rows = transcript_texts(&ctl, &id);
@@ -1248,6 +1242,9 @@ use agent_client_protocol::v1::schema::{
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectGroup,
     SessionConfigSelectOption, SetSessionConfigOptionResponse,
 };
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The scripted agent's model catalog: one grouped v1 model selector.
 fn model_catalog_option(current: String) -> SessionConfigOption {
@@ -1435,7 +1432,7 @@ for line in sys.stdin:
     let wait = |condition: &dyn Fn() -> bool| {
         let start = Instant::now();
         while !condition() {
-            assert!(start.elapsed() < Duration::from_secs(30));
+            assert!(start.elapsed() < TEST_WAIT);
             std::thread::sleep(Duration::from_millis(50));
         }
     };
@@ -1489,7 +1486,7 @@ for line in sys.stdin:
     let wait = |condition: &dyn Fn() -> bool| {
         let start = Instant::now();
         while !condition() {
-            assert!(start.elapsed() < Duration::from_secs(30));
+            assert!(start.elapsed() < TEST_WAIT);
             std::thread::sleep(Duration::from_millis(50));
         }
     };

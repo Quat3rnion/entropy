@@ -779,10 +779,7 @@ fn approved_default_model_edit_is_used_by_the_next_specialist_chat() {
             json!({"id":"edit","type":"function","function":{"name":"agent_edit","arguments":args.to_string()}}),
         ]);
         for reply in [reply, answer(), answer()] {
-            let mut request = server
-                .recv_timeout(Duration::from_secs(20))
-                .unwrap()
-                .unwrap();
+            let mut request = server.recv_timeout(FIXTURE_TIMEOUT).unwrap().unwrap();
             send.send(serde_json::from_reader::<_, Value>(request.as_reader()).unwrap())
                 .unwrap();
             request

@@ -567,7 +567,7 @@ fn browser_allowlist_does_not_authorize_a_redirect() {
     let target_url = format!("http://{}/private", target.server_addr());
     let serve = std::thread::spawn(move || {
         for _ in 0..12 {
-            let Some(request) = site.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            let Some(request) = site.recv_timeout(Duration::from_secs(60)).unwrap() else {
                 break;
             };
             let redirect = request.url() == "/redirect";

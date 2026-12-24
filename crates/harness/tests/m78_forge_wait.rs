@@ -18,6 +18,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[test]
 fn mock_status_reports_draft_then_merge_commit() {
     let target = Target::new("owner/repo", "main");
@@ -267,10 +270,7 @@ fn stream_chat_emits_a_forge_wait_frame_before_the_tool_result() {
             }}]}),
             json!({"content":"Checks passed."}),
         ] {
-            let request = server
-                .recv_timeout(Duration::from_secs(15))
-                .unwrap()
-                .unwrap();
+            let request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             request
                 .respond(
                     Response::from_string(format!(
@@ -338,10 +338,7 @@ fn gitlab_rest_maps_pipeline_jobs_and_honors_retry_after() {
             ("/api/v4/projects/group%2Frepo/merge_requests/12", 429, Some("83"), String::new()),
         ];
         for (path, status, retry, body) in replies {
-            let request = server
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap()
-                .unwrap();
+            let request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             assert_eq!(request.url(), path);
             let mut response = Response::from_string(body).with_status_code(status);
             if let Some(retry) = retry {

@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tiny_http::{Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[test]
 fn reviewer_sweep_signs_off_the_exact_verified_attempt_once() {
     let (c, admission, reviewer, provider, _repo) = verified_card();
@@ -83,11 +86,11 @@ fn pinned_review_sweep_is_nonblocking_and_duplicate_safe() {
     let owner = Arc::clone(&c);
     let sweep = std::thread::spawn(move || tx.send(owner.sweep_auto_review()).unwrap());
     let mut request = reviewer
-        .recv_timeout(Duration::from_secs(60))
+        .recv_timeout(TEST_WAIT)
         .unwrap()
         .expect("the pinned review should reach the provider");
     // The provider does not answer before the test does, so any limit proves it.
-    rx.recv_timeout(Duration::from_secs(60))
+    rx.recv_timeout(TEST_WAIT)
         .expect("the sweep must not wait for the pinned provider")
         .unwrap();
     sweep.join().unwrap();
@@ -123,7 +126,7 @@ fn pinned_review_sweep_is_nonblocking_and_duplicate_safe() {
             .to_string(),
         ))
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + TEST_WAIT;
     while c
         .recovering_reviews
         .lock()
@@ -147,10 +150,7 @@ fn reviewer_sweep_preserves_review_and_never_replays_an_uncertain_request() {
     let (c, admission, reviewer, _, _repo) = verified_card();
     std::thread::scope(|scope| {
         let model = scope.spawn(|| {
-            let request = reviewer
-                .recv_timeout(Duration::from_secs(8))
-                .unwrap()
-                .unwrap();
+            let request = reviewer.recv_timeout(TEST_WAIT).unwrap().unwrap();
             // The provider received the request; no usable result is available.
             request.respond(Response::empty(503)).unwrap();
         });

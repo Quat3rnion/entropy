@@ -7,8 +7,10 @@ use harness::tools::{NetworkPolicy, ToolContext, ToolEgress, ToolRegistry};
 use harness::workspace::Workspace;
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server};
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 const TOOL: &str = "provider_models_list";
 
@@ -25,7 +27,7 @@ fn model(arguments: [&'static str; 3]) -> (String, mpsc::Receiver<Value>) {
             let followup = (index < 2).then(|| json!({"choices":[{"message":{"content":"Done"}}]}));
             for reply in [Some(call), followup].into_iter().flatten() {
                 let mut request = server
-                    .recv_timeout(Duration::from_secs(20))
+                    .recv_timeout(TEST_WAIT)
                     .unwrap()
                     .expect("model request");
                 assert_eq!(request.method(), &Method::Post);
@@ -135,7 +137,7 @@ fn recorded_chat_lists_saved_inventory_in_plan_mode_but_honors_denial() {
                 },
             )
             .unwrap();
-        let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+        let request = requests.recv_timeout(TEST_WAIT).unwrap();
         let schema = request["tools"]
             .as_array()
             .unwrap()
@@ -154,7 +156,7 @@ fn recorded_chat_lists_saved_inventory_in_plan_mode_but_honors_denial() {
             schema.unwrap()["function"]["parameters"],
             json!({"type":"object","properties":{},"required":[],"additionalProperties":false})
         );
-        let followup = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+        let followup = requests.recv_timeout(TEST_WAIT).unwrap();
         let result = followup["messages"]
             .as_array()
             .unwrap()

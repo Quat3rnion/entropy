@@ -5,7 +5,9 @@ use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
 use harness::server::Api;
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::Duration;
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct Fixture {
     api: Api,
@@ -68,7 +70,7 @@ impl Fixture {
         let release = hold.clone();
         let (send, arrivals) = mpsc::channel();
         std::thread::spawn(move || {
-            while let Ok(Some(mut req)) = server.recv_timeout(Duration::from_secs(20)) {
+            while let Ok(Some(mut req)) = server.recv_timeout(TEST_WAIT) {
                 let input: Value = serde_json::from_reader(req.as_reader()).unwrap();
                 let model = input["model"].as_str().unwrap();
                 let tool_turn = !input["messages"]
@@ -99,9 +101,7 @@ impl Fixture {
                 std::thread::spawn(move || {
                     let (lock, changed) = &*release;
                     let _ = changed
-                        .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |hold| {
-                            *hold
-                        })
+                        .wait_timeout_while(lock.lock().unwrap(), TEST_WAIT, |hold| *hold)
                         .unwrap();
                     let _ = req.respond(tiny_http::Response::from_string(
                         json!({
@@ -191,7 +191,7 @@ impl Fixture {
         self.arrivals
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(8))
+            .recv_timeout(TEST_WAIT)
             .unwrap()
     }
 }
@@ -413,11 +413,7 @@ fn a_crashed_worker_is_unknown_and_is_not_started_again() {
         .spawn()
         .unwrap();
     assert_eq!(
-        f.arrivals
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(8))
-            .unwrap(),
+        f.arrivals.lock().unwrap().recv_timeout(TEST_WAIT).unwrap(),
         "first"
     );
     child.kill().unwrap();

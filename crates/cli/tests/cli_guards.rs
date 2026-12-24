@@ -151,7 +151,7 @@ fn bugfix_online_control_does_contact_pricing_service() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        wait_for_hits(&hits, 1, Duration::from_secs(10)),
+        wait_for_hits(&hits, 1, Duration::from_secs(60)),
         "bugfix without --offline should refresh pricing over the network"
     );
 }

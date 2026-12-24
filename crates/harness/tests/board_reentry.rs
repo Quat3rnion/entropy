@@ -30,7 +30,7 @@ fn nested_board_read_reports_the_held_guard_instead_of_hanging() {
         tx.send(error).unwrap();
     });
     let error = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(60))
         .expect("board read hung");
     worker.join().unwrap();
     assert!(

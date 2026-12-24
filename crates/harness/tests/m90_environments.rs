@@ -19,6 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Fixture {
     api: Option<Api>,
     state: PathBuf,
@@ -211,7 +214,7 @@ impl Drop for Fixture {
             // this fixture's exact label, not the daemon's dangling list.
             // Docker can still be releasing a layer. Fail on leaks, but do
             // not abort the test process with a second panic during cleanup.
-            let layers_deadline = Instant::now() + Duration::from_secs(30);
+            let layers_deadline = Instant::now() + TEST_WAIT;
             loop {
                 let layers =
                     self.objects(&["image", "ls", "-a", "--no-trunc", "--format", "{{.ID}}"]);
@@ -490,7 +493,7 @@ fn setup_image_runs_the_shell_and_verifier() {
 }
 
 fn wait_running(f: &Fixture) -> String {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + TEST_WAIT;
     loop {
         if let Some(name) = f.running().into_iter().next() {
             return name;
@@ -534,7 +537,7 @@ fn offline_runtime_is_non_root_limited_and_stop_removes_the_container() {
     assert_eq!(host["PidsLimit"], 256);
     assert_eq!(host["LogConfig"]["Type"], "none");
     assert_ne!(inspect[0]["Config"]["User"], "0:0");
-    let ready = Instant::now() + Duration::from_secs(5);
+    let ready = Instant::now() + TEST_WAIT;
     while !Command::new("docker")
         .args(["container", "exec", &name, "test", "-f", "/tmp/ready"])
         .output()
@@ -620,7 +623,7 @@ fn stop_interrupts_the_verifier_before_worker_handoff() {
         }
         if Instant::now() >= deadline {
             stop_card_session(&f, &card);
-            let exit_deadline = Instant::now() + Duration::from_secs(30);
+            let exit_deadline = Instant::now() + TEST_WAIT;
             while !join.is_finished() && Instant::now() < exit_deadline {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -821,7 +824,7 @@ fn resource_guard_cancels_standalone_dockerfile_build_and_plugin() {
         Api::new(controller).handle("POST", &format!("{path}/rebuild"), "{}")
     });
     let get_build = || f.request("GET", "/api/resources", Value::Null, 200)["resources"][0].clone();
-    let until = Instant::now() + Duration::from_secs(30);
+    let until = Instant::now() + TEST_WAIT;
     let ticket = loop {
         if let Some(ticket) = get_build()["holders"].as_array().unwrap().first() {
             break ticket["id"].as_str().unwrap().to_owned();
@@ -872,7 +875,7 @@ fn resource_guard_cancels_standalone_dockerfile_build_and_plugin() {
         Some(&owner.token),
     );
     assert_eq!(code, 200, "{body}");
-    let until = Instant::now() + Duration::from_secs(25);
+    let until = Instant::now() + TEST_WAIT;
     while !run.is_finished() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(30));
     }

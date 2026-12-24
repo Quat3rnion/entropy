@@ -6,6 +6,9 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Server {
     root: std::path::PathBuf,
     child: Child,
@@ -56,9 +59,7 @@ fn port(server: &mut Server) -> u16 {
 
 fn status(port: u16, host: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
+    stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
     write!(
         stream,
         "GET /api/projects HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
@@ -72,7 +73,7 @@ fn status(port: u16, host: &str) -> String {
 #[test]
 fn open_network_listener_needs_an_explicit_setting() {
     let mut server = start("open-refused", &[]);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + TEST_WAIT;
     let exit = loop {
         if let Some(exit) = server.child.try_wait().unwrap() {
             break exit;

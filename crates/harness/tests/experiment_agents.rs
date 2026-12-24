@@ -1,6 +1,9 @@
 use harness::{auth::Role, controller::Controller};
 use serde_json::json;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(target_os = "linux")]
 fn fixture() -> (
     Controller,
@@ -126,13 +129,13 @@ fn live_bridge_binds_login_and_reserves_an_unmetered_cap() {
         let result = std::thread::scope(|s| {
             let listener=s.spawn(||{
                 socket.set_nonblocking(true).unwrap();
-                let until=std::time::Instant::now()+std::time::Duration::from_secs(10);
+                let until=std::time::Instant::now()+TEST_WAIT;
                 let mut stream=loop{
                     if let Ok((conn,_))=socket.accept(){break conn}
                     assert!(std::time::Instant::now()<until,"controller did not open the bridge");
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 };
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+                stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
                 let mut lines=BufReader::new(stream.try_clone().unwrap()).lines();
                 let open:serde_json::Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
                 assert_eq!(open["credential"],secret);
@@ -248,10 +251,7 @@ fn scoped_agent_edits_only_the_private_variant_and_tests_it() {
             json!({"op":"shell","command":"test ! -e /dev/kfd && test ! -e .git && grep -x c x"}),
             json!({"op":"done","summary":"tested"}),
         ] {
-            let mut req = server
-                .recv_timeout(std::time::Duration::from_secs(15))
-                .unwrap()
-                .unwrap();
+            let mut req = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
             let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
             if action["op"] == "done" {
                 let data: serde_json::Value =

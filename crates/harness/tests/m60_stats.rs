@@ -592,7 +592,7 @@ fn pricing_mutations_require_admin_and_failed_refresh_preserves_cache() {
         assert_eq!(req(&operator, method, route, "").0, 403);
     }
     assert_eq!(req(&admin, "POST", "/api/pricing/refresh", "").0, 202);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while api.controller.pricing.status().last_error.is_none() {
         assert!(
             std::time::Instant::now() < deadline,

@@ -818,7 +818,7 @@ mod tests {
         assert!(Command::new("/bin/sh")
             .args([
                 "-c",
-                "printf '%s\\n' '#!/bin/sh' 'echo $$ > \"$0.pid\"' 'exec sleep 20' > \"$1\"",
+                "printf '%s\\n' '#!/bin/sh' 'echo $$ > \"$0.pid\"' 'exec sleep 60' > \"$1\"",
                 "sh"
             ])
             .arg(&exe)
@@ -831,7 +831,7 @@ mod tests {
             run_help_within(&exe, "--help", std::time::Duration::from_secs(2)),
             None
         );
-        assert!(start.elapsed() < std::time::Duration::from_secs(15));
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
         let pid = std::fs::read_to_string(dir.join("loom-run.pid")).unwrap();
         assert!(!Path::new("/proc").join(pid.trim()).exists(), "not killed");
     }

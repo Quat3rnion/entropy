@@ -114,7 +114,7 @@ probe = "true"
             std::thread::scope(|scope| {
                 let provider = scope.spawn(|| {
                     let request = server
-                        .recv_timeout(Duration::from_secs(10))
+                        .recv_timeout(Duration::from_secs(60))
                         .unwrap()
                         .expect("recipe model request");
                     if offline {

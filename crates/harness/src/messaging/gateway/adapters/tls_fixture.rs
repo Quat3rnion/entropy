@@ -11,8 +11,10 @@ use std::{
     process::Command,
     sync::Arc,
     thread::{self, JoinHandle},
-    time::Duration,
 };
+
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 const FIXTURE_DIR: &str = "ENTROPY_MESSAGING_TLS_FIXTURE_DIR";
 
@@ -38,12 +40,8 @@ impl Fixture {
         let config = self.config.clone();
         let worker = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
+            stream.set_write_timeout(Some(TEST_WAIT)).unwrap();
             let mut tls = ServerConnection::new(config).unwrap();
             tls.complete_io(&mut stream).ok()?;
             Some(protocol(StreamOwned::new(tls, stream)))

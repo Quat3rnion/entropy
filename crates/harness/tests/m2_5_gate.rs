@@ -5,6 +5,9 @@
 use harness::board::CardStatus;
 use harness::controller::Controller;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[test]
 fn fixture_refuses_outbound_pricing_refreshes() {
     let dir = Controller::scratch("m2-5-offline");
@@ -102,7 +105,6 @@ fn dropping_controller_cancels_and_joins_a_slow_price_refresh() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     let dir = Controller::scratch("m2-5-refresh");
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -110,9 +112,7 @@ fn dropping_controller_cancels_and_joins_a_slow_price_refresh() {
     let (accepted, wait_for_request) = mpsc::channel();
     let responder = std::thread::spawn(move || {
         let (socket, _) = http.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
+        socket.set_read_timeout(Some(TEST_WAIT)).unwrap();
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         loop {
@@ -130,9 +130,7 @@ fn dropping_controller_cancels_and_joins_a_slow_price_refresh() {
     let pricing = harness::pricing::Pricing::open_with_url(&dir, endpoint).unwrap();
     controller.pricing = pricing.clone();
     assert!(pricing.refresh().unwrap());
-    wait_for_request
-        .recv_timeout(Duration::from_secs(15))
-        .unwrap();
+    wait_for_request.recv_timeout(TEST_WAIT).unwrap();
 
     // Do not reply until the controller drop completes. On the old code
     // drop returned without joining, so the refresh was still in flight.
@@ -141,7 +139,7 @@ fn dropping_controller_cancels_and_joins_a_slow_price_refresh() {
         drop(controller);
         dropped.send(()).unwrap();
     });
-    let joined = wait.recv_timeout(Duration::from_secs(15));
+    let joined = wait.recv_timeout(TEST_WAIT);
     let closed = responder.join().unwrap();
     dropper.join().unwrap();
     assert!(joined.is_ok(), "drop waited for the stalled HTTP response");

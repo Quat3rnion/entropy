@@ -624,7 +624,7 @@ fn a_disconnected_handoff_is_refetched_without_rerunning_the_verifier() {
         let mut proxy = proxy.clone();
         let marker = marker.clone();
         std::thread::spawn(move || {
-            for _ in 0..15000 {
+            for _ in 0..30000 {
                 if marker.is_file() {
                     break;
                 }
@@ -935,7 +935,7 @@ fn another_process_cannot_read_the_worker_environment() {
         .spawn()
         .expect("spawn worker");
     let path = format!("/proc/{}/environ", worker.id());
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let mut refused = false;
     while !refused && std::time::Instant::now() < deadline {
         refused = std::fs::read(&path).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
@@ -1192,7 +1192,7 @@ exit 0
         let mut proxy = proxy.clone();
         let started = started.clone();
         std::thread::spawn(move || {
-            for _ in 0..3000 {
+            for _ in 0..6000 {
                 if started.is_file() {
                     break;
                 }

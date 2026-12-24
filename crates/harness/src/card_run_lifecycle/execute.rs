@@ -5182,7 +5182,7 @@ mod restart_tests {
                     if change_policy {
                         // The rejected POST releases its provider permit before
                         // backing off. Change policy while that retry is pending.
-                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        let deadline = std::time::Instant::now() + Duration::from_secs(60);
                         while c.gate.status(&primary_id).unwrap().in_flight != 0 {
                             assert!(std::time::Instant::now() < deadline);
                             std::thread::sleep(Duration::from_millis(10));

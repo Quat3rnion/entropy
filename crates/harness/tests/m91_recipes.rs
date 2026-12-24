@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tiny_http::{Response, Server};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 const RECIPE: &str = r#"
 name = "example"
 version = 1
@@ -57,7 +60,7 @@ fn run_pins_definition_and_renders_typed_parameters() {
     assert_eq!(body["status"], "review", "{body}");
     assert_eq!(body["checks"]["checks"]["state"], "not_run");
     assert!(requests
-        .recv_timeout(std::time::Duration::from_secs(3))
+        .recv_timeout(TEST_WAIT)
         .unwrap()
         .contains("Inspect the report"));
 }
@@ -365,10 +368,7 @@ fn review_recipe_does_not_resend_after_offline() {
                 json!({"parameters":{"item":"test"}}),
             )
         });
-        let mut first = server
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap()
-            .expect("first POST");
+        let mut first = server.recv_timeout(TEST_WAIT).unwrap().expect("first POST");
         std::io::copy(first.as_reader(), &mut std::io::sink()).unwrap();
         first
             .respond(
@@ -615,7 +615,7 @@ report = "printf 'fixture check\n'"
     );
     let c = f.controller.clone();
     let approve = std::thread::spawn(move || {
-        let limit = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let limit = std::time::Instant::now() + TEST_WAIT;
         while std::time::Instant::now() < limit {
             if let Some(request) = c.permissions.pending(None).unwrap().into_iter().next() {
                 c.permissions.approve(&request.id).unwrap();

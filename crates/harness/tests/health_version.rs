@@ -14,7 +14,7 @@ fn health_reports_version_and_keeps_its_old_keys() {
     std::thread::spawn(move || api.serve_bound(socket).unwrap());
     let body: Value = reqwest::blocking::Client::new()
         .get(&url)
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
         .send()
         .unwrap()
         .error_for_status()

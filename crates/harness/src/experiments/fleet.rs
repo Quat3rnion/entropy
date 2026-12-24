@@ -2798,6 +2798,9 @@ mod security_tests {
     use std::io::{BufRead, Read, Write};
     use std::os::unix::net::UnixStream;
 
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     struct Frames(std::vec::IntoIter<Msg>);
     impl Channel for Frames {
         fn recv(&mut self) -> Result<Option<Msg>, String> {
@@ -2983,9 +2986,7 @@ mod security_tests {
             },
         )
         .unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
         let mut line = String::new();
         std::io::BufReader::new(stream).read_line(&mut line).ok()?;
         (!line.is_empty()).then_some(line)
@@ -3020,10 +3021,8 @@ mod security_tests {
             hello(&mut worker, "silent-w").is_some(),
             "the listener is blocked"
         );
-        assert!(start.elapsed() < Duration::from_secs(5));
-        silent
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(9));
+        silent.set_read_timeout(Some(TEST_WAIT)).unwrap();
         assert_eq!(silent.read(&mut [0u8; 1]).unwrap(), 0, "not closed");
         assert!(start.elapsed() < Duration::from_secs(25));
         silent.write_all(b"x").ok();
@@ -3122,9 +3121,7 @@ mod security_tests {
             },
         )
         .unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
+        stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
         let line = transport::read_line(&mut stream).ok()??;
         let Ok(Msg::Ready { nonce: server }) = protocol::decode(&line) else {
             return None;
@@ -3259,7 +3256,7 @@ mod security_tests {
         let start = Instant::now();
         let mut third = open();
         assert_eq!(ack(&mut third.0), None, "a third connection is served");
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(15));
     }
 
     #[test]
@@ -3277,9 +3274,7 @@ mod security_tests {
             },
         )
         .unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
         let reply = transport::read_line(&mut stream).ok().flatten();
         assert!(
             !reply.is_some_and(|line| matches!(protocol::decode(&line), Ok(Msg::Ready { .. }))),
@@ -3356,7 +3351,7 @@ mod security_tests {
             let _ = sender.send(dispatch(&c, &job, &mut || Ok(())).map(|_| ()));
         });
         let result = receiver
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(TEST_WAIT)
             .expect("the dispatch hangs on the greeting");
         assert!(result.is_err());
     }

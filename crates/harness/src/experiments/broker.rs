@@ -543,13 +543,16 @@ mod tests {
             std::os::fd::AsRawFd::as_raw_fd(&handle)
         );
         let _gateway = std::os::unix::net::UnixListener::bind(short).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + TEST_WAIT;
         connect(&dir.join("bridge.sock"), deadline, &mut || false).unwrap();
     }
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    /// The limit of a wait for something that must come.
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
     const MODEL: &str = "fixture-model";
     const PROMPT: &str = "Answer with the fixture text.";
@@ -844,7 +847,7 @@ if MODE.startswith("acp"):
             .spawn()
             .expect("spawn the broker fixture");
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(10) {
+        while start.elapsed() < TEST_WAIT {
             if dir.join("listening").exists() {
                 break;
             }
@@ -1071,7 +1074,7 @@ if MODE.startswith("acp"):
         .expect_err("a cancelled turn must fail");
         assert!(error.starts_with("unknown:"), "{error}");
         assert!(error.contains("cancelled"), "{error}");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + TEST_WAIT;
         while Instant::now() < deadline && marker(&dir, "interrupted").is_none() {
             std::thread::sleep(Duration::from_millis(25));
         }

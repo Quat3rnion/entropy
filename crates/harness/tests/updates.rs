@@ -37,7 +37,7 @@ fn fixture(dir: &Path, address: SocketAddr, clock: &Arc<AtomicI64>) -> Api {
 
 fn get_page(mock: &Server, page: u32) -> Request {
     let request = mock
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(60))
         .unwrap()
         .expect("public metadata request");
     assert_eq!(request.method(), &Method::Get);

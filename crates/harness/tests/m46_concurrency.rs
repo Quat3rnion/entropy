@@ -9,6 +9,9 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[test]
 fn limits_persist_and_clear() {
     let gate = ConcurrencyGate::open_in_memory().unwrap();
@@ -444,9 +447,9 @@ fn check_inline_head(case: &str) {
     };
     for (index, &(expected, model)) in expected.iter().enumerate() {
         let mut request = server
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(TEST_WAIT)
             .unwrap()
-            .unwrap_or_else(|| panic!("No request {index} for {expected} within 20 seconds"));
+            .unwrap_or_else(|| panic!("No request {index} for {expected} within 60 seconds"));
         let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
         assert_eq!(body["model"], model);
         let input = body["messages"]
@@ -566,19 +569,13 @@ fn review_due_sweep_rereads_a_schedule_finished_since_its_snapshot() {
     };
     let sweeper = c.clone();
     let sweep = thread::spawn(move || sweeper.run_due_schedules().unwrap());
-    let mut held = server
-        .recv_timeout(Duration::from_secs(20))
-        .unwrap()
-        .unwrap();
+    let mut held = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
     assert_eq!(prompt(&mut held), "first prompt");
     // The sweep holds a snapshot of both. A manual run finishes the second.
     let manual = c.clone();
     let second = ids[1].clone();
     let manual = thread::spawn(move || manual.run_schedule(&second).unwrap());
-    let mut request = server
-        .recv_timeout(Duration::from_secs(20))
-        .unwrap()
-        .unwrap();
+    let mut request = server.recv_timeout(TEST_WAIT).unwrap().unwrap();
     assert_eq!(prompt(&mut request), "second prompt");
     done(request);
     assert!(manual.join().unwrap().ok);
@@ -672,7 +669,7 @@ fn review_due_sweep_does_not_start_a_prompt_that_is_waiting_to_retry() {
     let drainer = c.clone();
     let run = thread::spawn(move || drainer.drain_provider_queues().unwrap());
     let first = server
-        .recv_timeout(Duration::from_secs(20))
+        .recv_timeout(TEST_WAIT)
         .unwrap()
         .expect("The queued prompt did not reach the provider");
     first
@@ -704,7 +701,7 @@ fn review_due_sweep_does_not_start_a_prompt_that_is_waiting_to_retry() {
         "A second run of the same schedule reached the provider during backoff"
     );
     let retry = server
-        .recv_timeout(Duration::from_secs(20))
+        .recv_timeout(TEST_WAIT)
         .unwrap()
         .expect("No retry after the provider's delay");
     retry
@@ -836,9 +833,9 @@ fn check_inline_route_retry(route_changed: bool, already_queued: bool) {
     });
     let receive = |model: &str, input: &str| {
         let mut request = server
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(TEST_WAIT)
             .unwrap()
-            .unwrap_or_else(|| panic!("No request for {input} on {model} within 20 seconds"));
+            .unwrap_or_else(|| panic!("No request for {input} on {model} within 60 seconds"));
         let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
         assert_eq!(body["model"], model);
         assert_eq!(

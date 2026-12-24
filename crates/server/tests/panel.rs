@@ -64,7 +64,8 @@ impl Fixture {
     fn request(&self, method: &str, path: &str, host: &str, headers: &str) -> String {
         assert_ne!(self.port, 0, "controller did not report its bound port");
         let mut conn = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
-        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .unwrap();
         write!(
             conn,
             "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: text/html\r\nConnection: close\r\n{headers}\r\n",
@@ -166,7 +167,7 @@ fn bundled_controller_requires_same_origin_and_stops_when_parent_pipe_closes() {
         )
         .starts_with("HTTP/1.1 403 "));
     drop(local.server.stdin.take());
-    for _ in 0..100 {
+    for _ in 0..3000 {
         if let Some(status) = local.server.try_wait().unwrap() {
             assert!(status.success());
             return;

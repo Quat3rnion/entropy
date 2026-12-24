@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Fixture {
     root: std::path::PathBuf,
     controller: Arc<Controller>,
@@ -383,7 +386,7 @@ fn terminal_runs_a_host_shell_with_a_clean_environment_and_an_owner_bound_handle
     use base64::Engine;
     let mut collected = Vec::new();
     let mut exited = false;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + TEST_WAIT;
     while !exited && std::time::Instant::now() < deadline {
         let (status, text) = api.handle_with_proof(
             "POST",
@@ -452,7 +455,7 @@ fn the_panel_receives_the_proof_cookie_and_uses_it_for_terminals() {
     let served = api.clone();
     std::thread::spawn(move || served.serve_bound(socket).unwrap());
     let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(TEST_WAIT)
         .build()
         .unwrap();
 
@@ -599,7 +602,7 @@ fn signed_in_sessions_keep_their_csrf_posture() {
     let served = api.clone();
     std::thread::spawn(move || served.serve_bound(socket).unwrap());
     let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(TEST_WAIT)
         .build()
         .unwrap();
 

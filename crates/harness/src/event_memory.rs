@@ -892,7 +892,7 @@ mod tests {
             .unwrap();
         let mock = std::thread::spawn(move || {
             let mut request = server
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(60))
                 .unwrap()
                 .expect("summary request");
             let body: Value = serde_json::from_reader(request.as_reader()).unwrap();

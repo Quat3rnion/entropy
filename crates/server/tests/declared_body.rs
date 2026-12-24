@@ -7,7 +7,6 @@ use std::{
     net::{Ipv4Addr, Shutdown, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    time::Duration,
 };
 
 struct Fixture {
@@ -47,7 +46,7 @@ impl Fixture {
 
     fn connect(&self) -> TcpStream {
         let conn = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
-        conn.set_read_timeout(Some(Duration::from_secs(20)))
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(60)))
             .unwrap();
         conn
     }

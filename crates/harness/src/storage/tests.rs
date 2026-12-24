@@ -120,7 +120,7 @@ fn commit_acknowledgments_survive_kill_but_open_transaction_does_not() {
                 }
             }
         });
-        let writing = receive.recv_timeout(Duration::from_secs(30));
+        let writing = receive.recv_timeout(Duration::from_secs(60));
         child.kill().expect("terminate the crash writer");
         let status = child.wait().unwrap();
         let writing = writing

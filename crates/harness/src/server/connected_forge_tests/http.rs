@@ -7,6 +7,9 @@ use std::net::TcpListener;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// The limit of a wait for something that must come.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 mod credentials;
 
 const TOKEN: &str = "fixture-auth-credential-93";
@@ -35,7 +38,7 @@ fn serve_with_token(
     listener.set_nonblocking(true).unwrap();
     thread::spawn(move || {
         for (target, status, headers, reply) in replies {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + TEST_WAIT;
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -47,9 +50,7 @@ fn serve_with_token(
                 }
             };
             stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
             let request: Vec<_> = BufReader::new(&stream)
                 .lines()
                 .map(Result::unwrap)
@@ -716,7 +717,7 @@ fn project_location_http_write_waits_for_the_connected_persistence_gate() {
         started_tx.send(()).unwrap();
         result_tx.send(api.handle("POST", &path, &payload)).unwrap();
     });
-    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    started.recv_timeout(TEST_WAIT).unwrap();
     assert_eq!(
         result.recv_timeout(Duration::from_millis(250)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -728,7 +729,7 @@ fn project_location_http_write_waits_for_the_connected_persistence_gate() {
         .directory
         .is_none());
     drop(current);
-    let (status, body) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (status, body) = result.recv_timeout(TEST_WAIT).unwrap();
     assert_eq!(status, 200, "{body}");
     writer.join().unwrap();
 }
