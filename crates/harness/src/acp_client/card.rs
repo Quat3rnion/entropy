@@ -165,6 +165,7 @@ pub(crate) fn run_acp_phase(
     stream: Option<&Arc<crate::card_run_lifecycle::CardStream>>,
     settings: &crate::sandbox::ProjectSettings,
     deadline: Option<crate::subagents::Deadline>,
+    before_prompt: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
 ) -> Result<Vec<Delta>, String> {
     let record = resolve(controller, card, target)?;
     // The same sandbox preparation the interactive ACP turn uses: project
@@ -265,6 +266,7 @@ pub(crate) fn run_acp_phase(
             target.model_id.as_deref(),
             &timeouts,
             Some(&mut sink),
+            before_prompt,
         )
     })();
     stop.store(true, Ordering::SeqCst);

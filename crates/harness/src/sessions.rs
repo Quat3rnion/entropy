@@ -218,7 +218,7 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
         fn stop_with_injection(&self, id: &str, project: Option<&str>, injection: Option<&Injection>) -> Result<(), SessionError>;
         fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError>;
         fn append_chat_user(&self, id: &str, text: &str, ids: &[&str], consume_draft: bool) -> Result<i64, SessionError>;
-        fn deliver_injection(&self, id: &str, kind: Option<InjectionKind>, transcript: bool, close_if_empty: bool) -> Result<Option<Injection>, SessionError>;
+        fn deliver_injection(&self, id: &str, kind: Option<InjectionKind>, transcript: bool, close_if_empty: bool, held: &[String]) -> Result<Option<Injection>, SessionError>;
         fn finish_subagent(&self, parent: &str, index: i64, text: &str, child: &Session, thinking: &str, instructions: Option<&crate::instructions::Instructions>, failed: bool) -> Result<(), SessionError>;
         fn operator_evidence(&self, project: &str, profile: &str, id: &str) -> Result<Vec<(i64, String)>, String>;
         fn queue_forge_event(&self, card: &str, event: &str, running: bool, text: &str) -> Result<bool, SessionError>;
@@ -321,14 +321,16 @@ impl SessionRegistry {
     }
 
     /// Take back each forge entry that is next for a model and that the
-    /// present settings refuse.
-    fn refuse_forge_entries(
+    /// present settings refuse. Returns the entries that wait for an access
+    /// answer: the delivery passes over them.
+    fn check_forge_entries(
         &self,
         id: &str,
         kind: Option<InjectionKind>,
         transcript: bool,
         gate: &crate::forge_feed::ForgeGate,
-    ) -> Result<(), SessionError> {
+    ) -> Result<Vec<String>, SessionError> {
+        let mut held: Vec<String> = Vec::new();
         loop {
             // The same choice as the delivery makes.
             let next = self
@@ -338,21 +340,28 @@ impl SessionRegistry {
                 .filter(|item| {
                     item.state == InjectionState::Pending
                         && kind.is_none_or(|kind| kind == item.kind)
+                        && !held.contains(&item.id)
                 })
                 .min_by_key(|item| match (transcript, item.kind) {
                     (false, _) | (_, InjectionKind::Stop) => 0,
                     (_, InjectionKind::Steer) => 1,
                     (_, InjectionKind::Queue) => 2,
                 });
-            let Some(next) = next else { return Ok(()) };
+            let Some(next) = next else { return Ok(held) };
             let Some(event) = next.id.strip_prefix("forge-") else {
-                return Ok(());
+                return Ok(held);
             };
-            if gate.admit(event).map_err(SessionError::Io)? {
-                return Ok(());
+            match gate.admit(event).map_err(SessionError::Io)? {
+                crate::forge_feed::Handover::Read => return Ok(held),
+                crate::forge_feed::Handover::Wait => held.push(next.id),
+                crate::forge_feed::Handover::Refused => self.take_back(id, &next.id)?,
             }
-            self.storage.update_queue(id, &next.id, None, None, true)?;
         }
+    }
+
+    /// Cancel a forge entry. The caller holds the turn of the gate.
+    pub(crate) fn take_back(&self, session_id: &str, id: &str) -> Result<(), SessionError> {
+        self.storage.update_queue(session_id, id, None, None, true)
     }
 
     pub(crate) fn switch_profile(
@@ -538,13 +547,14 @@ impl SessionRegistry {
             .forge_gate()
             .filter(|_| kind.is_none_or(|kind| kind == InjectionKind::Queue));
         let _turn = gate.map(|gate| gate.hold());
-        if let Some(gate) = gate {
-            self.refuse_forge_entries(id, kind, transcript, gate)?;
-        }
+        let held = match gate {
+            Some(gate) => self.check_forge_entries(id, kind, transcript, gate)?,
+            None => Vec::new(),
+        };
         let _order = self.event_guard();
         let item = self
             .storage
-            .deliver_injection(id, kind, transcript, close_if_empty)?;
+            .deliver_injection(id, kind, transcript, close_if_empty, &held)?;
         if let Some(injection) = item.as_ref().filter(|i| i.message_index.is_some()) {
             let role = if injection.source.is_some() {
                 "forge_event"
@@ -866,6 +876,8 @@ impl SessionRegistry {
         cancel: bool,
     ) -> Result<(), SessionError> {
         require_operator_session(session_id)?;
+        // A move or cancel cannot fall between the check and the delivery.
+        let _turn = self.forge_gate().map(|gate| gate.hold());
         self.storage
             .update_queue(session_id, id, text, before, cancel)
     }
@@ -2281,13 +2293,16 @@ impl SqliteSessionRegistry {
         kind: Option<InjectionKind>,
         transcript: bool,
         close_if_empty: bool,
+        held: &[String],
     ) -> Result<Option<Injection>, SessionError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(Self::injection_error)?;
         let Some(injection) = Self::read_injections(&tx, session_id)?
             .into_iter()
             .filter(|i| {
-                i.state == InjectionState::Pending && kind.is_none_or(|kind| kind == i.kind)
+                i.state == InjectionState::Pending
+                    && kind.is_none_or(|kind| kind == i.kind)
+                    && !held.contains(&i.id)
             })
             .min_by_key(|i| {
                 if transcript {

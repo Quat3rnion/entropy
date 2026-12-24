@@ -142,6 +142,10 @@ fn request_status_error(
     secret: Option<&str>,
 ) -> ChatModelError {
     let status = response.status().as_u16();
+    // Not a timeout, a conflict or a server or gateway error: after those the
+    // request can have run.
+    io.refused
+        .set(matches!(status, 400..=404 | 413 | 422 | 429));
     let should_retry = retry_stance(response.headers());
     let retry_after = response
         .headers()
@@ -391,6 +395,8 @@ struct RequestIo<'a> {
     response_limit: Option<usize>,
     stream_limit_hit: std::cell::Cell<bool>,
     unexpected_output: std::cell::Cell<bool>,
+    /// The last HTTP answer refused the request before a model worked on it.
+    refused: std::cell::Cell<bool>,
 }
 
 impl<'a> RequestIo<'a> {
@@ -419,6 +425,7 @@ impl<'a> RequestIo<'a> {
             response_limit,
             stream_limit_hit: Default::default(),
             unexpected_output: Default::default(),
+            refused: Default::default(),
         })
     }
 
@@ -2668,6 +2675,7 @@ pub struct ProviderAdapter {
     fixed_target: Option<FixedTarget>,
     inline_drain: bool,
     validate_send: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    record_send: Option<Arc<crate::forge_wait::TextRead>>,
     tools: Vec<Value>,
     events: Option<Mutex<mpsc::Sender<ChatEvent>>>,
     observer: Option<Arc<dyn Fn(ChatEvent) + Send + Sync>>,
@@ -2832,6 +2840,7 @@ impl ProviderAdapter {
             connection_recovery: false,
             inline_drain: false,
             validate_send: None,
+            record_send: None,
             tools,
             events: events.map(Mutex::new),
             record: Arc::new(Mutex::new(AdapterRecord {
@@ -2874,6 +2883,12 @@ impl ProviderAdapter {
                 provider.to_owned()
             });
         }
+        self
+    }
+
+    /// Record a request after all admission checks, before it is sent.
+    pub(crate) fn with_send_record(mut self, record: Arc<crate::forge_wait::TextRead>) -> Self {
+        self.record_send = Some(record);
         self
     }
 
@@ -3147,7 +3162,11 @@ impl ModelAdapter for ProviderAdapter {
                         .map_err(|error| AgentError::Tool(error.to_string()))?;
                 }
                 // An OAuth refresh can wait on the authentication service.
-                check_retry()
+                check_retry()?;
+                match &self.record_send {
+                    Some(record) => record.sending().map_err(AgentError::Tool),
+                    None => Ok(()),
+                }
             });
             if let Err(error) = admitted {
                 drop(active.permit.take());
@@ -3166,12 +3185,13 @@ impl ModelAdapter for ProviderAdapter {
             };
             let started = Instant::now();
             io.partial_usage.take();
+            io.refused.set(false);
             // The retry arms below (transient_delay) only re-send a NotSent
             // connector failure or a Transient HTTP error, both decided
             // before any provider output exists, so the provider-output
             // signal has nothing to guard here.
             let mut provider_output = false;
-            match converse_with(
+            let answer = converse_with(
                 &io,
                 &active.provider,
                 active.credential.access.as_deref(),
@@ -3179,7 +3199,21 @@ impl ModelAdapter for ProviderAdapter {
                 &self.tools,
                 &mut sink,
                 &mut provider_output,
-            ) {
+            );
+            if let Some(record) = &self.record_send {
+                record.answered(matches!(
+                    &answer,
+                    Err(error) if io.refused.get()
+                        || matches!(
+                            error,
+                            ChatModelError::NotSent
+                                | ChatModelError::MissingEndpoint
+                                | ChatModelError::MissingModel
+                                | ChatModelError::NoCredential(_)
+                        )
+                ));
+            }
+            match answer {
                 Ok(turn) => {
                     record(
                         &turn.sample,

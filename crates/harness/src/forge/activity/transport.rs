@@ -655,7 +655,7 @@ fn github_pushes(
     Ok(Some(events))
 }
 
-fn gh_run(item: &Item, url: &str) -> Option<u64> {
+pub(crate) fn gh_run(item: &Item, url: &str) -> Option<u64> {
     let url = reqwest::Url::parse(url).ok()?;
     if url.host_str() != Some(&item.host) {
         return None;

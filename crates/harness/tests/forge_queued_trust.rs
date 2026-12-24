@@ -251,7 +251,7 @@ fn removed_access_takes_back_a_queued_entry() {
 }
 
 #[test]
-fn a_queued_entry_with_unknown_access_does_not_reach_the_model() {
+fn a_queued_entry_with_unknown_access_waits_unread() {
     let (f, mock) = Fixture::mock(true);
     push(&mock, EventKind::Comment, true, None);
     f.sweep(0);
@@ -259,9 +259,9 @@ fn a_queued_entry_with_unknown_access_does_not_reach_the_model() {
     f.sweep(6);
     assert_eq!(f.states(), [InjectionState::Pending]);
     assert_eq!(f.take(), None);
-    assert_eq!(f.states(), [InjectionState::Rejected]);
-    assert!(f.refused());
-    assert_eq!(f.notes(), 1);
+    assert_eq!(f.states(), [InjectionState::Pending]);
+    assert!(!f.refused());
+    assert_eq!(f.notes(), 0);
     f.done();
 }
 

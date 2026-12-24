@@ -33,7 +33,44 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS forge_activity_card ON forge_activity(card, at);
          CREATE INDEX IF NOT EXISTS forge_activity_pending ON forge_activity(at) WHERE pending;",
     )
-    .map_err(err)
+    .map_err(err)?;
+    backfill_access(conn)
+}
+
+/// Older releases removed the access record when they handed an event over.
+/// Its text can still wait for a model, so add the record one time. The
+/// review of handed over text removes the records that nothing waits for.
+fn backfill_access(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    let done: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='forge_access_backfill')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if done {
+        return Ok(());
+    }
+    let rows: Vec<String> = tx
+        .prepare(
+            "SELECT payload FROM forge_activity WHERE NOT pending
+             AND id NOT IN (SELECT event FROM forge_access)",
+        )
+        .map_err(err)?
+        .query_map([], |r| r.get(0))
+        .map_err(err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(err)?;
+    for payload in rows {
+        let event: Activity = serde_json::from_str(&payload).map_err(err)?;
+        if !event.not_on_allowlist {
+            save_access(&tx, &event.id, &Access::unrecorded(&event))?;
+        }
+    }
+    tx.execute_batch("CREATE TABLE forge_access_backfill (done INTEGER)")
+        .map_err(err)?;
+    tx.commit().map_err(err)
 }
 
 fn at(seconds: i64) -> rusqlite::Result<DateTime<Utc>> {

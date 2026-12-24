@@ -1,6 +1,6 @@
 //! Attempt-scoped review snapshots, comments and decisions.
 
-use super::{best_of, board_io, publication, Board, BoardError, Card, CardStatus};
+use super::{best_of, board_io, publication, BlockKind, Board, BoardError, Card, CardStatus};
 use crate::journal::Check;
 use crate::policy::Policy;
 use crate::verifier::CandidatePatch;
@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use uuid::Uuid;
 
@@ -17,8 +17,44 @@ pub(crate) mod rework;
 
 const BODY_LIMIT: usize = 2048;
 const FEEDBACK_LIMIT: usize = 8192;
+const FORGE_TEXT_BLOCK: &str = "Forge feedback was taken back before a run read it, and the card has no other reason to run. See the card activity. Unblock the card to run it without the feedback.";
+
+/// Which attempts gave kept forge text to a model. Older releases took the
+/// text at each reservation, so those attempts count as read.
+fn initialize_forge_reads(db: &Connection) -> Result<(), BoardError> {
+    let tx = db.unchecked_transaction().map_err(board_io)?;
+    let done: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='forge_text_reads')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(board_io)?;
+    if !done {
+        tx.execute_batch(
+            "CREATE TABLE forge_text_reads (attempt TEXT PRIMARY KEY);
+             INSERT OR IGNORE INTO forge_text_reads
+             SELECT detail FROM events WHERE kind='attempt.reserved';",
+        )
+        .map_err(board_io)?;
+    }
+    tx.commit().map_err(board_io)
+}
+
+fn forge_reads(db: &Connection, card: &str) -> Result<HashSet<String>, BoardError> {
+    db.prepare(
+        "SELECT r.attempt FROM forge_text_reads r JOIN attempts a ON a.id=r.attempt
+         WHERE a.card_id=?1",
+    )
+    .map_err(board_io)?
+    .query_map([card], |row| row.get(0))
+    .map_err(board_io)?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(board_io)
+}
 
 pub(super) fn initialize(db: &Connection) -> Result<(), BoardError> {
+    initialize_forge_reads(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS review_candidates (
             attempt_id TEXT PRIMARY KEY, patch TEXT NOT NULL, revision TEXT NOT NULL,
@@ -456,6 +492,7 @@ impl Board {
         tx.execute("DELETE FROM review_manual_queue WHERE card_id=?1", [id])
             .map_err(board_io)?;
         Self::event(&tx, id, "forge.feed_rework", quoted)?;
+        Self::event(&tx, id, "forge.rework_from", card.status.as_str())?;
         if card.status == CardStatus::Done {
             Self::retire_handoff(&tx, id, Some(card.status))?;
         }
@@ -468,6 +505,105 @@ impl Board {
         )?;
         tx.commit().map_err(board_io)?;
         Ok(true)
+    }
+
+    /// Block a card that only forge text made ready, after all of that text
+    /// was refused. `refused` is the text that the caller saw: a card that
+    /// changed since then stays as it is.
+    pub(crate) fn block_forge_text(
+        &self,
+        id: &str,
+        refused: &[String],
+    ) -> Result<bool, BoardError> {
+        let mut db = self.lock()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let card = Self::card_in(&tx, id)?;
+        if !matches!(card.status, CardStatus::Ready | CardStatus::Todo)
+            || Self::active_block_source(&tx, id)?.is_some()
+            || best_of::active(&tx, id)?
+            || publication::require_idle(&tx, id).is_err()
+        {
+            return Ok(false);
+        }
+        let events = tx
+            .prepare("SELECT seq,at,card_id,kind,detail FROM events WHERE card_id=?1 ORDER BY seq")
+            .map_err(board_io)?
+            .query_map([id], |row| {
+                Ok(super::Event {
+                    seq: row.get(0)?,
+                    at: row
+                        .get::<_, String>(1)?
+                        .parse()
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    card_id: row.get(2)?,
+                    kind: row.get(3)?,
+                    detail: row.get(4)?,
+                })
+            })
+            .map_err(board_io)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(board_io)?;
+        let kept = crate::forge_wait::kept_forge_text(&events, &forge_reads(&tx, id)?, None);
+        if !kept.reason || !kept.reviews.iter().all(|text| refused.contains(text)) {
+            return Ok(false);
+        }
+        Self::block_with_recurrence(&tx, id, BlockKind::NeedsInput, FORGE_TEXT_BLOCK, false)?;
+        tx.commit().map_err(board_io)?;
+        Ok(true)
+    }
+
+    /// The attempts of a card that gave kept forge text to a model.
+    pub(crate) fn forge_text_reads(&self, card: &str) -> Result<HashSet<String>, BoardError> {
+        forge_reads(&*self.lock()?, card)
+    }
+
+    /// Record, before the request is sent, that this attempt gives the kept
+    /// forge text to a model. An attempt without this record did not.
+    pub(crate) fn record_forge_text_read(&self, attempt: &str) -> Result<(), BoardError> {
+        self.lock()?
+            .execute(
+                "INSERT OR IGNORE INTO forge_text_reads VALUES (?1)",
+                [attempt],
+            )
+            .map_err(board_io)?;
+        Ok(())
+    }
+
+    /// No send of this attempt reached a model.
+    pub(crate) fn withdraw_forge_text_read(&self, attempt: &str) -> Result<(), BoardError> {
+        self.lock()?
+            .execute("DELETE FROM forge_text_reads WHERE attempt=?1", [attempt])
+            .map_err(board_io)?;
+        Ok(())
+    }
+
+    /// Whether this attempt sent a request with forge text of its card.
+    pub(crate) fn sent_forge_text(&self, attempt: &str) -> Result<bool, BoardError> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM forge_text_reads r
+                 JOIN attempts a ON a.id=r.attempt
+                 JOIN events e ON e.card_id=a.card_id
+                 WHERE r.attempt=?1 AND e.kind IN ('forge.feed_rework','forge.wait_resolved'))",
+                [attempt],
+                |row| row.get(0),
+            )
+            .map_err(board_io)
+    }
+
+    /// End a reserved run that has made no model request. A run that waits
+    /// ends without a block; refused text blocks the card.
+    pub(crate) fn release_before_forge_text(
+        &self,
+        attempt: &str,
+        refused: bool,
+    ) -> Result<bool, BoardError> {
+        self.release_attempt_with_block(
+            attempt,
+            refused.then_some((BlockKind::NeedsInput, FORGE_TEXT_BLOCK)),
+        )
     }
 
     pub(crate) fn review_state(&self, id: &str) -> Result<Value, BoardError> {

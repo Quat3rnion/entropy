@@ -83,6 +83,10 @@ If the forge does not answer an access lookup, the event cannot guide a run
 yet. The controller tries again for about 3 hours. After that the event only
 notifies.
 
+If GitHub does not answer for the push list of a branch, the other events are
+read as usual. The next poll reads from the same time again, at most 7 days
+back.
+
 When the feed is off, no event can guide a run or return a card to Ready. The
 controller asks the forge nothing. An event that was recorded before and still
 waits only notifies. It stays refused when you turn the feed on again.
@@ -92,21 +96,52 @@ waits only notifies. It stays refused when you turn the feed on again.
 Event text can wait in the queue of a running session, or for the next run of a
 card. The controller checks it again when you save the settings and when a
 model is to read it. If the feed is off, or the mode or the people no longer
-permit the author, the controller takes the text back. The queue entry shows
+permit the author, the controller takes the text back. A queue entry shows
 `rejected`, the activity row shows `not_on_allowlist: true`, and you get the
 usual notification. Text that was already given to a model stays.
 
 In `collaborators` mode, the controller also asks for write access again while
-the text waits, at most one time in 5 minutes. If the forge does not answer and
-a model is to read the text at that moment, the controller takes the text back.
+the text waits, usually one time in 5 minutes. After a lookup that fails, it
+asks again after 60 seconds. Until the forge answers, a model does not get the
+text:
+
+- A queue entry stays in the queue, and the other entries pass it.
+- A card run does not start. The card stays Ready, and you get one notification
+  a day. A later dispatch tries again.
+
+While the controller waits for a forge rate limit, it asks nothing and the last
+answer stays.
+
+If only the forge feedback made a card Ready, and the controller takes all of
+it back, the card is blocked. No model runs. To run the card without the
+feedback, unblock it. A card that had another reason to run, or that you changed
+after the feedback, stays as it is.
+
+Text for the next run of a card, and the result of a check or merge wait, stay
+until a model can have read them. A run that fails or stops before its first
+model request does not use them up. The same applies when no request of the run
+reached a model: the provider did not accept the connection, or it refused each
+request with HTTP 400, 401, 402, 403, 404, 413, 422 or 429. After a timeout,
+a 408, 409 or 5xx answer, or a broken reply, the text counts as read. For an
+external agent, it counts as read when the prompt is sent. If a run stops at an
+unknown point after it sent them, Entropy does not send the request again. You
+get a notification that no run may have read the text.
+
+A session that ended cannot read its queue. Review text goes to the next run of
+the card when the card permits it. For other text, and for a card that is Done,
+Canceled or Archived, you get one notification that no run read it.
+
+After an upgrade from 0.5.2, text that still waits is checked in the same way.
+In `collaborators` mode, the controller asks the forge again first.
 
 ### Workflow runs
 
 To find a check that comes from outside, Entropy reads the workflow run of each
 GitHub Actions check. The token needs read access to Actions. If GitHub does
-not permit the read, the check does not count in `collaborators` mode. The
-activity text gives the reason. You get at most one such notification a day for
-each card and repository. A run that GitHub does not have also does not count.
+not permit the read, the check does not count in `collaborators` or `listed`
+mode. The activity text gives the reason. You get at most one such notification
+a day for each card and repository. A run that GitHub does not have also does
+not count.
 
 ### GitLab accounts
 

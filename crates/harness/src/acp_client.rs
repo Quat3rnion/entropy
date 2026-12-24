@@ -436,6 +436,8 @@ struct BoundTurn<'a> {
     /// reconciliation is recorded by then, so a client that observes the
     /// final status can start the next turn in this checkout immediately.
     release: Option<Box<dyn Fn()>>,
+    /// Called before the prompt is sent. An error sends nothing.
+    before_prompt: Option<std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 }
 
 impl crate::controller::Controller {
@@ -589,6 +591,7 @@ impl crate::controller::Controller {
                     registry: &ctl.acp_agents,
                     binding,
                     remote,
+                    before_prompt: None,
                     release: Some(Box::new(move || {
                         released_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         if let Ok(mut active) = release_ctl.acp_active.lock() {
@@ -762,6 +765,7 @@ pub(crate) fn run_card_turn(
     model_id: Option<&str>,
     timeouts: &AcpTimeouts,
     sink: Option<&mut dyn FnMut(ChatEvent)>,
+    before_prompt: std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
 ) -> Result<TurnOutcome, String> {
     let binding = crate::types::revision_of(
         json!([record, checkout, profile.id, project, model_id])
@@ -787,6 +791,7 @@ pub(crate) fn run_card_turn(
             binding,
             remote: None,
             release: None,
+            before_prompt: Some(before_prompt),
         }),
     )
 }
@@ -1218,6 +1223,7 @@ fn drive(
     let permit = sandbox.resource_permit.clone();
     let model_for_task = model.clone();
     let legacy_for_task = legacy.clone();
+    let before_prompt = bound.as_ref().and_then(|b| b.before_prompt.clone());
     let connection = std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             connection_task(
@@ -1231,6 +1237,7 @@ fn drive(
                 permit,
                 model_for_task,
                 legacy_for_task,
+                before_prompt,
             )
         }));
         let finished = match result {
@@ -1491,6 +1498,7 @@ fn connection_task(
     permit: Option<std::sync::Arc<crate::resource_guard::Permit>>,
     model: Option<String>,
     legacy: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+    before_prompt: Option<std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 ) -> Result<String, String> {
     (|| -> Result<String, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1636,6 +1644,9 @@ fn connection_task(
                 }
 
                 // Phase 3: exactly one prompt turn.
+                if let Some(before) = &before_prompt {
+                    before().map_err(internal)?;
+                }
                 let turn = connection.send_request(PromptRequest::new(
                     session_id.clone(),
                     vec![ContentBlock::Text(TextContent::new(prompt))],

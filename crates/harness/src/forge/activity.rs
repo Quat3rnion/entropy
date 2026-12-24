@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 mod transport;
-pub(crate) use transport::{feed_reader, github_item, github_items};
+pub(crate) use transport::{feed_reader, gh_run, github_item, github_items};
 
 // Values of `RemoteEvent::access_pending` that are not a lookup subject of
 // their own. A forge username cannot contain a colon.

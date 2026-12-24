@@ -1007,7 +1007,7 @@ impl Controller {
     }
 
     /// The caller has proved that the worker of this attempt cannot write.
-    fn settle_attempt(
+    pub(super) fn settle_attempt(
         &self,
         attempt: &crate::board::Attempt,
         reason: &str,
@@ -1028,6 +1028,20 @@ impl Controller {
             .map_err(|e| e.to_string())?
         {
             return Ok(false);
+        }
+        // The request is not sent again, so say that its text can be lost.
+        if self
+            .board
+            .sent_forge_text(&attempt.id)
+            .map_err(|e| e.to_string())?
+        {
+            self.notifications.append(
+                crate::notifications::NotificationKind::Warning,
+                "Forge feedback may be unread",
+                "The run stopped at an unknown point after it sent forge feedback to a model. No run may have read it. Entropy does not send the request again. Check the card activity.",
+                Some(&attempt.card_id),
+                None,
+            )?;
         }
         super::reconcile(self)?;
         if let Some(worker) = self

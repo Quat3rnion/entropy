@@ -945,6 +945,7 @@ impl SessionStorage for SurrealStorage {
         kind: Option<InjectionKind>,
         transcript: bool,
         close_if_empty: bool,
+        held: &[String],
     ) -> Result<Option<Injection>, SessionError> {
         let cancels = self
             .cancels
@@ -952,7 +953,8 @@ impl SessionStorage for SurrealStorage {
             .map_err(|e| SessionError::Io(e.to_string()))?;
         let (delivered, has_steer) = self.db.transaction::<_, SessionError>(|tx| {
             let item = Self::read_injections(tx, session_id)?.into_iter()
-                .filter(|item| item.state == InjectionState::Pending && kind.is_none_or(|kind| kind == item.kind))
+                .filter(|item| item.state == InjectionState::Pending && kind.is_none_or(|kind| kind == item.kind)
+                    && !held.contains(&item.id))
                 .min_by_key(|item| match (transcript,item.kind) {
                     (false, _) | (_,InjectionKind::Stop) => 0,
                     (_,InjectionKind::Steer) => 1,

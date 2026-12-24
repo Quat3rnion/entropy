@@ -6,11 +6,13 @@ use crate::forge::{
     card_change, log_tail, CardChange, CardContext, ChangeStatus, Check, CheckState, Forge,
     ForgeError, ForgeOutcome, Pull, Reader, WaitFor,
 };
+use crate::forge_feed::Handover;
 use crate::tools::{ToolContext, ToolError, ToolResult, ToolRun};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const STREAM_CHARS: usize = 64_000;
@@ -322,43 +324,180 @@ fn next_poll(now: DateTime<Utc>, delay: Duration) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
-pub(crate) fn goal_context(controller: &Controller, card: &str, attempt: &str) -> Option<String> {
-    let events = controller.board.events(card).ok()?;
-    let mut details = None;
+/// The forge text that is kept for the next run of a card.
+pub(crate) struct KeptText {
+    /// The result of the last forge wait.
+    wait: Option<String>,
+    /// Quoted review and check events.
+    pub(crate) reviews: Vec<String>,
+    /// The review text is the only known reason why the card is ready.
+    pub(crate) reason: bool,
+}
+
+/// The text stays until an attempt in `read` gave it to a model. `attempt` is
+/// the run that reads the text, when it is already reserved.
+pub(crate) fn kept_forge_text(
+    events: &[crate::board::Event],
+    read: &std::collections::HashSet<String>,
+    attempt: Option<&str>,
+) -> KeptText {
+    let mut wait = None;
     let mut reviews = Vec::new();
+    // Whether the latest reason to run is the review text.
+    let mut made_ready = false;
+    let mut before = false;
     for event in events {
         match event.kind.as_str() {
-            "attempt.reserved" if event.detail == attempt => break,
-            "attempt.reserved" => {
-                details = None;
+            "attempt.reserved" if Some(event.detail.as_str()) == attempt => break,
+            "attempt.reserved" if read.contains(&event.detail) => {
+                wait = None;
                 reviews.clear();
+                made_ready = false;
             }
-            "forge.wait_resolved" => details = Some(event.detail),
-            "forge.feed_rework" => reviews.push(event.detail),
+            "forge.wait_resolved" => wait = Some(event.detail.clone()),
+            "forge.feed_rework" => {
+                reviews.push(event.detail.clone());
+                before = made_ready;
+                made_ready = true;
+            }
+            // The card was to run before this feedback came.
+            "forge.rework_from" if matches!(event.detail.as_str(), "ready" | "todo") => {
+                made_ready = before;
+            }
+            "card.ready"
+            | "card.unblocked"
+            | "card.resumed"
+            | "card.moved"
+            | "card.updated"
+            | "card.commented"
+            | "card.specified"
+            | "review.changes_requested"
+            | "plan.approved"
+            | "plan.rejected" => made_ready = false,
             _ => {}
         }
     }
-    // The settings can have changed since the text was kept. A failed check
-    // leaves the text out.
-    reviews.retain(|quoted| {
-        controller
-            .admit_forge_rework(card, quoted)
-            .unwrap_or_else(|err| {
-                eprintln!("Could not check forge feedback: {err}");
-                false
-            })
-    });
-    if reviews.is_empty() {
-        details
-    } else {
-        // Keep the latest external feedback bounded without cutting a quote
-        // into a line that could be mistaken for a controller instruction.
-        if let Some(detail) = details {
-            reviews.insert(0, detail);
-        }
-        let start = reviews.len().saturating_sub(8);
-        Some(reviews[start..].join("\n\n"))
+    let reason = !reviews.is_empty() && wait.is_none() && made_ready;
+    KeptText {
+        wait,
+        reviews,
+        reason,
     }
+}
+
+/// Whether a model can have read the forge text of one run attempt. The board
+/// holds the record from before a send. It is withdrawn only when every send
+/// of the attempt is known not to have reached a model, so that a crash at
+/// any point keeps it.
+pub(crate) struct TextRead {
+    board: Arc<Board>,
+    attempt: String,
+    /// Set when the goal holds forge text.
+    offered: AtomicBool,
+    /// Sends without an answer, and whether one can have reached a model.
+    sends: Mutex<(u32, bool)>,
+}
+
+impl TextRead {
+    pub(crate) fn new(board: Arc<Board>, attempt: &str) -> Self {
+        Self {
+            board,
+            attempt: attempt.into(),
+            offered: AtomicBool::new(false),
+            sends: Mutex::new((0, false)),
+        }
+    }
+
+    pub(crate) fn offer(&self) {
+        self.offered.store(true, Ordering::SeqCst);
+    }
+
+    /// Call before each send. An error sends nothing.
+    pub(crate) fn sending(&self) -> Result<(), String> {
+        if !self.offered.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut sends = self.sends.lock().unwrap_or_else(|err| err.into_inner());
+        self.board
+            .record_forge_text_read(&self.attempt)
+            .map_err(|error| error.to_string())?;
+        sends.0 += 1;
+        Ok(())
+    }
+
+    /// The result of a send. `refused` means that it did not reach a model. A
+    /// send without this call counts as read.
+    pub(crate) fn answered(&self, refused: bool) {
+        if !self.offered.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut sends = self.sends.lock().unwrap_or_else(|err| err.into_inner());
+        sends.0 = sends.0.saturating_sub(1);
+        sends.1 |= !refused;
+        if *sends == (0, false) {
+            if let Err(err) = self.board.withdraw_forge_text_read(&self.attempt) {
+                // The record stays: the text counts as read.
+                eprintln!("Could not keep forge feedback for the next run: {err}");
+            }
+        }
+    }
+}
+
+/// What a run does with the kept text.
+pub(crate) enum RunText {
+    Proceed(Option<String>),
+    /// An access answer is missing. Try again later.
+    Wait,
+    /// The only reason to run was refused.
+    Refused,
+}
+
+pub(crate) fn goal_context(controller: &Controller, card: &str, attempt: Option<&str>) -> RunText {
+    let recorded = controller
+        .board
+        .events(card)
+        .and_then(|events| Ok((events, controller.board.forge_text_reads(card)?)));
+    let (events, read) = match recorded {
+        Ok(recorded) => recorded,
+        Err(err) => {
+            eprintln!("Could not read forge feedback: {err}");
+            return RunText::Wait;
+        }
+    };
+    let kept = kept_forge_text(&events, &read, attempt);
+    // The settings can have changed since the text was kept. A failed check
+    // holds the run.
+    let mut reviews = Vec::new();
+    let mut waiting = false;
+    for quoted in kept.reviews {
+        match controller.admit_forge_rework(card, &quoted) {
+            Ok(Handover::Read) => reviews.push(quoted),
+            Ok(Handover::Refused) => {}
+            Ok(Handover::Wait) => waiting = true,
+            Err(err) => {
+                eprintln!("Could not check forge feedback: {err}");
+                waiting = true;
+            }
+        }
+    }
+    if waiting {
+        controller.note_forge_wait(card);
+        return RunText::Wait;
+    }
+    if reviews.is_empty() {
+        return if kept.reason {
+            RunText::Refused
+        } else {
+            RunText::Proceed(kept.wait)
+        };
+    }
+    // Keep the latest external feedback bounded without cutting a quote
+    // into a line that could be mistaken for a controller instruction.
+    if let Some(detail) = kept.wait {
+        reviews.insert(0, detail);
+    }
+    let start = reviews.len().saturating_sub(8);
+    RunText::Proceed(Some(reviews[start..].join("\n\n")))
 }
 
 impl Controller {
@@ -577,17 +716,57 @@ mod goal_tests {
             controller.board.mark_running(&card).unwrap();
             controller.board.request_review(&card).unwrap();
             controller.sweep_forge_feed(Utc::now()).unwrap();
-            let text = goal_context(&controller, &card, "next").unwrap_or_default();
+            let text = |context| match context {
+                RunText::Proceed(text) => text.unwrap_or_default(),
+                _ => panic!("the text is held"),
+            };
+            let text = text(goal_context(&controller, &card, Some("next")));
             assert!(text.contains("Rename the field"), "{text}");
             if outage {
                 *mock.0.lock().unwrap() = true;
                 controller
                     .sweep_forge_feed(Utc::now() + TimeDelta::minutes(6))
                     .unwrap();
-                assert_eq!(goal_context(&controller, &card, "next"), None);
+                assert!(matches!(
+                    goal_context(&controller, &card, Some("next")),
+                    RunText::Wait
+                ));
             }
             drop(controller);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    #[test]
+    fn forge_text_stays_until_an_attempt_reads_it() {
+        let events: Vec<_> = [
+            ("forge.wait_resolved", "checks passed"),
+            ("forge.feed_rework", "> one"),
+            ("attempt.reserved", "a1"),
+            ("attempt.reserved", "a2"),
+            ("forge.feed_rework", "> two"),
+        ]
+        .into_iter()
+        .map(|(kind, detail)| crate::board::Event {
+            seq: 0,
+            at: Utc::now(),
+            card_id: "card".into(),
+            kind: kind.into(),
+            detail: detail.into(),
+        })
+        .collect();
+        let kept = |read: &[&str]| {
+            let read = read.iter().map(|id| id.to_string()).collect();
+            let kept = kept_forge_text(&events, &read, None);
+            (kept.wait, kept.reviews.join(" "))
+        };
+        let all = (Some("checks passed".into()), "> one > two".into());
+        assert_eq!(kept(&[]), all);
+        assert_eq!(kept(&["a2"]), (None, "> two".into()));
     }
 }

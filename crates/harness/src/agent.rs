@@ -475,6 +475,9 @@ pub struct RunOptions<'a> {
     pub phase: Option<crate::model_routing::RunPhase>,
     /// Keep the session and worker active after a successful intermediate phase.
     pub continue_run: bool,
+    /// Called before each model request. An error sends nothing.
+    #[doc(hidden)]
+    pub before_request: Option<&'a (dyn Fn() -> Result<(), String> + Sync)>,
     pub checkpoint: Option<crate::checkpoints::RunScope<'a>>,
     #[doc(hidden)]
     pub subagent: Option<SubagentRun<'a>>,
@@ -539,6 +542,7 @@ impl Default for RunOptions<'_> {
             plan_read_only: false,
             phase: None,
             continue_run: false,
+            before_request: None,
             checkpoint: None,
             subagent: None,
             task_parent: None,
@@ -2300,6 +2304,9 @@ impl AgentLoop {
                                     .map_err(|err| AgentError::Tool(err.to_string()))?;
                             }
                             notify(options.observer, event);
+                        }
+                        if let Some(before) = options.before_request {
+                            before().map_err(AgentError::Tool)?;
                         }
                         let result = adapter
                             .infer_with_spending(&input, spending.as_ref())
