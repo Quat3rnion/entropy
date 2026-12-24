@@ -117,7 +117,7 @@
     const base = JSON.parse(original), linked = goal => new Set((goal.cards ?? []).map(card => card.id));
     const form = {...base, ...goalDraft({...data, criteria: data.criteria.map(text => ({text})), schedule: {kind: data.kind}}), cardIds: data.card_ids};
     try {
-      const done = await saveOver({what: 'goal', form, original: base, write: () => put(`/goals/${enc(id)}`, data), read: async () => {
+      const done = await saveOver({what: 'goal', form, original: base, joined: [['type', 'seconds', 'time']], write: () => put(`/goals/${enc(id)}`, data), read: async () => {
         const goal = (await api(list)).find(row => row.id === id);
         return goal ? {form: {...goalDraft(goal), cardIds: data.card_ids.filter(card => linked(goal).has(card))}, goal} : null;
       }});

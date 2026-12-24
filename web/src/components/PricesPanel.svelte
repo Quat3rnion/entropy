@@ -88,10 +88,11 @@
   });
   const PRICE_LABELS = {...Object.fromEntries(PRICE_FIELDS), per_call: 'Price per call', free: 'Free'};
   // The save sends the whole override without a version, so it is compared with the stored one first.
+  // A free override has no prices, so an edited price keeps all prices together when another user changed Free.
   async function putOverride() {
     const {form: original, known} = start, body = overrideBody(f), none = {...emptyOverride(), provider_id: body.provider_id, model_id: body.model_id};
     try {
-      await saveOver({what: 'price override', form: overrideForm(body), original, write: () => put('/pricing/overrides', body), read: async () => {
+      await saveOver({what: 'price override', form: overrideForm(body), original, joined: now => (now.free === original.free ? [] : [['free', 'per_call', ...PRICE_FIELDS.map(([key]) => key)]]), write: () => put('/pricing/overrides', body), read: async () => {
         const row = await api('/pricing'), now = row.overrides?.find(o => samePair(o, body));
         return now ? {form: overrideForm(now), row} : known ? null : {form: none, row};
       }});

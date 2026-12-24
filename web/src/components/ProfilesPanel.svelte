@@ -112,7 +112,7 @@
   // The save sends the whole profile without a version, so it is compared with the stored one first.
   async function putProfile(id, body) {
     const read = async () => { const row = (await api(path)).profiles.find(p => p.id === id); return row ? {form: profileForm(row), row} : null; };
-    try { await saveOver({what: 'profile', form: profileForm(body), original: originalForm, joined: [['permission', 'order', 'rules']], normal: profileNormal, read, write: () => put(`${path}/${enc(id)}`, body)}); }
+    try { await saveOver({what: 'profile', form: profileForm(body), original: originalForm, joined: [['permission', 'order', 'rules'], ['auto_assign', 'assignment_required']], normal: profileNormal, read, write: () => put(`${path}/${enc(id)}`, body)}); }
     catch (e) {
       if (e.newer && editing === id && draft) {
         showForm(profileForm(e.newer.row)); original = editorState(); originalForm = e.newer.original;

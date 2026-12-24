@@ -8,14 +8,14 @@ export const sameForm = (a, b) => [...new Set([...Object.keys(a), ...Object.keys
 
 /**
  * form is what the user sees, original what the form started from, newer the stored version as a form. joined lists fields that only make
- * sense together. Returns the merged form (with the field order of newer, so an unedited form equals newer) and one change for each field
+ * sense together; as a function it gets the newer form. Returns the merged form (with the field order of newer, so an unedited form equals newer) and one change for each field
  * that the newer version changed: {field, value, kept}. kept is true when the form still has another value that a save would write.
  * normal gives a form as the controller stores it (trimmed, sorted, with defaults), so a difference that it does not store is not a change.
  */
 export function mergeEdit(form, original, newer, joined = [], normal = value => value) {
   const merged = {...newer}, changes = [], mineNow = normal(form), start = normal(original), stored = normal(newer);
   const names = new Set([...Object.keys(newer), ...Object.keys(original), ...Object.keys(form)]);
-  const group = name => joined.find(fields => fields.includes(name)) ?? [name];
+  const groups = typeof joined === 'function' ? joined(newer) : joined, group = name => groups.find(fields => fields.includes(name)) ?? [name];
   for (const name of names) {
     const mine = group(name).some(field => text(mineNow[field]) !== text(start[field]));
     if (mine) { if (form[name] === undefined) delete merged[name]; else merged[name] = form[name]; }
