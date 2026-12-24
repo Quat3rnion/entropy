@@ -569,7 +569,7 @@ fn request_timeout_is_enforced_against_a_slow_endpoint() {
     let base = format!("http://{}", server.server_addr());
     std::thread::spawn(move || {
         while let Ok(request) = server.recv() {
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(30));
             let _ = request
                 .respond(Response::from_string(COMPLETION).with_status_code(StatusCode(200)));
         }
@@ -581,10 +581,10 @@ fn request_timeout_is_enforced_against_a_slow_endpoint() {
     let elapsed = started.elapsed();
     assert!(
         completion.is_err(),
-        "a 1s timeout must fire before the 3s reply"
+        "a 1s timeout must fire before the 30s reply"
     );
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(15),
         "the request must not wait for the slow reply: {:?}",
         elapsed
     );
@@ -1004,7 +1004,7 @@ fn a_plan_draft_honours_tls_skip_verify_on_a_self_signed_provider() {
 
 #[test]
 fn a_plan_draft_honours_request_timeout_secs() {
-    // A slow endpoint: a completion waits three seconds before replying.
+    // A slow endpoint: a completion waits 30 seconds before replying.
     let server = Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr());
     std::thread::spawn(move || {
@@ -1013,7 +1013,7 @@ fn a_plan_draft_honours_request_timeout_secs() {
                 let _ =
                     request.respond(Response::from_string("{}").with_status_code(StatusCode(404)));
             } else {
-                std::thread::sleep(Duration::from_secs(3));
+                std::thread::sleep(Duration::from_secs(30));
                 let _ = request
                     .respond(Response::from_string(COMPLETION).with_status_code(StatusCode(200)));
             }
@@ -1039,8 +1039,8 @@ fn a_plan_draft_honours_request_timeout_secs() {
         "a 1s request_timeout_secs must stop the draft: {drafted}"
     );
     assert!(
-        elapsed < Duration::from_secs(2),
-        "the draft must not wait out the 3s slow reply: {elapsed:?}"
+        elapsed < Duration::from_secs(15),
+        "the draft must not wait out the 30s slow reply: {elapsed:?}"
     );
 }
 

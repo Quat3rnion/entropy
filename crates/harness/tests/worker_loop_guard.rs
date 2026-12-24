@@ -172,7 +172,7 @@ fn a_length_stop_continues_the_worker_without_executing_partial_calls() {
                 json!({"finish_reason":"tool_calls","message":{"tool_calls":[edit("apply","omega")]}}),
                 json!({"finish_reason":"stop","message":{"content":"Done."}}),
             ] {
-                let Some(mut req) = server.recv_timeout(std::time::Duration::from_secs(3)).unwrap() else {break};
+                let Some(mut req) = server.recv_timeout(std::time::Duration::from_secs(60)).unwrap() else {break};
                 seen.push(serde_json::from_reader::<_,Value>(req.as_reader()).unwrap());
                 req.respond(tiny_http::Response::from_string(json!({"choices":[choice]}).to_string())).unwrap();
             }

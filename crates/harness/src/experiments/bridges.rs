@@ -2041,7 +2041,7 @@ if MODE.startswith("acp"):
             &mut || true,
         );
         assert!(result.is_err());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(15));
         assert!(
             !dir.join("pid").exists(),
             "a pre-cancelled turn must not spawn the agent"

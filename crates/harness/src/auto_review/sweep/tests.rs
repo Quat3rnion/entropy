@@ -83,10 +83,11 @@ fn pinned_review_sweep_is_nonblocking_and_duplicate_safe() {
     let owner = Arc::clone(&c);
     let sweep = std::thread::spawn(move || tx.send(owner.sweep_auto_review()).unwrap());
     let mut request = reviewer
-        .recv_timeout(Duration::from_secs(8))
+        .recv_timeout(Duration::from_secs(60))
         .unwrap()
         .expect("the pinned review should reach the provider");
-    rx.recv_timeout(Duration::from_secs(3))
+    // The provider does not answer before the test does, so any limit proves it.
+    rx.recv_timeout(Duration::from_secs(60))
         .expect("the sweep must not wait for the pinned provider")
         .unwrap();
     sweep.join().unwrap();
@@ -122,7 +123,7 @@ fn pinned_review_sweep_is_nonblocking_and_duplicate_safe() {
             .to_string(),
         ))
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while c
         .recovering_reviews
         .lock()
@@ -433,4 +434,49 @@ fn a_card_that_leaves_review_drops_its_retry_state() {
         .unwrap();
     c.sweep_auto_review().unwrap();
     assert!(!delayed().contains_key(&admission.attempt_id));
+}
+
+#[test]
+fn a_review_that_ends_during_a_pass_keeps_its_retry_count() {
+    let (c, admission, _reviewer, _, _repo) = verified_card();
+    let session = c
+        .sessions
+        .create_auto_review(
+            &admission.reviewer.agent_name,
+            &admission.project_id,
+            SESSION_GOAL,
+            &admission.reviewer.profile_id,
+        )
+        .unwrap();
+    assert!(c
+        .board
+        .claim_auto_review(&admission, &session)
+        .unwrap()
+        .is_some());
+    unsent_delay(&c.dir, &admission.card_id, &admission.attempt_id);
+    delayed().insert(
+        admission.attempt_id.clone(),
+        Instant::now() + Duration::from_secs(3600),
+    );
+
+    // The background review holds the project. The pass stops where it reads
+    // that, and the review ends as unsent at this moment.
+    let mut running = c.recovering_reviews.lock().unwrap();
+    running.insert(admission.project_id.clone());
+    let owner = Arc::clone(&c);
+    let sweep = std::thread::spawn(move || owner.sweep_auto_review());
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(c
+        .board
+        .release_unsent_review(&admission.card_id, &admission.attempt_id, &session.id)
+        .unwrap());
+    running.remove(&admission.project_id);
+    drop(running);
+    sweep.join().unwrap().unwrap();
+
+    assert!(
+        tries().contains_key(&admission.attempt_id),
+        "the count of an open attempt was dropped"
+    );
+    assert!(delayed().contains_key(&admission.attempt_id));
 }

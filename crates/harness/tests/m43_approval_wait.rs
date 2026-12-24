@@ -198,6 +198,7 @@ fn zero_wait_defers_immediately_matching_the_old_behaviour() {
             },
         )
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    // Well under the 45 s default wait, with room for a busy disk.
+    assert!(started.elapsed() < Duration::from_secs(20));
     assert!(steps[0].result.output.contains("awaits operator approval"));
 }

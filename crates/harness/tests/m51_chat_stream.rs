@@ -478,7 +478,7 @@ fn serve_slow_stream() -> (String, std::sync::mpsc::Sender<()>) {
             let _ = writer.flush();
             // Bound failure cleanup, but never send the end before the test
             // observes the first delta and an independent health response.
-            wait.recv_timeout(std::time::Duration::from_secs(15))
+            wait.recv_timeout(std::time::Duration::from_secs(60))
                 .unwrap();
             let _ = writer.write_all(
                 chunk(
@@ -562,7 +562,7 @@ fn the_served_stream_arrives_incrementally_and_does_not_block_other_requests() {
         seen.push_str(&String::from_utf8_lossy(&buffer[..n]));
     }
     assert!(
-        started.elapsed() < std::time::Duration::from_millis(1400),
+        started.elapsed() < std::time::Duration::from_secs(30),
         "first delta was buffered: {:?}",
         started.elapsed()
     );

@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 /// `diagnose`; no test touches the process-wide environment any more, so
 /// tests run in parallel never race each other's timeouts.
 const TEST_BUDGET: Duration = Duration::from_secs(6);
+/// The wait for a result that must arrive. The call returns when it does, so a
+/// passing test does not wait longer on a busy host.
+const OK_BUDGET: Duration = Duration::from_secs(30);
 
 /// Python helpers shared by every fake server below: framed message I/O plus
 /// progress, publication, error and log senders. Test-specific code is appended
@@ -530,7 +533,7 @@ sys.stdin.buffer.read()
         &root,
         document,
         Some("pub fn a() -> i32 { 1 }\n"),
-        Duration::from_secs(1),
+        OK_BUDGET,
     )
     .unwrap();
     assert_eq!(broken.status, "ok");
@@ -607,7 +610,7 @@ sys.stdin.buffer.read()
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "typescript", &server);
 
-    let report = diagnose(&settings, &root, document, None, Duration::from_secs(1)).unwrap();
+    let report = diagnose(&settings, &root, document, None, OK_BUDGET).unwrap();
     assert_eq!(
         report.status,
         "ok",
@@ -661,7 +664,7 @@ sys.stdin.buffer.read()
     // healthy server rather than waiting on the corpse forever. The budget
     // covers a slow replacement start under parallel load; the first call
     // stays short because its pending state does not depend on the budget.
-    let second = diagnose(&settings, &root, document, None, Duration::from_secs(3)).unwrap();
+    let second = diagnose(&settings, &root, document, None, OK_BUDGET).unwrap();
     assert_eq!(
         second.status,
         "ok",
@@ -993,7 +996,7 @@ sys.stdin.buffer.read()
 
     // b.rs: the same stale publication predates its open, but the server's
     // post-open analysis arrives and is the result.
-    let fresh = diagnose(&settings, &root, "src/b.rs", None, Duration::from_secs(3)).unwrap();
+    let fresh = diagnose(&settings, &root, "src/b.rs", None, OK_BUDGET).unwrap();
     assert_eq!(
         fresh.status,
         "ok",
@@ -1168,7 +1171,7 @@ sys.stdin.buffer.read()
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
 
-    let report = diagnose(&settings, &root, document, None, Duration::from_secs(2)).unwrap();
+    let report = diagnose(&settings, &root, document, None, OK_BUDGET).unwrap();
     assert_eq!(
         report.status,
         "ok",

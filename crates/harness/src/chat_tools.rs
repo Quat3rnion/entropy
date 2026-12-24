@@ -1314,7 +1314,7 @@ pub(crate) mod provider_recovery_tests {
                 let _ = request.respond(
                     tiny_http::Response::from_string(r#"{"error":{"message":"slow down"}}"#)
                         .with_status_code(tiny_http::StatusCode(429))
-                        .with_header(tiny_http::Header::from_bytes("retry-after", "3").unwrap()),
+                        .with_header(tiny_http::Header::from_bytes("retry-after", "60").unwrap()),
                 );
             }
         });
@@ -1343,7 +1343,7 @@ pub(crate) mod provider_recovery_tests {
             )
         });
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < Duration::from_secs(20),
             "cancellation must interrupt the Retry-After wait, not sleep through it"
         );
         assert!(
@@ -1375,7 +1375,7 @@ pub(crate) mod provider_recovery_tests {
             )
             .unwrap();
         provider.max_retries = Some(1);
-        provider.retry_base_delay_ms = Some(3000);
+        provider.retry_base_delay_ms = Some(60_000);
         let sessions = crate::sessions::SessionRegistry::open_in_memory().unwrap();
         let session = sessions.create("test", "project", "Model only").unwrap();
         let token = crate::subagents::Cancellation::new(&sessions, &session.id);
@@ -1402,7 +1402,7 @@ pub(crate) mod provider_recovery_tests {
             )
         });
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < Duration::from_secs(20),
             "cancellation must interrupt the connector backoff, not sleep through it"
         );
         assert!(

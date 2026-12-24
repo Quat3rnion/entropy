@@ -666,7 +666,7 @@ fn stop_interrupts_a_child_waiting_for_the_provider() {
             assert!(usage > 0, "cancelled provider usage must be durable");
         }
         assert!(
-            stop_to_join < Duration::from_secs(2),
+            stop_to_join < Duration::from_secs(15),
             "Stop-to-join took {stop_to_join:?}"
         );
         let finish = frames

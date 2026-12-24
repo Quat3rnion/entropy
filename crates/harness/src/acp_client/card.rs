@@ -270,19 +270,42 @@ pub(crate) fn run_acp_phase(
     stop.store(true, Ordering::SeqCst);
     let _ = watchdog.join();
     result?;
-    let after = snapshot(checkout, &attribute_sandbox)?;
-    attribute(
+    let after = dirty(checkout, &attribute_sandbox)?;
+    let (deltas, unchecked) = attribute(
         checkout,
         &attribute_sandbox,
         card,
         agent_name,
         &before,
         &after,
+    )?;
+    if !unchecked.is_empty() {
+        controller.notifications.append(
+            crate::notifications::NotificationKind::Warning,
+            "Changed files were not checked",
+            &unchecked_message(&unchecked),
+            Some(&card.id),
+            Some(&session.id),
+        )?;
+    }
+    Ok(deltas)
+}
+
+fn unchecked_message(paths: &[String]) -> String {
+    const NAMED: usize = 10;
+    let mut names = paths[..paths.len().min(NAMED)].join(", ");
+    if paths.len() > NAMED {
+        names += &format!(" and {} more", paths.len() - NAMED);
+    }
+    format!(
+        "Entropy could not compare the content of these files, because they are too large or cannot be read: {names}. \
+         The external agent possibly changed them. They are not part of the card changes. \
+         Examine them before you accept the result."
     )
 }
 
-/// Exact pre/post state of the checkout for attribution: HEAD plus every path
-/// Git reports dirty, with the raw content revision at snapshot time. A
+/// State of the checkout for attribution: HEAD plus every path Git reports
+/// dirty, with its content state for the pre-turn snapshot only. A
 /// display porcelain trims, quotes, hides renames and collapses untracked
 /// directories, so the snapshot uses raw NUL-delimited output with
 /// untracked-files=all, and attribution walks the union of both snapshots so
@@ -296,13 +319,22 @@ struct TurnSnapshot {
 const FILE_LIMIT: u64 = 8 * 1024 * 1024;
 const TOTAL_LIMIT: u64 = 64 * 1024 * 1024;
 
+/// The most bytes that one pass hashes to compare files that are not read as
+/// content. Two passes at 10 MB/s take under 4 minutes, which is less than the
+/// time after which a run without a heartbeat is reported.
+const DIGEST_LIMIT: u64 = 1024 * 1024 * 1024;
+
 /// One dirty path at snapshot time.
 #[derive(PartialEq, Eq)]
 enum Seen {
     Content(String),
     /// A link, a special file, an unreadable file or a file over the limit.
-    /// Its metadata is compared; it is never read.
+    /// It is compared by its metadata and, for a regular file whose metadata
+    /// is not enough, by a digest of its content.
     Opaque(String),
+    /// The metadata of a regular file for which metadata is not enough and whose
+    /// content was not hashed. Equal metadata does not show that it is unchanged.
+    Unverified(String),
 }
 
 fn stamp(path: &Path, meta: &std::fs::Metadata) -> String {
@@ -349,12 +381,14 @@ fn metadata_is_enough(path: &Path, meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// The digest of a file of any size. None when it cannot be read.
-fn digest(checkout: &Path, rel: &str) -> Option<String> {
+/// The digest of a file, charged to `budget`. None when it cannot be read or is
+/// larger than the rest of the budget.
+fn digest(checkout: &Path, rel: &str, budget: &mut u64) -> Option<String> {
     use sha2::Digest;
     use std::io::Read;
     let mut file = open_anchored(checkout, Path::new(rel)).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > *budget {
         return None;
     }
     let mut hasher = sha2::Sha256::new();
@@ -362,7 +396,11 @@ fn digest(checkout: &Path, rel: &str) -> Option<String> {
     loop {
         match file.read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => hasher.update(&buffer[..read]),
+            Ok(read) => {
+                // The file can grow while it is read.
+                *budget = budget.checked_sub(read as u64)?;
+                hasher.update(&buffer[..read]);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return None,
         }
@@ -382,6 +420,7 @@ fn observe(
     checkout: &Path,
     rel: &str,
     budget: &mut u64,
+    digests: &mut u64,
     previous: Option<&Seen>,
 ) -> Result<Option<Seen>, String> {
     let path = checkout.join(rel);
@@ -402,14 +441,21 @@ fn observe(
             }
         }
     }
-    let mut seen = stamp(&path, &meta);
-    let with_digest = matches!(previous, Some(Seen::Opaque(old)) if old.contains(DIGEST));
-    if meta.is_file() && (with_digest || !metadata_is_enough(&path, &meta)) {
-        if let Some(digest) = digest(checkout, rel) {
-            seen = seen + DIGEST + &digest;
-        }
+    let seen = stamp(&path, &meta);
+    let wanted = meta.is_file()
+        && match previous {
+            None => !metadata_is_enough(&path, &meta),
+            // A digest helps only against one of the same metadata.
+            Some(Seen::Opaque(old)) => old.split_once(DIGEST).is_some_and(|(old, _)| old == seen),
+            Some(_) => false,
+        };
+    if !wanted {
+        return Ok(Some(Seen::Opaque(seen)));
     }
-    Ok(Some(Seen::Opaque(seen)))
+    Ok(Some(match digest(checkout, rel, digests) {
+        Some(digest) => Seen::Opaque(seen + DIGEST + &digest),
+        None => Seen::Unverified(seen),
+    }))
 }
 
 fn too_much() -> String {
@@ -431,7 +477,8 @@ fn read_limited(file: std::fs::File, rel: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn snapshot(checkout: &Path, sandbox: &crate::sandbox::Sandbox) -> Result<TurnSnapshot, String> {
+/// HEAD and the dirty paths. No file is read.
+fn dirty(checkout: &Path, sandbox: &crate::sandbox::Sandbox) -> Result<TurnSnapshot, String> {
     let head = super::git_run(checkout, sandbox, &["rev-parse", "HEAD"]);
     let status = super::git_run(
         checkout,
@@ -440,29 +487,33 @@ fn snapshot(checkout: &Path, sandbox: &crate::sandbox::Sandbox) -> Result<TurnSn
     )
     .ok_or("Git status failed; the checkout state cannot be verified")?;
     let mut paths = BTreeMap::new();
-    let mut budget = TOTAL_LIMIT;
     let mut fields = status.split('\0').filter(|field| !field.is_empty());
     while let Some(entry) = fields.next() {
         if entry.len() < 4 {
             continue;
         }
         let (status, path) = entry.split_at(3);
-        let mut record = |paths: &mut BTreeMap<String, Option<Seen>>, path: &str| {
-            let seen = observe(checkout, path, &mut budget, None)?;
-            paths.insert(path.to_string(), seen);
-            Ok::<_, String>(())
-        };
-        record(&mut paths, path)?;
+        paths.insert(path.to_string(), None);
         // Rename or copy: the next NUL field is the destination. Both sides
         // are changed paths; the source deletion fails closed below unless
         // the delta model can represent it.
         if status.starts_with('R') || status.starts_with('C') {
             if let Some(destination) = fields.next() {
-                record(&mut paths, destination)?;
+                paths.insert(destination.to_string(), None);
             }
         }
     }
     Ok(TurnSnapshot { head, paths })
+}
+
+/// The state before the turn: `dirty` with the content of each path.
+fn snapshot(checkout: &Path, sandbox: &crate::sandbox::Sandbox) -> Result<TurnSnapshot, String> {
+    let mut state = dirty(checkout, sandbox)?;
+    let (mut budget, mut digests) = (TOTAL_LIMIT, DIGEST_LIMIT);
+    for (path, seen) in &mut state.paths {
+        *seen = observe(checkout, path, &mut budget, &mut digests, None)?;
+    }
+    Ok(state)
 }
 
 /// Open a file relative to a checkout descriptor and resolve inside it
@@ -622,6 +673,9 @@ fn delta_of(
 /// cannot be verified. Preexisting dirt the turn left untouched is not a card
 /// change and is skipped; dirt the turn did change keeps its starting
 /// revision as base.
+///
+/// Also gives the paths with equal metadata whose content could not be
+/// compared. They are possibly changed and give no delta.
 fn attribute(
     checkout: &Path,
     sandbox: &crate::sandbox::Sandbox,
@@ -629,7 +683,7 @@ fn attribute(
     agent_name: &str,
     before: &TurnSnapshot,
     after: &TurnSnapshot,
-) -> Result<Vec<Delta>, String> {
+) -> Result<(Vec<Delta>, Vec<String>), String> {
     if before.head != after.head {
         return Err("the turn changed HEAD; attribution cannot pin a base".into());
     }
@@ -640,12 +694,25 @@ fn attribute(
         .chain(after.paths.keys().cloned())
         .collect();
     let mut deltas: Vec<Delta> = Vec::new();
-    let mut budget = TOTAL_LIMIT;
+    let mut unchecked = Vec::new();
+    let (mut budget, mut digests, mut size) = (TOTAL_LIMIT, DIGEST_LIMIT, 0);
     while let Some(path) = paths.iter().next().cloned() {
         paths.remove(&path);
         if let Some(Some(previous)) = before.paths.get(&path) {
             // Preexisting dirt: compare before attributing.
-            if observe(checkout, &path, &mut budget, Some(previous))?.as_ref() == Some(previous) {
+            let now = observe(checkout, &path, &mut budget, &mut digests, Some(previous))?;
+            let unverified = match (previous, &now) {
+                (Seen::Unverified(old), Some(Seen::Opaque(new))) => old == new,
+                (Seen::Opaque(old), Some(Seen::Unverified(new))) => {
+                    old.split_once(DIGEST).is_some_and(|(old, _)| old == new)
+                }
+                _ => false,
+            };
+            if unverified {
+                unchecked.push(path);
+                continue;
+            }
+            if now.as_ref() == Some(previous) {
                 continue; // untouched
             }
             let Seen::Content(previous) = previous else {
@@ -655,7 +722,11 @@ fn attribute(
             };
             let bytes = read_anchored(checkout, &path)
                 .map_err(|reason| format!("ACP turn changed '{path}' but {reason}"))?;
-            deltas.push(delta_of(card, agent_name, &path, previous.clone(), &bytes));
+            add(
+                &mut deltas,
+                &mut size,
+                delta_of(card, agent_name, &path, previous.clone(), &bytes),
+            )?;
             continue;
         }
         let bytes = read_anchored(checkout, &path)
@@ -665,12 +736,23 @@ fn attribute(
         } else {
             revision_of(b"")
         };
-        deltas.push(delta_of(card, agent_name, &path, base_revision, &bytes));
+        add(
+            &mut deltas,
+            &mut size,
+            delta_of(card, agent_name, &path, base_revision, &bytes),
+        )?;
     }
-    if deltas.iter().map(|d| d.after.len() as u64).sum::<u64>() > TOTAL_LIMIT {
+    Ok((deltas, unchecked))
+}
+
+/// Keep a delta while their sum stays within the limit of one pass.
+fn add(deltas: &mut Vec<Delta>, size: &mut u64, delta: Delta) -> Result<(), String> {
+    *size += delta.after.len() as u64;
+    if *size > TOTAL_LIMIT {
         return Err(too_much());
     }
-    Ok(deltas)
+    deltas.push(delta);
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -750,5 +832,78 @@ mod tests {
         let result = attribute(&checkout, &sandbox, &card, "agent", &before, &after);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(result.is_err(), "the edit was not seen");
+    }
+
+    fn checkout(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        crate::sandbox::Sandbox,
+    ) {
+        let root = crate::types::scratch_root().join(format!("{name}-{}", uuid::Uuid::new_v4()));
+        let checkout = root.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        let mut sandbox = crate::sandbox::Sandbox::default();
+        sandbox.settings.sandbox.mode = crate::sandbox::Mode::Off;
+        sandbox.assert_root(&checkout).unwrap();
+        (root, checkout, sandbox)
+    }
+
+    #[test]
+    fn the_state_after_the_turn_reads_no_content() {
+        let (root, checkout, sandbox) = checkout("acp-after");
+        std::fs::write(checkout.join("new.txt"), "text").unwrap();
+        let after = dirty(&checkout, &sandbox).unwrap();
+        assert!(after.paths.contains_key("new.txt"));
+        assert!(after.paths.values().all(Option::is_none), "a file was read");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_digests_of_one_pass_share_a_byte_budget() {
+        let (root, checkout, _) = checkout("acp-budget");
+        std::fs::write(checkout.join("a"), "12345678").unwrap();
+        let mut budget = 10;
+        assert!(digest(&checkout, "a", &mut budget).is_some());
+        assert_eq!(budget, 2);
+        assert!(digest(&checkout, "a", &mut budget).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_over_the_digest_limit_is_not_reported_as_unchanged() {
+        let (root, checkout, sandbox) = checkout("acp-huge");
+        // Sparse: it takes no space, and it is never read.
+        let huge = std::fs::File::create(checkout.join("huge.bin")).unwrap();
+        huge.set_len(DIGEST_LIMIT + 1).unwrap();
+        let before = snapshot(&checkout, &sandbox).unwrap();
+        assert!(
+            matches!(
+                before.paths.get("huge.bin"),
+                Some(Some(Seen::Unverified(_)))
+            ),
+            "the file was hashed"
+        );
+        let board = crate::board::Board::open(&root.join("board.db")).unwrap();
+        let project = board.create_project("huge").unwrap().id;
+        let card = board.create_card(&project, "huge", "", 0, &[]).unwrap();
+        let run = || {
+            let after = dirty(&checkout, &sandbox).unwrap();
+            attribute(&checkout, &sandbox, &card, "agent", &before, &after)
+        };
+        // An untouched large artifact does not fail the turn.
+        let (deltas, unchecked) = run().unwrap();
+        assert!(deltas.is_empty());
+        assert_eq!(unchecked, ["huge.bin"]);
+        huge.set_len(DIGEST_LIMIT + 2).unwrap();
+        assert!(run().is_err(), "a changed size is a change");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

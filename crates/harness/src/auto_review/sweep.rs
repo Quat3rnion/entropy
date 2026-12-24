@@ -203,6 +203,13 @@ impl Controller {
                 else {
                     continue;
                 };
+                // Read before the preflight: a background review that ends
+                // between the two releases its claim, and its count must stay.
+                let running = self
+                    .recovering_reviews
+                    .lock()
+                    .map_err(display)?
+                    .contains(&project.id);
                 match self
                     .board
                     .preflight_auto_review(&admission)
@@ -222,11 +229,6 @@ impl Controller {
                     Preflight::AlreadyRecorded => {
                         // A running automatic review can still release its
                         // claim. Its count must stay.
-                        let running = self
-                            .recovering_reviews
-                            .lock()
-                            .map_err(display)?
-                            .contains(&project.id);
                         if !running {
                             forget(&admission.attempt_id);
                         }
