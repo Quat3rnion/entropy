@@ -6,7 +6,7 @@ use crate::forge::{
     card_change, log_tail, CardChange, CardContext, ChangeStatus, Check, CheckState, Forge,
     ForgeError, ForgeOutcome, Pull, Reader, WaitFor,
 };
-use crate::forge_feed::Handover;
+use crate::forge_feed::{ForgeGate, Handover};
 use crate::tools::{ToolContext, ToolError, ToolResult, ToolRun};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -392,32 +392,65 @@ pub(crate) fn kept_forge_text(
 pub(crate) struct TextRead {
     board: Arc<Board>,
     attempt: String,
-    /// Set when the goal holds forge text.
-    offered: AtomicBool,
+    card: String,
+    gate: Option<Arc<ForgeGate>>,
+    /// Set when the goal holds forge text: the review text in it.
+    offered: std::sync::OnceLock<Vec<String>>,
+    /// The text was no longer permitted at a send.
+    stopped: AtomicBool,
     /// Sends without an answer, and whether one can have reached a model.
     sends: Mutex<(u32, bool)>,
 }
 
 impl TextRead {
-    pub(crate) fn new(board: Arc<Board>, attempt: &str) -> Self {
+    pub(crate) fn new(
+        board: Arc<Board>,
+        card: &str,
+        attempt: &str,
+        gate: Option<Arc<ForgeGate>>,
+    ) -> Self {
         Self {
             board,
             attempt: attempt.into(),
-            offered: AtomicBool::new(false),
+            card: card.into(),
+            gate,
+            offered: Default::default(),
+            stopped: AtomicBool::new(false),
             sends: Mutex::new((0, false)),
         }
     }
 
-    pub(crate) fn offer(&self) {
-        self.offered.store(true, Ordering::SeqCst);
+    pub(crate) fn offer(&self, reviews: Vec<String>) {
+        let _ = self.offered.set(reviews);
+    }
+
+    /// Whether a send was stopped. Nothing of this run reached a model then.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 
     /// Call before each send. An error sends nothing.
     pub(crate) fn sending(&self) -> Result<(), String> {
-        if !self.offered.load(Ordering::SeqCst) {
+        let Some(reviews) = self.offered.get() else {
             return Ok(());
-        }
+        };
         let mut sends = self.sends.lock().unwrap_or_else(|err| err.into_inner());
+        // The settings can have changed since the goal was built. Text that a
+        // model can already have is not checked again. The turn is held until
+        // the record exists. No caller holds a board or session lock here.
+        let gate = self.gate.as_deref().filter(|_| *sends == (0, false));
+        let _turn = gate.map(ForgeGate::hold);
+        if let Some(gate) = gate {
+            let mut permitted = true;
+            for quoted in reviews {
+                // A check that fails permits nothing.
+                permitted &= matches!(gate.admit_rework(&self.card, quoted), Ok(Handover::Read));
+            }
+            if !permitted {
+                self.stopped.store(true, Ordering::SeqCst);
+                return Err("The forge feedback of this run is no longer permitted.".into());
+            }
+        }
         self.board
             .record_forge_text_read(&self.attempt)
             .map_err(|error| error.to_string())?;
@@ -428,7 +461,7 @@ impl TextRead {
     /// The result of a send. `refused` means that it did not reach a model. A
     /// send without this call counts as read.
     pub(crate) fn answered(&self, refused: bool) {
-        if !self.offered.load(Ordering::SeqCst) {
+        if self.offered.get().is_none() {
             return;
         }
         let mut sends = self.sends.lock().unwrap_or_else(|err| err.into_inner());
@@ -445,7 +478,8 @@ impl TextRead {
 
 /// What a run does with the kept text.
 pub(crate) enum RunText {
-    Proceed(Option<String>),
+    /// The text for the goal, and the review text in it.
+    Proceed(Option<String>, Vec<String>),
     /// An access answer is missing. Try again later.
     Wait,
     /// The only reason to run was refused.
@@ -488,16 +522,18 @@ pub(crate) fn goal_context(controller: &Controller, card: &str, attempt: Option<
         return if kept.reason {
             RunText::Refused
         } else {
-            RunText::Proceed(kept.wait)
+            RunText::Proceed(kept.wait, Vec::new())
         };
     }
     // Keep the latest external feedback bounded without cutting a quote
     // into a line that could be mistaken for a controller instruction.
+    let waited = usize::from(kept.wait.is_some());
     if let Some(detail) = kept.wait {
         reviews.insert(0, detail);
     }
     let start = reviews.len().saturating_sub(8);
-    RunText::Proceed(Some(reviews[start..].join("\n\n")))
+    let offered = reviews[start.max(waited)..].to_vec();
+    RunText::Proceed(Some(reviews[start..].join("\n\n")), offered)
 }
 
 impl Controller {
@@ -717,7 +753,7 @@ mod goal_tests {
             controller.board.request_review(&card).unwrap();
             controller.sweep_forge_feed(Utc::now()).unwrap();
             let text = |context| match context {
-                RunText::Proceed(text) => text.unwrap_or_default(),
+                RunText::Proceed(text, _) => text.unwrap_or_default(),
                 _ => panic!("the text is held"),
             };
             let text = text(goal_context(&controller, &card, Some("next")));

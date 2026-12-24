@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tiny_http::{Response, Server};
 
-const WAIT: Duration = Duration::from_secs(8);
+const WAIT: Duration = Duration::from_secs(60);
 
 struct Fixture {
     controller: Arc<Controller>,

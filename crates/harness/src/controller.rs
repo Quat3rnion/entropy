@@ -553,6 +553,9 @@ impl Controller {
                 controller.forge.clone(),
                 controller.notifications.clone(),
             )));
+        if let Err(err) = controller.restore_forge_handovers() {
+            eprintln!("Could not restore waiting forge text: {err}");
+        }
         controller.usage.backfill(
             &controller.sessions,
             &controller.providers.list().map_err(|e| e.to_string())?,

@@ -19,32 +19,31 @@ const BODY_LIMIT: usize = 2048;
 const FEEDBACK_LIMIT: usize = 8192;
 const FORGE_TEXT_BLOCK: &str = "Forge feedback was taken back before a run read it, and the card has no other reason to run. See the card activity. Unblock the card to run it without the feedback.";
 
-/// Which attempts gave kept forge text to a model. Older releases took the
-/// text at each reservation, so those attempts count as read.
+/// Which attempts gave kept forge text to a model. This release tracks each
+/// attempt that it reserves. An attempt that is not tracked was reserved by an
+/// older release, also after a rollback, which took the text at that time.
 fn initialize_forge_reads(db: &Connection) -> Result<(), BoardError> {
-    let tx = db.unchecked_transaction().map_err(board_io)?;
-    let done: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='forge_text_reads')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(board_io)?;
-    if !done {
-        tx.execute_batch(
-            "CREATE TABLE forge_text_reads (attempt TEXT PRIMARY KEY);
-             INSERT OR IGNORE INTO forge_text_reads
-             SELECT detail FROM events WHERE kind='attempt.reserved';",
-        )
-        .map_err(board_io)?;
-    }
-    tx.commit().map_err(board_io)
+    db.execute_batch(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE IF NOT EXISTS forge_text_reads (attempt TEXT PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS forge_tracked_attempts (attempt TEXT PRIMARY KEY);
+         INSERT OR IGNORE INTO forge_text_reads
+         SELECT detail FROM events WHERE kind='attempt.reserved'
+         AND detail NOT IN (SELECT attempt FROM forge_tracked_attempts);
+         COMMIT;
+         -- Only for this connection: an older release must not track.
+         CREATE TEMP TRIGGER IF NOT EXISTS forge_track_attempt AFTER INSERT ON main.events
+         WHEN NEW.kind='attempt.reserved' BEGIN
+             INSERT OR IGNORE INTO forge_tracked_attempts VALUES (NEW.detail);
+         END;",
+    )
+    .map_err(board_io)
 }
 
 fn forge_reads(db: &Connection, card: &str) -> Result<HashSet<String>, BoardError> {
     db.prepare(
-        "SELECT r.attempt FROM forge_text_reads r JOIN attempts a ON a.id=r.attempt
-         WHERE a.card_id=?1",
+        "SELECT attempt FROM forge_text_reads WHERE attempt IN
+         (SELECT detail FROM events WHERE card_id=?1 AND kind='attempt.reserved')",
     )
     .map_err(board_io)?
     .query_map([card], |row| row.get(0))
@@ -583,10 +582,11 @@ impl Board {
     pub(crate) fn sent_forge_text(&self, attempt: &str) -> Result<bool, BoardError> {
         self.lock()?
             .query_row(
+                // A tracked attempt has a record only when its goal held
+                // forge text. Others count as read without one.
                 "SELECT EXISTS(SELECT 1 FROM forge_text_reads r
-                 JOIN attempts a ON a.id=r.attempt
-                 JOIN events e ON e.card_id=a.card_id
-                 WHERE r.attempt=?1 AND e.kind IN ('forge.feed_rework','forge.wait_resolved'))",
+                 JOIN forge_tracked_attempts t ON t.attempt=r.attempt
+                 WHERE r.attempt=?1)",
                 [attempt],
                 |row| row.get(0),
             )

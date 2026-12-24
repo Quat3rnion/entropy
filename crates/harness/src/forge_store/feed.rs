@@ -33,44 +33,42 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS forge_activity_card ON forge_activity(card, at);
          CREATE INDEX IF NOT EXISTS forge_activity_pending ON forge_activity(at) WHERE pending;",
     )
-    .map_err(err)?;
-    backfill_access(conn)
+    .map_err(err)
 }
 
-/// Older releases removed the access record when they handed an event over.
-/// Its text can still wait for a model, so add the record one time. The
-/// review of handed over text removes the records that nothing waits for.
-fn backfill_access(conn: &Connection) -> Result<()> {
-    let tx = conn.unchecked_transaction().map_err(err)?;
-    let done: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='forge_access_backfill')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(err)?;
-    if done {
-        return Ok(());
-    }
-    let rows: Vec<String> = tx
-        .prepare(
-            "SELECT payload FROM forge_activity WHERE NOT pending
-             AND id NOT IN (SELECT event FROM forge_access)",
-        )
+/// One row that cannot be read must not stop the others.
+fn parsed(id: &str, payload: &str) -> Option<Activity> {
+    serde_json::from_str(payload)
+        .map_err(|error| eprintln!("Skipped the damaged forge event {id}: {error}"))
+        .ok()
+}
+
+/// The card, project and event of each row of `sql`, which selects the card,
+/// project, id and payload.
+fn activity_rows(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<(String, String, Activity)>> {
+    let mut stmt = conn.prepare(sql).map_err(err)?;
+    let rows = stmt
+        .query_map(params, |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
         .map_err(err)?
-        .query_map([], |r| r.get(0))
-        .map_err(err)?
-        .collect::<rusqlite::Result<_>>()
+        .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(err)?;
-    for payload in rows {
-        let event: Activity = serde_json::from_str(&payload).map_err(err)?;
-        if !event.not_on_allowlist {
-            save_access(&tx, &event.id, &Access::unrecorded(&event))?;
-        }
-    }
-    tx.execute_batch("CREATE TABLE forge_access_backfill (done INTEGER)")
-        .map_err(err)?;
-    tx.commit().map_err(err)
+    Ok(rows
+        .into_iter()
+        .filter_map(|(card, project, id, payload)| {
+            parsed(&id, &payload).map(|event| (card, project, event))
+        })
+        .collect())
 }
 
 fn at(seconds: i64) -> rusqlite::Result<DateTime<Utc>> {
@@ -273,18 +271,15 @@ impl ForgeStore {
     }
 
     pub(crate) fn pending_feed(&self) -> Result<Vec<(String, Activity)>> {
-        let db = self.lock()?;
-        let mut stmt = db
-            .prepare("SELECT card,payload FROM forge_activity WHERE pending ORDER BY at,rowid")
-            .map_err(err)?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(err)?;
-        rows.map(|row| {
-            let (card, payload) = row.map_err(err)?;
-            Ok((card, serde_json::from_str(&payload).map_err(err)?))
-        })
-        .collect()
+        let rows = activity_rows(
+            &*self.lock()?,
+            "SELECT card,project,id,payload FROM forge_activity WHERE pending ORDER BY at,rowid",
+            [],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|(card, _, event)| (card, event))
+            .collect())
     }
 
     pub(crate) fn has_feed_event(&self, id: &str) -> Result<bool> {
@@ -307,49 +302,36 @@ impl ForgeStore {
 
     /// The card, project and row of one event.
     pub(crate) fn feed_event(&self, id: &str) -> Result<Option<(String, String, Activity)>> {
-        self.lock()?
-            .query_row(
-                "SELECT card,project,payload FROM forge_activity WHERE id=?1",
-                [id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(err)?
-            .map(|(card, project, payload)| {
-                Ok((card, project, serde_json::from_str(&payload).map_err(err)?))
-            })
-            .transpose()
+        Ok(activity_rows(
+            &*self.lock()?,
+            "SELECT card,project,id,payload FROM forge_activity WHERE id=?1",
+            [id],
+        )?
+        .pop())
     }
 
     /// Delivered events whose text can still wait for a model.
     pub(crate) fn handed_over_feed(&self) -> Result<Vec<(String, String, Activity)>> {
-        let db = self.lock()?;
-        let mut stmt = db
-            .prepare(
-                "SELECT a.card,a.project,a.payload FROM forge_access x
-                 JOIN forge_activity a ON a.id=x.event WHERE NOT a.pending",
-            )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(err)?;
-        rows.map(|row| {
-            let (card, project, payload) = row.map_err(err)?;
-            Ok((card, project, serde_json::from_str(&payload).map_err(err)?))
-        })
-        .collect()
+        activity_rows(
+            &*self.lock()?,
+            "SELECT a.card,a.project,a.id,a.payload FROM forge_access x
+             JOIN forge_activity a ON a.id=x.event WHERE NOT a.pending",
+            [],
+        )
+    }
+
+    /// Delivered events without an access record.
+    pub(crate) fn unrecorded_feed(&self) -> Result<Vec<(String, String, Activity)>> {
+        activity_rows(
+            &*self.lock()?,
+            "SELECT card,project,id,payload FROM forge_activity WHERE NOT pending
+             AND id NOT IN (SELECT event FROM forge_access) ORDER BY card",
+            [],
+        )
+    }
+
+    pub(crate) fn add_feed_access(&self, event: &str, access: &Access) -> Result<()> {
+        save_access(&*self.lock()?, event, access)
     }
 
     pub(crate) fn forget_feed_access(&self, event: &str) -> Result<()> {
@@ -413,21 +395,29 @@ impl ForgeStore {
         let db = self.lock()?;
         let mut stmt = db
             .prepare(
-                "SELECT payload,read FROM forge_activity WHERE card=?1 ORDER BY at DESC,rowid DESC",
+                "SELECT id,payload,read FROM forge_activity WHERE card=?1 ORDER BY at DESC,rowid DESC",
             )
             .map_err(err)?;
         let rows = stmt
             .query_map([card], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
             })
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(err)?;
-        rows.map(|row| {
-            let (payload, read) = row.map_err(err)?;
-            let mut event: Activity = serde_json::from_str(&payload).map_err(err)?;
-            event.read = read;
-            Ok(event)
-        })
-        .collect()
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, payload, read)| {
+                parsed(&id, &payload).map(|mut event| {
+                    event.read = read;
+                    event
+                })
+            })
+            .collect())
     }
 
     pub(crate) fn feed_unread(&self, card: &str) -> Result<u32> {

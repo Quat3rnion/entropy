@@ -140,6 +140,10 @@ pub(crate) struct Access {
     /// author. A confirmed person does not undo a refusal.
     #[serde(default)]
     allowed: bool,
+    /// Text that an older release handed over. It can still reach a model
+    /// that reads it, and it never moves a card.
+    #[serde(default)]
+    legacy: bool,
 }
 
 impl Access {
@@ -166,6 +170,7 @@ impl Access {
             next_at: DateTime::UNIX_EPOCH,
             unreadable: false,
             allowed: true,
+            legacy: true,
         }
     }
 }
@@ -252,6 +257,35 @@ impl ForgeGate {
         self.store.refuse_feed_event(event)
     }
 
+    /// Whether this kept rework text can reach a model now. A refusal is
+    /// recorded. The caller holds the turn.
+    pub(crate) fn admit_rework(&self, card: &str, quoted: &str) -> Result<Handover, String> {
+        let mut matches = Vec::new();
+        for event in self.store.feed_activity(card)? {
+            if event.untrusted_quote() != quoted {
+                continue;
+            }
+            let Some((_, project, event)) = self.store.feed_event(&event.id)? else {
+                continue;
+            };
+            let verdict = self.verdict(&project, &event)?;
+            if verdict == Verdict::Allowed {
+                return Ok(Handover::Read);
+            }
+            matches.push((verdict, event));
+        }
+        if matches
+            .iter()
+            .any(|(verdict, _)| *verdict == Verdict::Unknown)
+        {
+            return Ok(Handover::Wait);
+        }
+        for (_, mut event) in matches {
+            self.refuse(card, &mut event)?;
+        }
+        Ok(Handover::Refused)
+    }
+
     /// Whether a queued entry can reach a model now. A refusal is recorded.
     /// The caller holds the turn.
     pub(crate) fn admit(&self, event: &str) -> Result<Handover, String> {
@@ -275,6 +309,34 @@ fn asks_rework(event: &Activity) -> bool {
         && event.kind.outcome().is_some_and(|outcome| {
             card_change(CardContext::Activity, &outcome) == CardChange::Rework
         })
+}
+
+/// Whether someone set the state of the card after `since`. An entry that was
+/// queued before does not move the card then.
+fn moved_by_a_person(events: &[crate::board::Event], since: DateTime<Utc>) -> bool {
+    events.iter().any(|event| {
+        event.at >= since
+            && matches!(
+                event.kind.as_str(),
+                "card.done"
+                    | "card.moved"
+                    | "card.ready"
+                    | "card.paused"
+                    | "card.canceled"
+                    | "card.archived"
+                    | "card.resumed"
+                    | "card.unblocked"
+                    | "card.reopened"
+                    | "card.updated"
+                    | "card.specified"
+                    | "review.approved"
+                    | "review.publish_requested"
+                    | "review.reopened"
+                    | "review.changes_requested"
+                    | "plan.approved"
+                    | "plan.rejected"
+            )
+    })
 }
 
 /// Whether a later run gave the text that was kept before these events to a
@@ -652,6 +714,7 @@ impl Controller {
                     let access = Access {
                         unreadable: !trusted && notice == Some(DENIED_NOTICE),
                         allowed,
+                        legacy: false,
                         write: event.write_access,
                         tries: 0,
                         next_at: now
@@ -789,6 +852,7 @@ impl Controller {
             next_at: now,
             unreadable: false,
             allowed: false,
+            legacy: false,
         });
         let present = self.forge.feed_settings(project)?;
         // With the feed off nothing guides a run, and nothing is asked.
@@ -925,22 +989,27 @@ impl Controller {
             .and_then(|reader| reader.write_access(item, subject))
     }
 
-    /// The session that holds this event unread.
-    fn unread_forge_entry(&self, card: &str, event: &str) -> Result<Option<String>, String> {
+    /// The session that holds this event unread, and when it was queued.
+    fn unread_forge_entry(
+        &self,
+        card: &str,
+        event: &str,
+    ) -> Result<Option<(String, DateTime<Utc>)>, String> {
         let id = format!("forge-{event}");
         for session in self
             .sessions
             .card_sessions(card)
             .map_err(|err| err.to_string())?
         {
-            if self
+            let entries = self
                 .sessions
                 .injections(&session)
-                .map_err(|err| err.to_string())?
+                .map_err(|err| err.to_string())?;
+            let entry = entries
                 .iter()
-                .any(|entry| entry.id == id && entry.state == InjectionState::Pending)
-            {
-                return Ok(Some(session));
+                .find(|entry| entry.id == id && entry.state == InjectionState::Pending);
+            if let Some(entry) = entry {
+                return Ok(Some((session, entry.created_at)));
             }
         }
         Ok(None)
@@ -986,6 +1055,65 @@ impl Controller {
         self.forge.forget_feed_access(&event.id)
     }
 
+    /// Take back an entry of an older release. One notification for a card
+    /// covers all of them.
+    fn close_legacy(&self, card: &str, event: &str) -> Result<(), String> {
+        self.notifications.forge_event(
+            &format!("legacy:{card}:{}", Utc::now().date_naive()),
+            card,
+            "Forge: old text was not read",
+            "An earlier release queued forge text that no run read. Entropy took it back and did not move the card. See the card activity.",
+        )?;
+        self.forge.forget_feed_access(event)
+    }
+
+    /// Add the access record of each event of an older release whose text
+    /// still waits: a queued entry or text for the next run. This release
+    /// never leaves waiting text without a record, so each start can do it.
+    pub(crate) fn restore_forge_handovers(&self) -> Result<(), String> {
+        let mut card = String::new();
+        let mut queued = std::collections::HashSet::new();
+        let mut kept = Vec::new();
+        for (event_card, _, event) in self.forge.unrecorded_feed()? {
+            if event.not_on_allowlist {
+                continue;
+            }
+            if event_card != card {
+                card = event_card;
+                queued.clear();
+                for session in self
+                    .sessions
+                    .card_sessions(&card)
+                    .map_err(|err| err.to_string())?
+                {
+                    let entries = self
+                        .sessions
+                        .injections(&session)
+                        .map_err(|err| err.to_string())?;
+                    queued.extend(
+                        entries
+                            .into_iter()
+                            .filter(|entry| entry.state == InjectionState::Pending)
+                            .map(|entry| entry.id),
+                    );
+                }
+                let events = self.board.events(&card).map_err(|err| err.to_string())?;
+                let read = self
+                    .board
+                    .forge_text_reads(&card)
+                    .map_err(|err| err.to_string())?;
+                kept = crate::forge_wait::kept_forge_text(&events, &read, None).reviews;
+            }
+            if queued.contains(&format!("forge-{}", event.id))
+                || kept.contains(&event.untrusted_quote())
+            {
+                self.forge
+                    .add_feed_access(&event.id, &Access::unrecorded(&event))?;
+            }
+        }
+        Ok(())
+    }
+
     /// A queued entry whose session ended. Review text goes to the next run
     /// of the card when the card permits it.
     fn close_unread_entry(
@@ -999,9 +1127,10 @@ impl Controller {
         let Some((_, project, mut event)) = self.forge.feed_event(id)? else {
             return Ok(());
         };
-        if self.unread_forge_entry(&card.id, id)?.as_deref() != Some(session) {
-            return Ok(());
-        }
+        let queued_at = match self.unread_forge_entry(&card.id, id)? {
+            Some((held, at)) if held == session => at,
+            _ => return Ok(()),
+        };
         let take_back = || {
             self.sessions
                 .take_back(session, &format!("forge-{id}"))
@@ -1012,7 +1141,18 @@ impl Controller {
             take_back()?;
             return gate.refuse(&card.id, &mut event);
         }
-        if asks_rework(&event) {
+        // A card that waits for work only gets the text. A move of another
+        // card must not undo what a person did after the entry was queued,
+        // and a card that is Done was finished after it.
+        let may_move = match card.status {
+            CardStatus::Ready | CardStatus::Todo => true,
+            CardStatus::Review | CardStatus::Draft => {
+                let events = self.board.events(&card.id).map_err(|err| err.to_string())?;
+                !moved_by_a_person(&events, queued_at)
+            }
+            _ => false,
+        };
+        if may_move && asks_rework(&event) {
             if verdict == Verdict::Allowed {
                 let quoted = event.untrusted_quote();
                 if self
@@ -1022,14 +1162,7 @@ impl Controller {
                 {
                     return take_back();
                 }
-            } else if matches!(
-                card.status,
-                CardStatus::Draft
-                    | CardStatus::Todo
-                    | CardStatus::Ready
-                    | CardStatus::Review
-                    | CardStatus::Done
-            ) {
+            } else {
                 // The next run can get it after the answer.
                 return Ok(());
             }
@@ -1056,9 +1189,23 @@ impl Controller {
                 Err(err) => return Err(err.to_string()),
             };
             let queued = self.unread_forge_entry(&card_id, &event.id)?;
-            if let Some(session) = &queued {
+            let legacy = self
+                .forge
+                .feed_access(&event.id)?
+                .is_some_and(|access| access.legacy);
+            if let Some((session, _)) = &queued {
                 // While the card runs, its attempt can still be closing.
                 if card.status != CardStatus::Running && !self.session_reads(&card, session)? {
+                    if legacy {
+                        let _turn = gate.hold();
+                        if self.unread_forge_entry(&card_id, &event.id)?.is_some() {
+                            self.sessions
+                                .take_back(session, &format!("forge-{}", event.id))
+                                .map_err(|err| err.to_string())?;
+                            self.close_legacy(&card_id, &event.id)?;
+                        }
+                        continue;
+                    }
                     if ask {
                         self.refresh_forge_access(&card_id, &project, &event, now, gate)?;
                     }
@@ -1090,7 +1237,11 @@ impl Controller {
                     card.status,
                     CardStatus::Done | CardStatus::Canceled | CardStatus::Archived
                 ) {
-                    self.close_unread(&card_id, &event)?;
+                    if legacy {
+                        self.close_legacy(&card_id, &event.id)?;
+                    } else {
+                        self.close_unread(&card_id, &event)?;
+                    }
                     continue;
                 }
             }
@@ -1112,7 +1263,7 @@ impl Controller {
             if event.not_on_allowlist || gate.verdict(&project, &event)? != Verdict::Refused {
                 continue;
             }
-            if let Some(session) = &queued {
+            if let Some((session, _)) = &queued {
                 self.sessions
                     .take_back(session, &format!("forge-{}", event.id))
                     .map_err(|err| err.to_string())?;
@@ -1218,30 +1369,7 @@ impl Controller {
             return Ok(Handover::Refused);
         };
         let _turn = gate.hold();
-        let mut matches = Vec::new();
-        for event in self.forge.feed_activity(card)? {
-            if event.untrusted_quote() != quoted {
-                continue;
-            }
-            let Some((_, project, event)) = self.forge.feed_event(&event.id)? else {
-                continue;
-            };
-            let verdict = gate.verdict(&project, &event)?;
-            if verdict == Verdict::Allowed {
-                return Ok(Handover::Read);
-            }
-            matches.push((verdict, event));
-        }
-        if matches
-            .iter()
-            .any(|(verdict, _)| *verdict == Verdict::Unknown)
-        {
-            return Ok(Handover::Wait);
-        }
-        for (_, mut event) in matches {
-            gate.refuse(card, &mut event)?;
-        }
-        Ok(Handover::Refused)
+        gate.admit_rework(card, quoted)
     }
 
     /// Tell the owner one time a day that a card waits for the forge.
@@ -1367,4 +1495,39 @@ pub(crate) fn activity_for_card(
 ) -> Result<Vec<Activity>, String> {
     board.card(card).map_err(|err| err.to_string())?;
     store.feed_activity(card)
+}
+
+#[cfg(test)]
+mod queue_turn_tests {
+    use super::*;
+    use crate::sessions::InjectionKind;
+
+    #[test]
+    fn a_queue_change_waits_for_a_handover() {
+        let dir = Controller::scratch("forge-turn");
+        let controller = Controller::open_fixture(&dir, 2).unwrap();
+        let project = controller.board.create_project("turn").unwrap().id;
+        let sessions = &controller.sessions;
+        let session = sessions.create("agent", &project, "goal").unwrap().id;
+        let entry = sessions
+            .inject(&session, InjectionKind::Queue, "text")
+            .unwrap();
+        let turn = sessions.forge_gate().unwrap().hold();
+        std::thread::scope(|scope| {
+            let (done, finished) = std::sync::mpsc::channel();
+            let (session, entry) = (&session, &entry.id);
+            scope.spawn(move || {
+                sessions
+                    .update_queue(session, entry, None, None, true)
+                    .unwrap();
+                done.send(()).unwrap();
+            });
+            let wait = std::time::Duration::from_millis(300);
+            assert!(finished.recv_timeout(wait).is_err());
+            drop(turn);
+            finished.recv_timeout(wait * 200).unwrap();
+        });
+        drop(controller);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

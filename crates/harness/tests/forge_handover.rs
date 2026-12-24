@@ -314,6 +314,15 @@ impl Fixture {
         self.api = Some(open(&self.dir, self.mock.clone()));
     }
 
+    /// Change the stores while no controller runs, as an older release does.
+    fn offline(&mut self, database: &str, statement: &str) {
+        self.api = None;
+        let db = rusqlite::Connection::open(self.dir.join(database)).unwrap();
+        db.execute_batch(statement).unwrap();
+        drop(db);
+        self.api = Some(open(&self.dir, self.mock.clone()));
+    }
+
     fn done(mut self) {
         self.api = None;
         std::fs::remove_dir_all(&self.dir).unwrap();
@@ -565,7 +574,7 @@ fn feedback_stays_until_a_model_reads_it() {
     assert!(!goal.contains("Feedback r1"), "{goal}");
     f.api = None;
     let db = rusqlite::Connection::open(f.dir.join("board.db")).unwrap();
-    db.execute_batch("DROP TABLE IF EXISTS forge_text_reads")
+    db.execute_batch("DROP TABLE forge_text_reads; DROP TABLE forge_tracked_attempts;")
         .unwrap();
     drop(db);
     f.api = Some(open(&f.dir, f.mock.clone()));
@@ -716,6 +725,176 @@ for line in sys.stdin:
         let goal = f.goal_with_new_feedback(&card, "r2", 30);
         assert!(goal.contains("> Feedback r2"), "{dies}: {goal}");
         assert_eq!(goal.contains("> Feedback r1"), kept, "{dies}: {goal}");
+        f.done();
+    }
+}
+
+#[test]
+fn an_entry_that_an_older_release_left_moves_no_card() {
+    let mut f = Fixture::new();
+    let (done, first) = f.running_card(1);
+    let (review, second) = f.running_card(2);
+    f.feedback(EventKind::ChangesRequested);
+    f.push(
+        "k1",
+        EventKind::CheckFailed,
+        "https://github.com/example/project/pull/1#k1",
+    );
+    // One sweep queues both events of both cards. No later sweep runs before
+    // the upgrade.
+    f.sweep(0);
+    for session in [&first, &second] {
+        assert_eq!(f.states(session).len(), 2);
+        f.c()
+            .sessions
+            .set_status(session, SessionStatus::Failed)
+            .unwrap();
+    }
+    let board = &f.c().board;
+    board.request_review(&done).unwrap();
+    board.mark_done(&done).unwrap();
+    board.request_review(&review).unwrap();
+    f.upgrade();
+    f.sweep(6);
+    f.sweep(12);
+    assert_eq!(f.status(&done), CardStatus::Done);
+    assert_eq!(f.status(&review), CardStatus::Review);
+    for session in [&first, &second] {
+        assert_eq!(
+            f.states(session),
+            [InjectionState::Rejected, InjectionState::Rejected]
+        );
+    }
+    // One notification for each card.
+    assert_eq!(f.notes().len(), 2, "{:?}", f.notes());
+    f.done();
+}
+
+#[test]
+fn text_of_an_ended_session_does_not_undo_a_later_done() {
+    let f = Fixture::new();
+    let (card, session) = f.running_card(1);
+    f.feedback(EventKind::ChangesRequested);
+    f.sweep(0);
+    f.c()
+        .sessions
+        .set_status(&session, SessionStatus::Failed)
+        .unwrap();
+    f.c().board.request_review(&card).unwrap();
+    f.c().board.mark_done(&card).unwrap();
+    f.sweep(3);
+    assert_eq!(f.status(&card), CardStatus::Done);
+    assert_eq!(f.states(&session), [InjectionState::Rejected]);
+    assert_eq!(f.notes().len(), 1);
+    f.done();
+}
+
+#[test]
+fn an_entry_of_a_second_upgrade_is_asked_for_again() {
+    let mut f = Fixture::new();
+    f.upgrade();
+    let (_, session) = f.running_card(1);
+    f.feedback(EventKind::Comment);
+    f.sweep(0);
+    // The older release delivered it again without an access record.
+    f.offline("forge.db", "DELETE FROM forge_access;");
+    f.sweep(3);
+    assert!(f.take(&session).is_some(), "{:?}", f.states(&session));
+    f.done();
+}
+
+#[test]
+fn a_run_of_an_older_release_took_the_feedback() {
+    let mut f = Fixture::new();
+    let card = f.done_card(1);
+    f.feedback(EventKind::ChangesRequested);
+    f.sweep(0);
+    f.offline(
+        "board.db",
+        &format!(
+            "INSERT INTO events (at,card_id,kind,detail)
+             VALUES ('2026-01-01T00:00:00Z','{card}','attempt.reserved','attempt-older');"
+        ),
+    );
+    let goal = f.goal_with_new_feedback(&card, "r2", 30);
+    assert!(!goal.contains("Feedback r1"), "{goal}");
+    f.done();
+}
+
+#[test]
+fn a_damaged_record_does_not_stop_the_start() {
+    let mut f = Fixture::new();
+    let (_, session) = f.running_card(1);
+    f.feedback(EventKind::Comment);
+    f.sweep(0);
+    f.offline(
+        "forge.db",
+        "DELETE FROM forge_access; DROP TABLE IF EXISTS forge_access_backfill;
+         INSERT INTO forge_activity (id,card,project,at,payload,pending)
+         SELECT 'bad-delivered',card,project,at,'{',0 FROM forge_activity LIMIT 1;
+         INSERT INTO forge_activity (id,card,project,at,payload,pending)
+         SELECT 'bad-pending',card,project,at,'{',1 FROM forge_activity LIMIT 1;",
+    );
+    f.sweep(3);
+    assert!(f.take(&session).is_some());
+    f.done();
+}
+
+#[test]
+fn a_change_after_the_goal_is_built_stops_the_send() {
+    for outage in [false, true] {
+        let f = Fixture::new();
+        let card = f.done_card(1);
+        f.feedback(EventKind::ChangesRequested);
+        f.sweep(0);
+        let goals = Arc::new(Mutex::new(Vec::new()));
+        let capture = goals.clone();
+        let controller = f.c().clone();
+        let mock = f.mock.clone();
+        let path = format!("/api/projects/{}/forge/activity", f.project);
+        let outcome = run_card(
+            f.c(),
+            &card,
+            &CardRunPolicy {
+                router_builder: Some(Box::new(move || {
+                    // The goal exists, and no request was sent.
+                    if outage {
+                        mock.0.lock().unwrap().answer = Answer::Down;
+                        controller
+                            .sweep_forge_feed(Utc::now() + TimeDelta::minutes(6))
+                            .unwrap();
+                    } else {
+                        let body = json!({"enabled":false,"interval_seconds":60,
+                            "mode":"collaborators","people":[]});
+                        let (status, reply) = Api::new(controller.clone()).handle_with_auth(
+                            "PUT",
+                            &path,
+                            &body.to_string(),
+                            None,
+                        );
+                        assert_eq!(status, 200, "{reply}");
+                    }
+                    let model = ScriptedModel::new(vec![ModelResponse::Text("ok".into())]);
+                    InferenceRouter::new(vec![Box::new(Recorder(model, capture.clone()))])
+                })),
+                ..CardRunPolicy::default()
+            },
+        )
+        .unwrap();
+        assert!(goals.lock().unwrap().is_empty(), "the text was sent");
+        let attempts = f.c().board.attempts(&card).unwrap();
+        assert!(attempts.iter().all(|a| a.finished_at.is_some()));
+        if outage {
+            assert_eq!(outcome.status, "waiting_for_admission");
+            assert_eq!(f.status(&card), CardStatus::Ready);
+            f.answer(Answer::Writer);
+            f.sweep(9);
+            let (_, goals) = f.run(&card);
+            assert!(goals[0].contains("> Feedback r1"), "{goals:?}");
+        } else {
+            assert_eq!(outcome.status, "blocked", "{:?}", outcome.error);
+            assert_eq!(f.status(&card), CardStatus::Blocked);
+        }
         f.done();
     }
 }

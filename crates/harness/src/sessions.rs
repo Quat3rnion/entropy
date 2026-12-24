@@ -308,6 +308,10 @@ impl SessionRegistry {
         self.forge_gate.get().map(Arc::as_ref)
     }
 
+    pub(crate) fn shared_forge_gate(&self) -> Option<Arc<crate::forge_feed::ForgeGate>> {
+        self.forge_gate.get().cloned()
+    }
+
     /// Insert once across sessions and restarts, without interrupting a turn.
     pub(crate) fn queue_forge_event(
         &self,

@@ -109,6 +109,11 @@ text:
 - A card run does not start. The card stays Ready, and you get one notification
   a day. A later dispatch tries again.
 
+If the forge never answers, the card waits without an end. Repair the access of
+the token, or change the mode or the people. In `listed` or `anyone` mode no
+access lookup is necessary. If the new settings do not permit the author, the
+text is taken back.
+
 While the controller waits for a forge rate limit, it asks nothing and the last
 answer stays.
 
@@ -127,12 +132,25 @@ external agent, it counts as read when the prompt is sent. If a run stops at an
 unknown point after it sent them, Entropy does not send the request again. You
 get a notification that no run may have read the text.
 
-A session that ended cannot read its queue. Review text goes to the next run of
-the card when the card permits it. For other text, and for a card that is Done,
-Canceled or Archived, you get one notification that no run read it.
+A change of the settings also applies to a run that has its text ready and has
+not sent it. Such a run ends without a model request.
 
-After an upgrade from 0.5.2, text that still waits is checked in the same way.
-In `collaborators` mode, the controller asks the forge again first.
+A session that ended cannot read its queue. Review text goes to the next run of
+the card: a card that is Ready or Todo gets it, and a card in Review or Draft
+returns to work if you did not change its state after the text was queued. A
+card that is Done does not move. For all other text, and for a card that is
+Canceled or Archived, you get a notification that no run read it.
+
+### First start after an upgrade
+
+After an upgrade from 0.5.2, also after a return to 0.5.2 and a second upgrade,
+the controller finds the forge text that still waits.
+
+- A run that can still read it gets it. In `collaborators` mode, the controller
+  asks the forge again first.
+- Text in the queue of a session that ended is taken back. It never moves a
+  card. You get one notification a day for each card.
+- Text that an earlier run of the card used is not repeated.
 
 ### Workflow runs
 
