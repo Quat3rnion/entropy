@@ -283,14 +283,16 @@ module.exports = suite('record-conflicts', [
   ...[
     ['price override', () => {}, async ({scope}) => { await scope.locator('input[data-price=output]').fill('9'); }, st => { st.row = {...st.row, input: 0, output: 0, free: true}; },
       b => assert.deepEqual([b.free ?? false, b.input, b.output], [false, 1, 9])],
+    ['price override', () => {}, async ({scope}) => { await scope.locator('[data-price-free]').check(); }, st => { st.row = {...st.row, cache_read: 2}; },
+      b => assert.equal(b.free, true), 'price override (edited to free)', /replaces the newer [^.]*Cache read/],
     ['standing goal', () => {}, async ({scope}) => { await scope.getByLabel('Interval in seconds').fill('7200'); }, st => { st.row = {...st.row, schedule: {...st.row.schedule, kind: {type: 'daily', time: '06:00'}}}; },
       b => assert.deepEqual(b.kind, {type: 'interval', seconds: 7200})],
     ['profile', st => Object.assign(st.row, {agent: 'Keeper', auto_assign: true, assignment_rules: ['title:build']}), async ({scope}) => { await scope.getByLabel('Require a specialist for matching cards').check(); }, st => { st.row = {...st.row, auto_assign: false}; },
       b => assert.deepEqual([b.auto_assign, b.assignment_required], [true, true])]
-  ].map(([name, start, edit, other, check]) => ({...spec, name: `${name}: an edited part stays complete when another user changed the rest of it`, viewports: ['desktop'], fn: async t => {
+  ].map(([name, start, edit, other, check, title = name, note = /./]) => ({...spec, name: `${title}: an edited part stays complete when another user changed the rest of it`, viewports: ['desktop'], fn: async t => {
     const f = FORMS.find(x => x.name === name), st = {writes: [], put(r) { st.writes.push(r.request().postDataJSON()); st.row = {...st.row, ...st.writes.at(-1)}; }}; await H.agentAuth(t, 'admin'); await f.mock(t, st); start(st);
     const form = await f.open(t); await form.field.waitFor(); await edit(form); other(st); await form.save.click(); await form.scope.locator('[data-edit-conflict]').waitFor();
-    assert.equal(st.writes.length, 0, 'the first press wrote'); await form.save.click(); for (let i = 0; i < 50 && !st.writes.length; i++) await t.page.waitForTimeout(100);
+    assert.match(await form.scope.locator('[data-edit-conflict]').innerText(), note); assert.equal(st.writes.length, 0, 'the first press wrote'); await form.save.click(); for (let i = 0; i < 50 && !st.writes.length; i++) await t.page.waitForTimeout(100);
     assert.equal(st.writes.length, 1); check(st.writes[0]);
   }}))
 ]);
