@@ -5,3 +5,14 @@ This file lists changes since [v0.5.3](v0.5.3.md). Copy it into the release note
 - **Android:** **Check address** now refuses a controller address that does not serve the operator panel, and the app does not save it. A saved controller without a panel shows **Try again** and **Switch controller** in place of the raw API answer.
 - **Android:** The controller page no longer has an empty area below its tab bar: the app now applies the system insets one time. The address bar and the **Not encrypted** line use less height.
 - **Discovery:** A controller without `ENTROPY_WEB_DIR` no longer advertises itself with mDNS. If a separate proxy serves the panel, enter the address of the proxy. `ENTROPY_MDNS=1` still forces the advertisement.
+
+## Sandbox setting and tool arguments
+
+- The sandbox setting of a project now applies when only other projects have specialist profiles. Before, one specialist in any project made every project run commands in the sandbox without network. Check each project that has `sandbox.mode` `off`: its commands now run as the controller user and can read and write all files of that user, also the controller state. Check also each project with `sandbox.network` `host`, with mode `required` or `best_effort`: while sign-in is off, its sandboxed commands can call the controller API, also for the memory of specialists in other projects.
+- A project with specialist profiles still runs its commands in the sandbox without network, except a General card run in a trusted local worktree. The notice in the command result now says this.
+- On a controller that stores SSH keys, a project with `sandbox.mode` `off` and no specialist profiles now refuses commands, as on a controller without specialists. Set the mode to `required`.
+- Agents of registered ACP clients stay in the sandbox. In a project without specialist profiles they now get the network that the project saves.
+- The project settings API and `settings_show` report `effective_sandbox`.
+- A tool call with an empty optional ID or filter, or with default paging values, is no longer refused. An empty command of `tests` or `diagnostics` now runs the default command.
+- With the sandbox off on Linux, `managed_shell` now keeps the working directory and shell state between commands, and the result says that the command ran on the host as the controller user.
+- `board_update_card` with an empty `acceptance_checks` or `labels` list no longer removes the entries. Use `clear` to remove them.

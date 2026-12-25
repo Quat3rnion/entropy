@@ -15,6 +15,8 @@ also run without the sandbox if isolation is unavailable and the controller
 permits it. **Required** refuses to fall back. When a command runs without
 the sandbox, do not rely on the sandbox's filesystem or network restrictions.
 
+A project with specialist profiles is an exception: its commands run in the sandbox without network, whatever the saved setting is. Only a General card run in a trusted local worktree runs on the host. A project without specialist profiles keeps its saved setting, also when another project has specialists. With the sandbox off, its commands can read and write every file of the controller account, also the controller state. With the host network, also in the sandbox, they can reach services on the host. While sign-in is off, they can call the controller API, also for the memory of specialists in other projects. Check each project with the sandbox off or with the host network.
+
 Keep the controller on a trusted host. Protect its state directory because it can contain credentials, session records, and project data. Set up the first owner on loopback and turn sign-in on in **Control Center → Access**. Check that a signed-out browser asks you to sign in. Only then expose the controller through a trusted HTTPS reverse proxy. Let the proxy send `X-Forwarded-Proto: https`, so that the browser sends the session cookie over HTTPS only.
 
 A new password has at least 12 characters. A session ends after 30 days without use, also for a token that a script uses. After 5 wrong passwords from one address, each new try from that address waits some seconds; no account is locked.

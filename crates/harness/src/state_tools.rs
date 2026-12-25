@@ -339,7 +339,11 @@ pub fn tool_catalog(
     }))
 }
 
-pub fn settings_show(args: &Value, ctx: &ToolContext<'_>) -> Result<ToolResult, ToolError> {
+pub fn settings_show(
+    args: &Value,
+    ctx: &ToolContext<'_>,
+    state_dir: Option<&std::path::Path>,
+) -> Result<ToolResult, ToolError> {
     no_args(args, "settings_show")?;
     let project_id = project(ctx)?;
     let board = ctx
@@ -359,7 +363,14 @@ pub fn settings_show(args: &Value, ctx: &ToolContext<'_>) -> Result<ToolResult, 
             value[field] = Value::Null;
         }
     }
-    ok(json!({"settings": value}))
+    let effective = crate::sandbox::Sandbox {
+        settings,
+        state_dir: state_dir.map(Into::into),
+        project: Some(project_id.to_string()),
+        ..Default::default()
+    }
+    .effective();
+    ok(json!({"settings": value, "effective_sandbox": effective}))
 }
 
 fn profile_row(profile: &crate::profiles::Profile) -> Value {

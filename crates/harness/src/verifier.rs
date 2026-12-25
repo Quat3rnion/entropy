@@ -70,7 +70,7 @@ pub(crate) fn card_verifier(mut sandbox: Sandbox, project_mode: crate::sandbox::
         && sandbox.settings.verification_command()
             == crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK
         && sandbox.trusted_checkout.is_some()
-        && sandbox.holds_profile_state()
+        && sandbox.specialist_restricted()
         && sandbox.verification_inputs.as_ref().is_some_and(|inputs| {
             inputs
                 .join("trusted-specialist-verification")
@@ -78,7 +78,7 @@ pub(crate) fn card_verifier(mut sandbox: Sandbox, project_mode: crate::sandbox::
                 .is_ok_and(|m| m.is_file())
         })
     {
-        // Profile state forces Required everywhere except a trusted link.
+        // Specialist profiles force Required everywhere except a trusted link.
         sandbox.settings.sandbox.mode = project_mode;
     }
     sandbox

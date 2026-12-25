@@ -704,16 +704,40 @@ impl ProjectSettings {
         self.offline || self.local_only
     }
 
-    pub(crate) fn isolated_network_notice(&self, holds_profile_state: bool) -> &'static str {
-        match (self.offline, self.local_only, holds_profile_state) {
+    pub(crate) fn isolated_network_notice(&self, restriction: Option<Restriction>) -> &'static str {
+        match (self.offline, self.local_only, restriction) {
             (true, true, _) => "none (offline and local-only); host loopback is not reachable",
             (true, false, _) => "none (offline); host loopback is not reachable",
             (false, true, _) => "none (local-only); host loopback is not reachable",
-            (false, false, true) => "none (profile state); host loopback is not reachable",
-            (false, false, false) => "none; host loopback is not reachable",
+            (false, false, Some(Restriction::Specialists)) => "none; host loopback is not reachable. This project has specialist profiles, so commands always run in the sandbox without network. An operator can do network work in a project without specialists",
+            (false, false, Some(Restriction::Unverified)) => "none; host loopback is not reachable. The controller cannot check the specialist profiles of this project, so commands run in the sandbox without network",
+            (false, false, None) => "none; host loopback is not reachable",
         }
     }
 }
+
+/// The sandbox that commands of a project get.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct EffectiveSandbox {
+    pub mode: Mode,
+    pub network: Network,
+    /// Why this differs from the saved setting.
+    pub reason: Option<&'static str>,
+    pub note: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Restriction {
+    Specialists,
+    /// The project is unknown or the profile store cannot be read.
+    Unverified,
+}
+
+#[cfg(windows)]
+const WSL_NOTICE: &str = "unconfined; network isolation is not enforced. This command ran without the sandbox in the WSL distribution, with network access. It can change real systems";
+
+/// What the model reads after a command that ran without the sandbox.
+pub(crate) const HOST_NOTICE: &str = "unconfined; network isolation is not enforced. This command ran on the host as the controller user, with network access. It can change real systems";
 
 #[derive(Clone, Default)]
 pub(crate) struct Sandbox {
@@ -725,6 +749,9 @@ pub(crate) struct Sandbox {
     pub acp_home_session: Option<String>,
     pub settings: ProjectSettings,
     pub state_dir: Option<PathBuf>,
+    /// The project of the run. With controller state and no project, the
+    /// specialist restriction applies.
+    pub project: Option<String>,
     pub read_only: bool,
     pub environment: Option<crate::environments::Runtime>,
     pub resources: Option<crate::resource_guard::Scope>,
@@ -1191,7 +1218,7 @@ pub(crate) fn reserved_env(name: &str) -> bool {
 /// the writable and readable mounts, and the environment allowlist. Two
 /// confined plans describe the same confinement only when all of them are
 /// equal, so a cached process may be reused only while the host still
-/// produces the same plan: SSH keys, eligible host roots, profile state and
+/// produces the same plan: SSH keys, eligible host roots, specialists and
 /// other host state can change after the process started.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfinedPlan {
@@ -1444,14 +1471,100 @@ impl Sandbox {
         Ok(sandbox)
     }
 
-    pub(crate) fn holds_profile_state(&self) -> bool {
-        self.state_dir
-            .as_ref()
-            .is_some_and(|state| state.join("profile-memory").is_dir())
+    /// Why commands must run confined and without network: the project of
+    /// this run has specialist profiles, whose memory is in the controller
+    /// state, or the controller cannot tell. Read on each call, so a new
+    /// specialist applies to the next command.
+    pub(crate) fn restriction(&self) -> Option<Restriction> {
+        let state = self.state_dir.as_ref()?;
+        // The controller makes this directory before the first specialist.
+        if !state.join("profile-memory").is_dir() {
+            return None;
+        }
+        match self
+            .project
+            .as_deref()
+            .map(|project| crate::profiles::project_has_specialists(state, project))
+        {
+            Some(Ok(false)) => None,
+            Some(Ok(true)) => Some(Restriction::Specialists),
+            Some(Err(_)) | None => Some(Restriction::Unverified),
+        }
+    }
+
+    pub(crate) fn specialist_restricted(&self) -> bool {
+        self.restriction().is_some()
+    }
+
+    /// What a command of this project gets, and why it differs from the
+    /// saved setting.
+    pub(crate) fn effective(&self) -> EffectiveSandbox {
+        let saved = &self.settings.sandbox;
+        let mut effective = EffectiveSandbox {
+            mode: saved.mode,
+            network: saved.network,
+            reason: None,
+            note: None,
+        };
+        let off = saved.mode == Mode::Off;
+        let keys = self
+            .state_dir
+            .as_deref()
+            .is_some_and(crate::hosts::has_local_keys);
+        if let Some(restriction) = self.restriction() {
+            effective.mode = Mode::Required;
+            effective.network = Network::None;
+            if saved.mode != Mode::Required || saved.network != Network::None {
+                let (reason, note) = match restriction {
+                    Restriction::Specialists => (
+                        "specialists",
+                        "This project has specialist profiles, so commands always run in the sandbox without network.",
+                    ),
+                    Restriction::Unverified => (
+                        "unverified",
+                        "The controller cannot check the specialist profiles of this project, so commands run in the sandbox without network.",
+                    ),
+                };
+                effective.reason = Some(reason);
+                effective.note = Some(note);
+            }
+        } else if self.settings.network_forbidden() {
+            effective.network = Network::None;
+            if saved.mode == Mode::BestEffort {
+                effective.mode = Mode::Required;
+            }
+            if off || saved.mode == Mode::BestEffort || saved.network != Network::None {
+                effective.reason = Some(if self.settings.offline {
+                    "offline"
+                } else {
+                    "local_only"
+                });
+                effective.note = Some(if off {
+                    "Offline and local-only projects do not run unconfined commands. With sandbox mode off, commands are refused."
+                } else {
+                    "Offline and local-only projects run commands only in the sandbox without network."
+                });
+            }
+        } else if keys && saved.mode != Mode::Required {
+            if !off {
+                effective.mode = Mode::Required;
+            }
+            effective.reason = Some("ssh_keys");
+            effective.note = Some(if off {
+                "The controller holds SSH keys and does not run unconfined commands. With sandbox mode off, commands are refused."
+            } else {
+                "The controller holds SSH keys, so commands run only in the sandbox."
+            });
+        } else if off && saved.network == Network::None {
+            effective.network = Network::Host;
+            effective.reason = Some("unconfined");
+            effective.note = Some("Sandbox mode off does not restrict the network.");
+        }
+        effective
     }
 
     fn mode(&self) -> Mode {
-        if self.holds_profile_state() {
+        if self.specialist_restricted() {
             Mode::Required
         } else {
             self.settings.sandbox.mode
@@ -1460,11 +1573,11 @@ impl Sandbox {
 
     /// Whether a terminal session may back a worker command under this
     /// policy. Only an explicit `Mode::Off` unconfined worker qualifies;
-    /// `Required` and `BestEffort` never do, and profile state always forces
+    /// `Required` and `BestEffort` never do, and specialist profiles force
     /// `Required`. The tool surface and the terminal runner share this one
     /// decision, so neither can weaken the policy or fall back implicitly.
     pub(crate) fn terminal_policy_allows(&self) -> bool {
-        !self.holds_profile_state() && self.mode() == Mode::Off
+        self.mode() == Mode::Off
     }
 
     pub fn assert_root(&self, root: &Path) -> Result<(), String> {
@@ -1872,10 +1985,10 @@ impl Sandbox {
     }
 
     /// The network decision of a WSL run, mirroring the native confined
-    /// builder: profile state and a forbidden network both force isolation.
+    /// builder: specialist profiles and a forbidden network both force isolation.
     #[cfg(windows)]
     fn wsl_network(&self) -> bool {
-        !self.holds_profile_state()
+        !self.specialist_restricted()
             && !self.settings.network_forbidden()
             && self.settings.sandbox.network == Network::Host
     }
@@ -2070,6 +2183,31 @@ impl Sandbox {
         target: &str,
         cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<WorkerOutput, String> {
+        self.run_with_fds(
+            root,
+            program,
+            args,
+            secrets,
+            writable_files,
+            target,
+            cancellation,
+            &[],
+        )
+    }
+
+    /// `host_fds` stay open in a command that runs without the sandbox.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_fds<S: AsRef<OsStr>>(
+        &self,
+        root: &Path,
+        program: &str,
+        args: &[S],
+        secrets: &[(&str, &str)],
+        writable_files: Option<&[PathBuf]>,
+        target: &str,
+        cancellation: Option<&crate::subagents::Cancellation>,
+        host_fds: &[i32],
+    ) -> Result<WorkerOutput, String> {
         let platform = PlatformCapabilities::detect();
         if platform.shell_family() == ShellFamily::Unavailable {
             return Err(PHONE_REFUSAL.into());
@@ -2096,11 +2234,12 @@ impl Sandbox {
                 return Err("Docker workers are unavailable on this platform.".into());
             }
             let mut settings = self.settings.clone();
-            if self.holds_profile_state() {
+            let restriction = self.restriction();
+            if restriction.is_some() {
                 settings.sandbox.network = Network::None;
             }
             let policy = self.worker_policy(&root, &|path| check_mount(&protected, &root, path))?;
-            return environment.run(
+            let mut output = environment.run(
                 &root,
                 program,
                 args,
@@ -2111,7 +2250,11 @@ impl Sandbox {
                 cancellation,
                 permit,
                 &policy,
-            );
+            )?;
+            if restriction.is_some() {
+                output.network_notice = settings.isolated_network_notice(restriction);
+            }
+            return Ok(output);
         }
         // A WSL2 opt-in replaces the native surface entirely (W4). A Docker
         // environment selected for this run stays the more specific choice.
@@ -2134,6 +2277,9 @@ impl Sandbox {
 
         let trusted = writable_files.is_none() && self.trusted_worktree(&root);
         let mode = if trusted { Mode::Off } else { self.mode() };
+        if !host_fds.is_empty() && mode != Mode::Off {
+            return Err("The sandbox setting changed. Run the command again.".into());
+        }
         let reason = if trusted {
             "operator-authorized trusted local worktree".to_string()
         } else if mode == Mode::Off {
@@ -2259,6 +2405,24 @@ impl Sandbox {
         if permit.is_some() {
             supervise_group(&mut command);
         }
+        #[cfg(unix)]
+        if !host_fds.is_empty() {
+            use std::os::unix::process::CommandExt;
+            let fds = host_fds.to_vec();
+            // Clear close-on-exec in the child only.
+            unsafe {
+                command.pre_exec(move || {
+                    for fd in &fds {
+                        if libc::fcntl(*fd, libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = host_fds;
         let (output, interrupted) = command_output(
             command.envs(secrets.iter().copied()),
             cancellation,
@@ -2274,7 +2438,7 @@ impl Sandbox {
             output,
             unconfined: Some(reason),
             interrupted,
-            network_notice: "unconfined; network isolation is not enforced",
+            network_notice: HOST_NOTICE,
         })
     }
 
@@ -2339,7 +2503,7 @@ impl Sandbox {
                 output,
                 unconfined: Some("project sandbox.mode is off".to_string()),
                 interrupted,
-                network_notice: "unconfined; network isolation is not enforced",
+                network_notice: WSL_NOTICE,
             });
         }
         let argv = match crate::wsl::probe(wsl.distro.as_deref()) {
@@ -2401,7 +2565,7 @@ impl Sandbox {
                     output,
                     unconfined: Some(reason),
                     interrupted,
-                    network_notice: "unconfined; network isolation is not enforced",
+                    network_notice: WSL_NOTICE,
                 });
             }
         };
@@ -2420,7 +2584,7 @@ impl Sandbox {
         );
         let (output, interrupted) =
             result.map_err(|err| format!("cannot start WSL worker: {err}"))?;
-        let holds_profile_state = self.holds_profile_state();
+        let restriction = self.restriction();
         let network = self.wsl_network();
         Ok(WorkerOutput {
             output,
@@ -2429,7 +2593,7 @@ impl Sandbox {
             network_notice: if network {
                 "host"
             } else {
-                self.settings.isolated_network_notice(holds_profile_state)
+                self.settings.isolated_network_notice(restriction)
             },
         })
     }
@@ -2560,8 +2724,8 @@ impl Sandbox {
         use std::io::{Seek, Write};
         use std::os::fd::{AsRawFd, FromRawFd};
 
-        let holds_profile_state = self.holds_profile_state();
-        let network = !holds_profile_state
+        let restriction = self.restriction();
+        let network = restriction.is_none()
             && !self.settings.network_forbidden()
             && self.settings.sandbox.network == Network::Host;
         // The summary of the confinement this invocation applies, recorded
@@ -3028,7 +3192,7 @@ impl Sandbox {
                 network_notice: if network {
                     "host"
                 } else {
-                    self.settings.isolated_network_notice(holds_profile_state)
+                    self.settings.isolated_network_notice(restriction)
                 },
             },
             plan,
@@ -3059,8 +3223,8 @@ impl Sandbox {
             .iter()
             .map(|arg| arg.as_ref().to_string_lossy().into_owned())
             .collect();
-        let holds_profile_state = self.holds_profile_state();
-        let network = !holds_profile_state
+        let restriction = self.restriction();
+        let network = restriction.is_none()
             && !self.settings.network_forbidden()
             && self.settings.sandbox.network == Network::Host;
         // The summary of the confinement this invocation applies, recorded
@@ -3270,7 +3434,7 @@ impl Sandbox {
         let network_notice = if network {
             "host"
         } else {
-            self.settings.isolated_network_notice(holds_profile_state)
+            self.settings.isolated_network_notice(restriction)
         };
         let (program, args) = launch
             .split_first()
@@ -4083,6 +4247,43 @@ mod tests {
         let mut sandbox = sandbox_with(WorkspaceMode::TrustedLocal, Mode::Off);
         sandbox.state_dir = Some(state.clone());
         assert!(!sandbox.terminal_policy_allows());
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn the_specialist_restriction_fails_closed() {
+        let state =
+            std::env::temp_dir().join(format!("entropy-specialist-scope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(state.join("profile-memory")).unwrap();
+        let mut sandbox = sandbox_with(WorkspaceMode::TrustedLocal, Mode::Off);
+        sandbox.state_dir = Some(state.clone());
+        sandbox.project = Some("plain".into());
+        assert!(sandbox.specialist_restricted(), "no profile store");
+        std::fs::write(state.join("profiles.db"), "not a database".repeat(100)).unwrap();
+        assert_eq!(
+            sandbox.restriction(),
+            Some(super::Restriction::Unverified),
+            "unreadable profile store"
+        );
+        assert_eq!(sandbox.effective().reason, Some("unverified"));
+        assert!(!sandbox
+            .settings
+            .isolated_network_notice(sandbox.restriction())
+            .contains("has specialist"));
+        std::fs::remove_file(state.join("profiles.db")).unwrap();
+        crate::profiles::ProfileStore::open(&state.join("profiles.db")).unwrap();
+        assert!(!sandbox.specialist_restricted());
+        assert!(sandbox.terminal_policy_allows());
+        sandbox.project = None;
+        assert!(sandbox.specialist_restricted(), "unknown project");
+        assert!(!sandbox.terminal_policy_allows());
+        // A terminal that decided for the host before the change must not
+        // hand its state to a sandboxed command.
+        let root = state.with_extension("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let refused = sandbox.run_with_fds(&root, "true", &[""], &[], None, "target", None, &[2]);
+        assert!(refused.is_err_and(|error| error.contains("setting changed")));
+        std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(state).unwrap();
     }
 

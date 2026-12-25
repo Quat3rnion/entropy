@@ -112,6 +112,7 @@ impl Api {
                 let sandbox = crate::sandbox::Sandbox {
                     settings,
                     state_dir: Some(self.controller.dir.clone()),
+                    project: Some(project_id.to_string()),
                     read_only: true,
                     environment: None,
                     ..Default::default()
@@ -477,7 +478,15 @@ impl Api {
                     Ok(policy) => policy.key(),
                     Err(error) => return bad(&error.to_string()),
                 };
+                let effective_sandbox = crate::sandbox::Sandbox {
+                    settings: settings.clone(),
+                    state_dir: Some(self.controller.dir.clone()),
+                    project: Some(project_id.to_string()),
+                    ..Default::default()
+                }
+                .effective();
                 ok(json!({
+                    "effective_sandbox": effective_sandbox,
                     "project_id": project_id,
                     "policy": policy,
                     "publish_policy": policy,

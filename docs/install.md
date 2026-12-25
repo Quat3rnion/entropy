@@ -273,6 +273,36 @@ controller directly on Linux if nested isolation is not available.
 Do not use `--privileged`, expose the engine socket, or turn off Entropy's
 worker sandbox to work around an outer runtime denial.
 
+### Which sandbox a command gets
+
+The project setting `sandbox` sets the mode and the network of worker
+commands. These rules can restrict it:
+
+- **Specialist profiles.** In a project that has specialist profiles,
+  commands run in the sandbox without network. The one exception is a General
+  card run in a trusted local worktree (see below), which runs on the host. This includes General chats
+  and archived profiles, because their memory stays in the controller state.
+  A project without specialist profiles keeps its saved setting. A new
+  specialist applies from the next command. The controller also restricts a
+  run when it cannot tell its project or cannot read the profile store.
+- **Offline and local-only.** Commands run only in the sandbox without
+  network. With `sandbox.mode` set to `off`, commands are refused.
+- **Stored SSH keys.** The controller does not run unconfined commands. With
+  `sandbox.mode` set to `off`, commands are refused.
+
+In a project without specialist profiles, the saved setting applies.
+`sandbox.mode` `off` runs commands as the controller user. They can read and
+write all files of that user, also the controller state and the memory of
+specialists in other projects. `sandbox.network` `host`, also with mode
+`required` or `best_effort`, lets commands reach services on the host. While
+sign-in is off, they can call the controller API, also for the memory of
+specialists in other projects. Check each project with mode `off` or network
+`host`.
+
+`GET /api/projects/{project}/settings` and the `settings_show` tool report
+`effective_sandbox`: the mode, the network, and a reason when they differ
+from the saved setting.
+
 ## Package a tagged release
 
 For the GitHub mirror and its signing steps, see [Release Entropy on GitHub](release.md).
@@ -574,7 +604,8 @@ shared-tree check. Mixed changes and unknown paths keep the normal checks.
 Use this option only if you trust **all** code, dependencies, and workers
 in the project. Git worktrees separate files, not processes. Commands run
 as the controller user. They can access that user's files, credentials,
-network, and other worktrees, even when the controller has profile memory.
+network, and other worktrees, also when the project has specialist profiles
+and the run uses the General profile.
 The sandbox network setting does not restrict host commands.
 
 Set the project workspace to `trusted_local` and `sandbox.mode` to `off`.

@@ -68,6 +68,7 @@ impl WriteTool {
             }
             Self::Update => {
                 fields["card_id"] = id;
+                fields["clear"] = json!({"type":"array","items":{"type":"string","enum":["acceptance_checks","labels"]},"description":"Remove all entries of these lists. An empty list in the list field changes nothing."});
                 ("Edit fields of a card with no running attempt. Omit fields to keep their values. This does not move the card.", fields, json!(["card_id"]))
             }
             Self::Comment => ("Add a card history comment. In plan mode it is a proposal.", json!({"card_id":id,"text":{"type":"string","maxLength":8192}}), json!(["card_id","text"])),
@@ -193,6 +194,7 @@ impl Command {
                 "priority",
                 "acceptance_checks",
                 "labels",
+                "clear",
             ],
             Comment => &["card_id", "text"],
             Move => &["card_id", "status"],
@@ -217,7 +219,23 @@ impl Command {
             Ok::<String, String>(value.trim().into())
         };
         let edit = || {
-            let edit: Edit = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            let mut edit: Edit = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            // Some providers send every field, so an empty list changes nothing.
+            edit.acceptance_checks.take_if(|items| items.is_empty());
+            edit.labels.take_if(|items| items.is_empty());
+            let clear: Option<Vec<String>> =
+                serde_json::from_value(args["clear"].clone()).map_err(|e| e.to_string())?;
+            for name in clear.unwrap_or_default() {
+                let list = match name.as_str() {
+                    "acceptance_checks" => &mut edit.acceptance_checks,
+                    "labels" => &mut edit.labels,
+                    _ => return Err("clear accepts acceptance_checks and labels".into()),
+                };
+                if list.as_ref().is_some_and(|items| !items.is_empty()) {
+                    return Err(format!("send {name} or clear it, not both"));
+                }
+                *list = Some(Vec::new());
+            }
             edit.validate()?;
             Ok::<Edit, String>(edit)
         };

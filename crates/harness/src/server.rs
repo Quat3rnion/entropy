@@ -1383,6 +1383,7 @@ impl Api {
         Ok(crate::sandbox::Sandbox {
             settings,
             state_dir: Some(self.controller.dir.clone()),
+            project: Some(project.to_string()),
             read_only: false,
             environment: None,
             ..Default::default()

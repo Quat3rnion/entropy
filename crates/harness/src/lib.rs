@@ -227,6 +227,7 @@ mod store_facade;
 pub mod subagents;
 #[cfg(any(target_os = "linux", windows))]
 mod terminal;
+mod tool_args;
 mod tool_call_policy;
 pub mod tool_permissions;
 pub mod tool_text;

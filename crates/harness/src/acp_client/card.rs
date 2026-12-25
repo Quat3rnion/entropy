@@ -179,6 +179,7 @@ pub(crate) fn run_acp_phase(
         settings,
         agent: Some(record.name.clone()),
         state_dir: Some(controller.dir.clone()),
+        project: Some(card.project_id.clone()),
         ..Default::default()
     };
     sandbox.assert_root(checkout)?;

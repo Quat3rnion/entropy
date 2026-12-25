@@ -4252,6 +4252,7 @@ fn run_card_inner(
         environment,
         settings,
         state_dir: Some(controller.dir.clone()),
+        project: Some(card.project_id.clone()),
         read_only: false,
         resources: Some(verify_scope),
         ..Default::default()
@@ -4739,6 +4740,7 @@ fn assemble_children(
         environment,
         settings,
         state_dir: Some(controller.dir.clone()),
+        project: Some(card.project_id.clone()),
         read_only: false,
         resources: Some(
             crate::resource_guard::Scope::new(

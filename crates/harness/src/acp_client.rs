@@ -502,6 +502,7 @@ impl crate::controller::Controller {
             settings,
             agent: Some(record.name.clone()),
             state_dir: Some(self.dir.clone()),
+            project: Some(project.id.clone()),
             ..Default::default()
         };
         sandbox.assert_root(&root)?;
@@ -693,6 +694,7 @@ impl crate::controller::Controller {
             settings,
             agent: Some(record.name.clone()),
             state_dir: Some(self.dir.clone()),
+            project: Some(project.id.clone()),
             acp_home_session: Some(discovery_id.clone()),
             resources: Some(
                 crate::resource_guard::Scope::new(

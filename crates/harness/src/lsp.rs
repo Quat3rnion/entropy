@@ -928,7 +928,7 @@ fn now_ms() -> u64 {
 /// records the confinement the process actually got: `Sandbox::spawn` returns
 /// the plan it used to build the child, so it cannot drift from what the child
 /// runs under, however fast host state moves afterwards (an imported SSH key,
-/// a revoked eligible host root, profile state appearing). Every cache hit
+/// a revoked eligible host root, a new specialist). Every cache hit
 /// re-runs the admission decision and reuses the server only while the
 /// decision still produces the same plan.
 struct CachedServer {
@@ -1072,6 +1072,7 @@ fn spawn_fingerprint(sandbox: &crate::sandbox::Sandbox, executable: &Path) -> St
         "local_only": sandbox.settings.local_only,
         "plan_mode": sandbox.settings.plan_mode,
         "state_dir": state_dir,
+        "project": sandbox.project,
         "read_only": sandbox.read_only,
         "docker": sandbox.environment.is_some(),
         "agent": agent,

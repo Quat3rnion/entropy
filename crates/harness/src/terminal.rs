@@ -28,8 +28,8 @@ const STATE_LIMIT: u64 = 128 * 1024;
 const PROFILE: &str = "builtin source ./.entropy/terminal.sh";
 #[cfg(target_os = "linux")]
 const SHELL: &str = r#"
-__entropy_restore=$1 __entropy_state=$2 __entropy_command=$3
-shift 3
+__entropy_restore=$1 __entropy_state=$2 __entropy_command=$3 __entropy_host=$4
+shift 4
 declare -A __entropy_baseline=()
 while IFS= read -r __entropy_key; do
     __entropy_baseline[$__entropy_key]=${!__entropy_key}
@@ -103,7 +103,7 @@ builtin eval "exec $__entropy_restore<&-"
 if ! __entropy_path_valid "${PATH:-}"; then PATH=$__entropy_original_path __entropy_path_refused=yes; fi
 case "$(builtin pwd -P)/" in
     "$__entropy_root/"*|"$__entropy_home/"*) ;;
-    *) builtin cd -P -- "$__entropy_root" ;;
+    *) [[ $__entropy_host == host ]] || builtin cd -P -- "$__entropy_root" ;;
 esac
 trap '__entropy_finish' EXIT
 builtin eval -- "$__entropy_command"
@@ -114,6 +114,9 @@ struct State {
     cwd: String,
     env: BTreeMap<String, Option<String>>,
     script: String,
+    /// Recorded on the host. State does not move into or out of the sandbox.
+    #[serde(default)]
+    host: bool,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -533,8 +536,15 @@ impl Terminal {
             .map(crate::workstation::Run::before_command)
             .transpose()?;
         let (saved, mut summary) = self.load()?;
+        let host = sandbox.terminal_policy_allows();
+        // Windows state always comes from the host.
+        #[cfg(target_os = "linux")]
+        let saved = saved.filter(|state| state.host == host);
         let mut notice = String::new();
-        let clean = State::default();
+        let clean = State {
+            host,
+            ..State::default()
+        };
         #[cfg(target_os = "linux")]
         let profile = root.join(".entropy/terminal.sh");
         #[cfg(target_os = "linux")]
@@ -554,6 +564,7 @@ impl Terminal {
                 &[],
                 writable,
                 workstation,
+                host,
                 cancellation,
             ) {
                 Ok((worker, state, profile_notice))
@@ -587,6 +598,8 @@ impl Terminal {
             writable,
             #[cfg(target_os = "linux")]
             workstation,
+            #[cfg(target_os = "linux")]
+            host,
             cancellation,
         )?;
         if worker.interrupted.is_some() {
@@ -755,6 +768,7 @@ fn parse(
     data: &[u8],
     root: &Path,
     home: Option<&Path>,
+    host: bool,
     secrets: &[(&str, &str)],
 ) -> Option<(State, Vec<String>, bool)> {
     let data = std::str::from_utf8(data).ok()?;
@@ -766,7 +780,10 @@ fn parse(
     let aliases = fields.next()?;
     let options = fields.next()?;
     let mut blocked = path_refused == "path-refused";
-    let mut state = State::default();
+    let mut state = State {
+        host,
+        ..State::default()
+    };
     let mut sensitive: Vec<_> = secrets
         .iter()
         .map(|(_, value)| value.to_string())
@@ -815,7 +832,7 @@ fn parse(
     let path = Path::new(cwd);
     if admissible_path(path)
         && safe(cwd)
-        && (path.starts_with(root) || home.is_some_and(|home| path.starts_with(home)))
+        && (host || path.starts_with(root) || home.is_some_and(|home| path.starts_with(home)))
     {
         state.cwd = cwd.into();
     }
@@ -883,6 +900,8 @@ fn invoke(
     secrets: &[(&str, &str)],
     writable: Option<&[PathBuf]>,
     workstation: Option<&crate::workstation::Run>,
+    // Decided once per command: it also selected the saved state.
+    host: bool,
     cancellation: Option<&crate::subagents::Cancellation>,
 ) -> Result<(WorkerOutput, Option<State>, String), String> {
     let replay = launch_script(initial)?;
@@ -900,34 +919,59 @@ fn invoke(
         replay.as_raw_fd().to_string(),
         write.as_raw_fd().to_string(),
         command.to_owned(),
+        if host { "host" } else { "sandbox" }.into(),
     ];
+    let closer = read.try_clone().map_err(error)?;
     let read = std::thread::spawn(move || {
         let mut data = Vec::new();
         read.take(STATE_LIMIT + 1).read_to_end(&mut data)?;
         Ok::<_, std::io::Error>(data)
     });
-    let worker = sandbox.run_terminal(
-        root,
-        &args,
-        secrets,
-        writable,
-        &[&replay, &write],
-        workstation,
-        cancellation,
-    );
+    let worker = if host {
+        sandbox.run_with_fds(
+            root,
+            "/usr/bin/timeout",
+            &args,
+            secrets,
+            writable,
+            "target",
+            cancellation,
+            &[replay.as_raw_fd(), write.as_raw_fd()],
+        )
+    } else {
+        sandbox.run_terminal(
+            root,
+            &args,
+            secrets,
+            writable,
+            &[&replay, &write],
+            workstation,
+            cancellation,
+        )
+    };
     drop(write);
+    // A host command can leave a process that still holds the state socket.
+    // The shell has exited, so the state is already sent.
+    for _ in 0..100 {
+        if read.is_finished() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = closer.shutdown(std::net::Shutdown::Read);
     let mut worker = worker?;
     let data = read
         .join()
         .map_err(|_| "terminal state reader failed")?
         .map_err(error)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     let result = if data.len() as u64 <= STATE_LIMIT {
-        parse(
-            &data,
-            root,
-            workstation.map(crate::workstation::Run::home_mount),
-            secrets,
-        )
+        let home = if host {
+            home.as_deref()
+        } else {
+            workstation.map(crate::workstation::Run::home_mount)
+        };
+        parse(&data, root, home, host, secrets)
     } else {
         None
     };

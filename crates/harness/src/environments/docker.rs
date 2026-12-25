@@ -744,7 +744,7 @@ pub(super) fn execute<S: AsRef<OsStr>>(
         network_notice: if network_allowed(settings) {
             "Docker requested network: bridge; loopback belongs to the container"
         } else {
-            settings.isolated_network_notice(false)
+            settings.isolated_network_notice(None)
         },
     })
 }

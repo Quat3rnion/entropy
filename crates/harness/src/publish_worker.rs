@@ -397,6 +397,7 @@ impl Controller {
                     .map_err(ForgeError::Read)?,
                 settings,
                 state_dir: Some(self.dir.clone()),
+                project: Some(card.project_id.clone()),
                 read_only: false,
                 resources: Some(crate::resource_guard::Scope::new(
                     self.resources.clone(),

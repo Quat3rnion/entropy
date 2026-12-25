@@ -1438,7 +1438,10 @@ impl Builtin {
                 #[cfg(target_os = "linux")]
                 let terminal = terminal_scope(ctx, run, sandbox)
                     .filter(|_| {
-                        !sandbox.trusted_worktree(&ctx.workspace.root) && sandbox.confined()
+                        !sandbox.trusted_worktree(&ctx.workspace.root)
+                            && (sandbox.confined()
+                                || sandbox.environment.is_none()
+                                    && sandbox.terminal_policy_allows())
                     })
                     .map(|(state, project, agent, session)| {
                         crate::terminal::Terminal::open(
@@ -2178,7 +2181,12 @@ impl Builtin {
                     run.tool_allow,
                 )
             }
-            Self::SettingsShow => crate::state_tools::settings_show(args, ctx),
+            Self::SettingsShow => crate::state_tools::settings_show(
+                args,
+                ctx,
+                run.map(|run| run.interaction.controller.dir.as_path())
+                    .or(ctx.services.state_dir.as_deref()),
+            ),
             Self::ProfilesList => {
                 crate::state_tools::profiles_list(state_controller(run)?, args, ctx)
             }
@@ -4100,6 +4108,7 @@ impl ToolRegistry {
         checkpoint: Option<DeferredCheckpoint<'_>>,
     ) -> Result<ToolResult, ToolError> {
         use crate::tool_call_policy as policy;
+        let args = &*crate::tool_args::normalize(name, args);
         policy::registry_gate(name, args, ctx, run)?;
         #[cfg(test)]
         if self.panic_on == Some(name) {
@@ -4284,6 +4293,7 @@ impl ToolRegistry {
                 .map(|run| run.interaction.controller.dir.clone())
                 .or_else(|| ctx.services.state_dir.clone()),
             resources,
+            project: ctx.services.project.clone(),
             // The Managed workspace policy keys per-agent rules and grants
             // on the running agent's identity. Without it, only the
             // project-level rules apply and no grants mount.
@@ -4331,7 +4341,7 @@ impl ToolRegistry {
             );
         let execute = move || {
             if !ctx.services.platform.app_private()
-                && sandbox.holds_profile_state()
+                && sandbox.specialist_restricted()
                 && matches!(
                     builtin,
                     Builtin::Read
@@ -4614,7 +4624,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["path"]),
         ),
         "managed_shell" => (
-            "Run one Bash command in a named terminal (default: default). Cwd and shell state persist in the session. Workspace changes are attributed only to allowed paths. Set secret_env to pass stored secrets by name for this command only.",
+            "Run one Bash command in a named terminal (default: default). Cwd and shell state persist in the session when the result ends with a [terminal …] line; without that line, each command starts a new shell. Workspace changes are attributed only to allowed paths. Set secret_env to pass stored secrets by name for this command only.",
             json!({
                 "command": {"type": "string", "description": "Shell command"},
                 "terminal": {"type": "string", "description": "Terminal name; opens it on first use (max 4 including default)"},
@@ -4626,7 +4636,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["command"]),
         ),
         "terminal" => (
-            "List, show, reset, or close a terminal in this session. Reset reloads the profile on the next command. You cannot close default.",
+            "List, show, reset, or close a terminal in this session. Reset clears its state; in the sandbox the next command loads the profile again. You cannot close default.",
             json!({
                 "action": {"type": "string", "enum": ["list", "show", "reset", "close"]},
                 "terminal": {"type": "string", "description": "Name, default: default"}
@@ -4943,7 +4953,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!([]),
         ),
         "settings_show" => (
-            "Read this project's settings: offline, local-only, plan mode, review, budgets, sandbox policy and more. The operator changes settings in the panel; no chat tool changes them.",
+            "Read this project's settings: offline, local-only, plan mode, review, budgets, sandbox policy and more. effective_sandbox is what commands get; it can differ from the saved sandbox policy. The operator changes settings in the panel; no chat tool changes them.",
             json!({}),
             json!([]),
         ),

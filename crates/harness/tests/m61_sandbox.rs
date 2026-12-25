@@ -375,7 +375,7 @@ fn missing_bwrap_modes() {
         "{output}"
     );
     assert!(
-        output.contains("[sandbox network: unconfined; network isolation is not enforced]"),
+        output.contains("[sandbox network: unconfined; network isolation is not enforced."),
         "{output}"
     );
     assert!(output.contains("command-ran"), "{output}");

@@ -1182,6 +1182,7 @@ impl AgentLoop {
                         .flatten(),
                     settings,
                     state_dir: Some(controller.dir.clone()),
+                    project: Some(project.to_string()),
                     read_only: false,
                     environment: None,
                     ..Default::default()
@@ -1688,6 +1689,7 @@ impl AgentLoop {
                                         settings,
                                         read_only: true,
                                         state_dir: ctx.services.state_dir.clone(),
+                                        project: ctx.services.project.clone(),
                                         environment: options.environment.cloned(),
                                         // Managed per-agent read rules narrow
                                         // the map like every other surface.
@@ -2508,6 +2510,15 @@ impl AgentLoop {
                                 text,
                                 tool_calls: working_calls,
                             });
+                            // The history keeps the sent arguments. Approval,
+                            // policy and execution see the same normal form.
+                            for call in &mut calls {
+                                if let std::borrow::Cow::Owned(args) =
+                                    crate::tool_args::normalize(&call.name, &call.arguments)
+                                {
+                                    call.arguments = args;
+                                }
+                            }
                             let mut feedback = Vec::new();
                             for call in &calls {
                                 usage_tools.entry(call.name.clone()).or_default().calls += 1;

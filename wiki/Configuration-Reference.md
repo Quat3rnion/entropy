@@ -62,6 +62,10 @@ To replace or remove a value, disconnect the platform first. After you replace i
 
 Matrix and email destinations are nonsecret configuration. You can set the Matrix homeserver and the email address and IMAP and SMTP hostnames in the panel, under Host settings, or on the controller host. A stored credential stays bound to the destination it was stored under: changing a destination invalidates the credential until you remove it and store it again under the new destination. Use HTTPS or a trusted local connection when you enter private values.
 
+## Effective project sandbox
+
+The project settings answer of the API has the saved sandbox setting and also the effective sandbox: the mode and network that commands get, and a reason when they differ. The reason says that the project has specialist profiles, that the controller cannot verify them, that the project is offline or local-only, that the controller holds SSH keys, or that the sandbox is off and so does not restrict the network.
+
 ## Profile fields and defaults
 
 | Field | Default |

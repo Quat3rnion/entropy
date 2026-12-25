@@ -913,6 +913,7 @@ impl Runtime<'_> {
                 .map_err(error)?,
             read_only: false,
             state_dir: Some(self.c.dir.clone()),
+            project: Some(self.card.project_id.clone()),
             environment: scope.environment.cloned(),
             // The check has the workspace rules and grants of its agent.
             agent: Some(agent.name.clone()),

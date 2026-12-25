@@ -252,14 +252,14 @@ fn tool_catalog_inventories_and_marks_visibility() {
 fn settings_show_is_read_only() {
     let (controller, project) = fixture("state-settings");
     let ctx = context(&controller, &project, "orchestrator");
-    let out = parsed(state_tools::settings_show(&json!({}), &ctx).unwrap());
+    let out = parsed(state_tools::settings_show(&json!({}), &ctx, None).unwrap());
     assert_eq!(out["settings"]["plan_mode"], false);
     assert_eq!(out["settings"]["offline"], false);
-    assert!(state_tools::settings_show(&json!({"plan_mode": true}), &ctx).is_err());
+    assert!(state_tools::settings_show(&json!({"plan_mode": true}), &ctx, None).is_err());
     // Without a project scope the tool refuses instead of guessing.
     let mut bare = context(&controller, &project, "orchestrator");
     bare.services.project = None;
-    assert!(state_tools::settings_show(&json!({}), &bare).is_err());
+    assert!(state_tools::settings_show(&json!({}), &bare, None).is_err());
 }
 
 #[test]
@@ -268,7 +268,7 @@ fn settings_show_reports_the_run_budget_fields() {
     let ctx = context(&controller, &project, "orchestrator");
     // Auto-dispatch and the turn limit are always present; unset minute
     // and cost limits read as null instead of vanishing.
-    let out = parsed(state_tools::settings_show(&json!({}), &ctx).unwrap());
+    let out = parsed(state_tools::settings_show(&json!({}), &ctx, None).unwrap());
     assert!(out["settings"]["auto_dispatch"].is_boolean());
     assert!(out["settings"]["max_turns"].is_number());
     assert!(out["settings"]["max_minutes"].is_null());
@@ -281,7 +281,7 @@ fn settings_show_reports_the_run_budget_fields() {
         .board
         .set_project_settings(&project, &settings)
         .unwrap();
-    let out = parsed(state_tools::settings_show(&json!({}), &ctx).unwrap());
+    let out = parsed(state_tools::settings_show(&json!({}), &ctx, None).unwrap());
     assert_eq!(out["settings"]["max_minutes"], 30);
     assert_eq!(out["settings"]["max_cost_usd"], 2.5);
 }

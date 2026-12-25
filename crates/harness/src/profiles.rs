@@ -100,6 +100,24 @@ impl Default for ProfileConfig {
 
 pub struct ProfileStore(Mutex<Connection>);
 
+/// Whether a project ever got a specialist. Archived ones count, because
+/// their memory stays. Opens the store on each call for a current answer.
+pub(crate) fn project_has_specialists(state: &Path, project: &str) -> Result<bool, String> {
+    let db = Connection::open_with_flags(
+        state.join("profiles.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(db_error)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(db_error)?;
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM profiles WHERE project_id=?1)",
+        [project],
+        |row| row.get(0),
+    )
+    .map_err(db_error)
+}
+
 impl ProfileStore {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
         let mut db = Connection::open(path).map_err(db_error)?;
