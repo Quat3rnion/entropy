@@ -1,0 +1,40 @@
+{
+  "comment": "Read by crates/harness/tests/openui_blocks.rs and web/test/openui.test.js. error is null for a program that draws. unsupported names a component that the panel does not know.",
+  "programs": [
+    {"name": "owner block with a statement named secrets", "program": "root = Stack([secrets])\nsecrets = Card(\"Planned secret references\", [refs])\nrefs = Table([\"Reference\", \"Purpose\"], [[\"PVE1_API_TOKEN\", \"pve1 read-only API authentication\"], [\"PVE2_API_TOKEN\", \"pve2 read-only API authentication\"]])", "error": null},
+    {"name": "credential words as statement names", "program": "root = Stack([token, api_key, password])\ntoken = Text(\"a\")\napi_key = Badge(\"b\")\npassword = Callout(\"c\")", "error": null},
+    {"name": "comments, blank lines and calls on several lines", "program": "# title\n\nroot = Stack([\n  Card(\"A\", [Text(\"x\")]), // note\n  KeyValue({a: 1, \"b c\": -2.5e3, d: [true, false, null]})\n])\n", "error": null},
+    {"name": "escapes", "program": "root = Text('a \\'b\\' \\u0041 \\n \\q')", "error": null},
+    {"name": "every component", "program": "root = Stack([Row([Badge(\"b\", \"info\")]), Card(\"c\", [Button(\"Go\", \"primary\", 1)]), Tabs([Tab(\"t\", [Stat(\"s\", 1)]), Text(\"loose\")]), Details(\"d\", [Progress(\"p\", 1, 2)]), Steps([\"a\"]), BarChart([\"x\"], [Series(\"s\", [1])]), LineChart([\"x\"], []), Choice(\"c\", [\"a\"]), Input(\"i\"), DateInput(\"w\"), Slider(\"n\", 0, 1), Table([\"h\"], []), Callout(\"m\"), KeyValue([])])", "error": null},
+    {"name": "unused statement with an unknown name", "program": "root = Stack([])\nspare = Card(\"x\", [missing])", "error": null},
+    {"name": "unknown component in a place that shows only text", "program": "root = Table([\"a\"], [[Sparkline(1)]])", "error": null},
+    {"name": "empty", "program": "  \n ", "error": "the program is empty", "line": 0},
+    {"name": "no root", "program": "a = Text(\"x\")\nb = Text(\"y\")", "error": "no root statement; start with root = Stack([...]) (found a, b)", "line": 0},
+    {"name": "string not closed at the end of a line", "program": "root = Stack([t])\nt = Text(\"open)\nu = Text(\"x\")", "error": "line 2: the string is not closed before the end of the line", "line": 2},
+    {"name": "string not closed at the end", "program": "root = Text(\"open", "error": "line 1: the string is not closed", "line": 1},
+    {"name": "bad unicode escape", "program": "root = Text(\"\\u00zz\")", "error": "line 1: bad \\u escape", "line": 1},
+    {"name": "unexpected character", "program": "root = Stack([a])\na = Text(\"x\");", "error": "line 2: unexpected character \";\"", "line": 2},
+    {"name": "named argument", "program": "root = Stack([a])\na = Card(title: \"x\", [])", "error": "line 2: named arguments are not supported (title: ...); pass the arguments in order", "line": 2},
+    {"name": "missing comma", "program": "root = Stack([a b])", "error": "line 1: expected \",\" or \"]\", found \"b\"", "line": 1},
+    {"name": "missing equals", "program": "root Stack([])", "error": "line 1: expected \"=\", found \"Stack\"", "line": 1},
+    {"name": "two statements on one line", "program": "root = Stack([]) a = Text(\"x\")", "error": "line 1: expected the end of the line after the statement, found \"a\"", "line": 1},
+    {"name": "not closed bracket", "program": "root = Stack([Text(\"x\")]", "error": "line 1: expected \",\" or \")\", found the end of the line", "line": 1},
+    {"name": "bad object key", "program": "root = KeyValue({1: 2})", "error": "line 1: expected an object key, found a number", "line": 1},
+    {"name": "no value", "program": "root = Stack([])\na = ", "error": "line 2: expected a value, found the end of the line", "line": 2},
+    {"name": "defined twice", "program": "root = Stack([])\na = 1\na = 2", "error": "line 3: a is defined twice", "line": 3},
+    {"name": "unknown reference", "program": "root = Stack([a])\na = Card(\"x\", [refs])", "error": "line 2: unknown name refs", "line": 2},
+    {"name": "self reference", "program": "root = Stack([a])\na = Card(\"x\", [a])", "error": "line 2: a refers to itself (root -> a -> a)", "line": 2},
+    {"name": "duplicate field name", "program": "root = Stack([Input(\"x\"), Choice(\"x\", [])])", "error": "the field name x is used twice", "line": 0},
+    {"name": "too deep", "program": "root = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]", "error": "line 1: the program nests too deeply", "line": 1},
+    {"name": "unsupported component", "program": "root = Stack([a])\na = Card(\"x\", [Gauge(1)])", "error": null, "unsupported": "Gauge", "line": 2},
+    {"name": "unsupported component inside tabs", "program": "root = Tabs([Tab(\"a\", [Timeline([])])])", "error": null, "unsupported": "Timeline", "line": 1}
+  ],
+  "replies": [
+    {"name": "no block", "reply": "Plain text.\n```js\nx = (\n```", "bad": []},
+    {"name": "second block is wrong", "reply": "A\n```openui-lang\nroot = Stack([])\n```\nB\n```openui-lang\nroot = Stack([missing])\n```", "bad": [{"block": 2, "line": 1}]},
+    {"name": "unclosed fence is not a block", "reply": "```openui-lang\nroot = (", "bad": []},
+    {"name": "a fence inside another fence is not a block", "reply": "````md\n```openui-lang\nroot = (\n```\n````", "bad": []},
+    {"name": "tilde fence", "reply": "~~~openui-lang\r\nroot = Stack([x])\r\n~~~\r\n", "bad": [{"block": 1, "line": 1}]},
+    {"name": "unsupported component", "reply": "  ```openui-lang\nroot = Gauge(1)\n  ```", "bad": [{"block": 1, "line": 1}]}
+  ]
+}

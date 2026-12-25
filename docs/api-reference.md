@@ -227,7 +227,7 @@ the project ID. See [Custom slash commands](chat.md#custom-slash-commands).
 ### Stream frames
 
 `POST /api/chat/stream` sends these events: `thinking`, `delta`, `tool_call`, `tool_result`, `instructions`, `approval`, `context`, `interaction`,
-`interaction_resolved`, `model_switched`, `done` and `error`.
+`interaction_resolved`, `model_switched`, `correction`, `done` and `error`.
 
 - Each frame contains an `event:` line, a `data:` line with JSON, and a blank line. The controller sends an HTTP JSON error for invalid
   input or failed authorization before it opens the stream.
@@ -235,6 +235,8 @@ the project ID. See [Custom slash commands](chat.md#custom-slash-commands).
   `{id, name, output, truncated}`. The stream sends at most 4000 characters of each tool result.
 - `approval` carries `{id, name, request_id, arguments, resources, remember_options}`. Use `request_id` to decide the request. `resources` contains the normalized match values, and `remember_options` lists the available scopes.
 - `context` carries `{tokens, window, estimated, compactions}`. See [Context occupancy](#context-occupancy).
+- `correction` carries `{text}`. The controller sends it when a reply has an `openui-lang` block that the panel cannot draw and it asks
+  the agent to correct the block. See [Operator interactions](#operator-interactions). The `delta` events after it belong to the new reply.
 - `model_switched` carries `{from, to, reason}`. The first two fields are
   `provider:model` labels. Future context frames use the new model's window.
 - `event: instructions` has the data `{"paths": [...]}`. It lists the guidance files loaded at the start of a turn or after a file tool result.
@@ -299,6 +301,15 @@ be null. Reads need the viewer role. Answers need the operator role.
   `{label, reason, env, placeholder?, save_as?}`; it has no value field.
 - A question answer is `{answers: [string | [labels]], note?}`, with one entry for each question. A string is free text. An array
   holds the chosen option labels: one label unless `multiple` is true, and each label must be an option of that question.
+- `render` refuses a `ui` program that the panel cannot draw completely: a parse error, an unknown name, a limit or an unsupported
+  component. The tool result gives the line and the reason. The controller makes no interaction and sends no notification.
+- A chat reply can have `openui-lang` fenced blocks. When a turn of a recorded session ends with a block that the panel cannot draw, the
+  controller adds a `system` transcript row that starts with `Interface block check:` and sends it to the model as a user message. It does
+  this at most two times for each operator message. It does not do this when the turn stopped or failed, when a limit of the run or a
+  spending limit is reached, or when a message waits in the queue. When the correction request itself fails, the turn ends normally:
+  the controller adds a `system` row that starts with `Interface block correction failed:`, and `done` holds the first reply. Card runs, child sessions, ACP agents and messaging platform turns get
+  no correction request.
+- The `done` answer of a corrected turn holds only the last reply. The transcript keeps each reply.
 - A render answer can be any JSON. The web UI sends `{button, value?, values}` from an openui-lang page, and the data that a page gives
   to `window.entropy.submit(data, summary)` from an HTML page.
 - Errors: 400 for invalid data or the wrong endpoint for the kind, 404 for an unknown ID, 409 when the row is no longer pending.

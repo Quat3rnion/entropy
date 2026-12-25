@@ -728,6 +728,11 @@ pub enum ChatEvent {
         reason: String,
     },
     HarnessNotice(HarnessNotice),
+    /// The controller asked the agent to correct a reply. The next deltas
+    /// belong to the new reply.
+    Correction {
+        text: String,
+    },
     /// Newly loaded repository guidance. Only paths are streamed.
     Instructions {
         paths: Vec<String>,
@@ -832,6 +837,7 @@ impl ChatEvent {
                 json!({"from":from,"to":to,"reason":reason}),
             ),
             Self::HarnessNotice(notice) => (crate::harness_notice::ROLE, json!(notice)),
+            Self::Correction { text } => ("correction", json!({"text":text})),
             Self::Instructions { paths } => ("instructions", json!({"paths":paths})),
             Self::ToolCall {
                 id,

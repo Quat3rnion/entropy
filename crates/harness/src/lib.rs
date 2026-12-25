@@ -118,6 +118,7 @@ pub mod memory_graph;
 pub mod messaging;
 pub mod model_routing;
 pub mod notifications;
+pub mod openui;
 pub mod orchestrator;
 pub mod otlp;
 pub mod overrides;

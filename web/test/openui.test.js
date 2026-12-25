@@ -1,6 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {parseOpenUI, SIGNATURES, COMPONENTS, initialValues, filledValues, valuesSummary, buttonMessage, choicesMessage, splitOpenUI, niceMax, chartScale, shortNumber, tone, badgeTone} from '../src/lib/openui.js';
+import {readFileSync} from 'node:fs';
+import {parseOpenUI, askedReplies, SIGNATURES, COMPONENTS, initialValues, filledValues, valuesSummary, buttonMessage, choicesMessage, splitOpenUI, niceMax, chartScale, shortNumber, tone, badgeTone} from '../src/lib/openui.js';
+import {streamTurn, applyEvent, finishTurn} from '../src/lib/chatstream.js';
 
 // One program that uses every component, with nested references, comments and strings with escapes.
 const ALL = String.raw`root = Stack([intro, row, tabs, more, chart, line, steps, form, actions, odd])
@@ -113,4 +115,99 @@ test('chart scale: nice bounds, stacked totals, negatives and gaps', () => {
   const neg = chartScale([{name: 'a', values: [-3, 8]}]); assert.equal(neg.min, -5); assert.equal(neg.max, 10);
   assert.deepEqual(chartScale([]), {min: 0, max: 1, ticks: [0, 0.25, 0.5, 0.75, 1]});
   assert.equal(shortNumber(12500), '12.5k'); assert.equal(shortNumber(2.5e6), '2.5M'); assert.equal(shortNumber(0.125), '0.13'); assert.equal(shortNumber(NaN), '');
+});
+
+const shared = JSON.parse(readFileSync(new URL('../../crates/harness/tests/fixtures/openui_programs.json', import.meta.url), 'utf8'));
+const OWNER = shared.programs[0].program;
+const drawn = (source) => { const r = parseOpenUI(source, {redact: true}); assert.equal(r.ok, true, r.error); return JSON.stringify(r.root); };
+
+test('parse: agrees with the programs that the controller checks', () => {
+  for (const c of shared.programs) {
+    const r = parseOpenUI(c.program);
+    if (c.error !== null) assert.deepEqual([r.ok, r.error, r.line], [false, c.error, c.line], c.name);
+    else { assert.equal(r.ok, true, `${c.name}: ${r.error}`); assert.deepEqual(r.unknown, c.unsupported ? [c.unsupported] : [], c.name); }
+  }
+  for (const c of shared.replies) {
+    const bad = splitOpenUI(c.reply).filter(p => p.kind === 'openui').map((p, i) => ({r: parseOpenUI(p.source), block: i + 1}))
+      .filter(x => !x.r.ok || x.r.unknown.length).map(x => x.block);
+    assert.deepEqual(bad, c.bad.map(b => b.block), c.name);
+  }
+});
+
+test('redaction: statement names that look like secrets draw', () => {
+  const out = drawn(OWNER);
+  for (const text of ['Planned secret references', 'PVE1_API_TOKEN', 'pve2 read-only API authentication']) assert.ok(out.includes(text), text);
+  drawn(shared.programs[1].program);
+});
+
+test('redaction: each shown value stays hidden', () => {
+  const secret = 'hunter2zz';
+  const token = 'ghp_abcdefghij1234567890';
+  for (const source of [
+    `root = Text("password: ${secret}")`,
+    `root = Text("use ${token} now")`,
+    `root = Text("\`\`\`\\napi_key = ${secret}\\n\`\`\`")`,
+    `root = Table(["a"], [["token=${secret}"], [{a: "${token}"}]])`,
+    `root = Table(["name", "token"], [{name: "x", token: "${secret}"}])`,
+    `root = Text({token: "${secret}"})`,
+    `root = KeyValue([{label: "password: ${secret}", value: "${token}"}])`,
+    `root = Button("Go ${token}", "primary", {api_key: "${secret}"})`,
+    `root = Stack([Input("n", "l", "secret = ${secret}"), DateInput("d", "l", false, "${token}"), Choice("c", [{label: "a", value: "${token}"}])])`,
+    `password = "${secret}"\nroot = Stack([Text(password)])`,
+    `token = ["${secret}"]\nroot = Stack(token)`,
+    `root = Stack([Gauge("${token}")])`,
+  ]) {
+    const r = parseOpenUI(source, {redact: true});
+    assert.equal(r.ok, true, `${source}: ${r.error}`);
+    const shown = JSON.stringify([r.root, r.buttons, r.buttons.map(b => buttonMessage(b, {}, r.fields))]);
+    assert.ok(!shown.includes(secret) && !shown.includes(token), `${source} -> ${shown}`);
+  }
+  const bad = parseOpenUI(`root = Stack([${token}])`, {redact: true});
+  assert.equal(bad.ok, false); assert.ok(!bad.error.includes(token), bad.error);
+});
+
+test('each reply that a correction request followed is marked, also when no reply was right', () => {
+  const wrong = {role: 'assistant', text: 'x'}, right = {role: 'assistant', text: 'y'};
+  const ask = {role: 'system', text: 'Interface block check: block 1.'};
+  assert.deepEqual([...askedReplies([wrong, ask, wrong])], [0]);
+  assert.deepEqual([...askedReplies([wrong, ask, wrong, ask, wrong])].sort(), [0, 2]);
+  assert.deepEqual([...askedReplies([wrong, ask])], [0]);
+  assert.deepEqual([...askedReplies([wrong, {role: 'user', text: 'no'}, wrong])], []);
+  assert.deepEqual([...askedReplies([wrong, {role: 'system', text: 'goal: ship'}, wrong])], []);
+  // The live turn holds parts, not transcript rows.
+  assert.deepEqual([...askedReplies([{kind: 'text', text: wrong.text}, {kind: 'guidance', ...ask}, {kind: 'text', text: right.text}])], [0]);
+});
+
+test('the live stream keeps the first reply when the controller asks for a correction', () => {
+  const turn = streamTurn('hi', 0, 1);
+  applyEvent(turn, 'delta', 'first');
+  applyEvent(turn, 'delta', '\n\n');
+  applyEvent(turn, 'correction', {text: 'Interface block check: block 1.'});
+  applyEvent(turn, 'delta', 'second');
+  finishTurn(turn, {text: 'second'});
+  assert.deepEqual(turn.parts.map(p => [p.kind, p.role ?? '', p.text.trim()]), [['text', '', 'first'], ['guidance', 'system', 'Interface block check: block 1.'], ['text', '', 'second']]);
+});
+
+test('redaction: numbers and booleans draw, also under credential-like names', () => {
+  for (const source of [
+    'tokens = [1200, 3400]\nroot = BarChart(["a", "b"], [Series("t", tokens)])',
+    'root = BarChart(["a", "b"], [{name: "t", values: [1200, 3400]}])\n',
+    'root = Table(["input_tokens", "token_limit"], [{input_tokens: 1200, token_limit: 3400}])',
+    'root = Stack([KeyValue([{label: "a", value: {input_tokens: 1200, secret: true, cookie: 3400}}])])',
+  ]) {
+    const out = drawn(source);
+    assert.ok(out.includes('1200') && !out.includes('[redacted]'), `${source} -> ${out}`);
+  }
+});
+
+test('redaction: a value in a text component under a credential-like name stays hidden', () => {
+  for (const source of [
+    'password = Text("hunter2")', 'api_key = Stat("Key", "abc123")', 'secret = Callout("hunter2")', 'token = Badge("abcdefghijkl")',
+  ]) {
+    const name = source.split(' ')[0];
+    const out = drawn(`root = Stack([${name}])\n${source}`);
+    assert.ok(!/hunter2|abc123|abcdefghijkl/.test(out), out);
+  }
+  const out = drawn('root = Stack([password, token, secret])\npassword = Text("Set the password in the vault")\ntoken = Stat("API tokens", "3 of 5")\nsecret = Card("PVE1_API_TOKEN", [Text("hunter22")])');
+  for (const text of ['Set the password in the vault', 'API tokens', '3 of 5', 'PVE1_API_TOKEN', 'hunter22']) assert.ok(out.includes(text), `${text}: ${out}`);
 });

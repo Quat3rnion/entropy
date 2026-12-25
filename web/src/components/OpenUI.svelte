@@ -3,12 +3,15 @@
   // error, never an empty space. Buttons call onaction({text, button, value, values, choices}) and the block stops taking actions when the
   // call resolves true. With two or more Cards that hold Buttons, each card is one decision: a press marks the choice, and the choices are sent
   // together when every card has one, or earlier with "Send choices". Without onaction the block is display only.
+  // source is the program as the agent wrote it. Secrets are hidden after the parse, so redaction cannot break a program.
   import OpenUINode from './OpenUINode.svelte';
   import {outcomeUnknown} from '../lib/api.js';
+  import {redactText} from '../lib/format.js';
   import {parseOpenUI, initialValues, filledValues, buttonMessage, choicesMessage, answeredBy} from '../lib/openui.js';
-  let {source = '', onaction = null, disabled = false, label = 'Interface block', actionNote = '', answered = ''} = $props();
+  let {source = '', onaction = null, disabled = false, label = 'Interface block', actionNote = '', answered = '', asked = false} = $props();
   const uid = 'oui-' + Math.random().toString(36).slice(2, 8);
-  const parsed = $derived(parseOpenUI(source));
+  const parsed = $derived(parseOpenUI(source, {redact: true}));
+  const short = $derived(asked && (!parsed.ok || parsed.unknown.length > 0));
   const cardGroups = $derived(parsed.ok ? parsed.groups.filter(g => g.key !== 'root') : []);
   let sending = $state(false), err = $state(''), unknown = $state(false), sent = $state('');
   const ctx = $state({uid, values: {}, picks: {}, done: false, canAct: false, collect: false, groupKeys: [], press: () => {}});
@@ -52,10 +55,14 @@
 </script>
 
 <div class="oui" data-openui={parsed.ok ? 'ok' : 'error'} data-done={ctx.done ? 'true' : undefined} role="group" aria-label={label}>
-  {#if !parsed.ok}
+  {#if short}
+    <p class="hint xs" data-openui-asked>The agent was asked to correct this block.</p>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <details class="disclosure flat"><summary>Source</summary><div class="dbody"><pre class="oui-src" tabindex="0" aria-label="openui-lang source">{redactText(source)}</pre></div></details>
+  {:else if !parsed.ok}
     <p class="note warn slim" role="status" data-openui-error>This interface block could not be drawn: {parsed.error}. Its source is shown instead.</p>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <pre class="oui-src" tabindex="0" aria-label="openui-lang source">{source}</pre>
+    <pre class="oui-src" tabindex="0" aria-label="openui-lang source">{redactText(source)}</pre>
   {:else}
     <OpenUINode node={parsed.root} {ctx} />
     {#if ctx.collect && !ctx.done}

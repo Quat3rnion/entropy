@@ -45,6 +45,16 @@ Check excerpts for sensitive text before you send them. The summary becomes
 part of the message and can appear in the recorded transcript. Slash commands
 do not include the summary.
 
+## Interface blocks in a reply
+
+An agent can put a table, chart or form in a reply as an `openui-lang` block. The panel hides secrets in the values that it draws.
+
+If the panel cannot draw a block, the controller asks the agent to correct it, at most two times for each of your messages. The first
+reply that the controller asked about shows **The agent was asked to correct this block.** with the source closed. If the last
+attempt is also wrong, the panel shows the error and the source for that attempt. A message that you sent in the meantime goes to the agent first. The controller does not ask when you stop the turn
+or when a spending limit is reached. If the request for a correction fails, the turn ends with the first reply and the panel shows
+the error and the source.
+
 ## Return to a chat
 
 When you return to Chat or reload the panel, it opens the last recorded chat you viewed in that project. This includes completed chats. Opening the transcript does not restart the run.

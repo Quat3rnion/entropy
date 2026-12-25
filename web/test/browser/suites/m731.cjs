@@ -300,6 +300,30 @@ module.exports = suite('m731', [
     assert.deepEqual(await a.locator('.m-body > *').evaluateAll(es => es.slice(0, 2).map(e => ('zenWork' in e.dataset ? 'work' : 'interaction' in e.dataset ? 'interaction' : e.tagName))), ['work', 'interaction']);
     await c.scrollIntoViewIfNeeded(); await t.shot('m731-zen.png'); assert.ok(st.rows.size === 1);
   }},
+  {name: 'm731 openui blocks: secret-like statement names draw; each attempt that was asked again is a short line; the last wrong attempt keeps its error', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const owner = require('../../../../crates/harness/tests/fixtures/openui_programs.json').programs[0].program;
+    const wrong = fence('root = Stack([missing])'), ask = {at: AT, role: 'system', text: 'Interface block check: the panel cannot draw openui-lang block 1 (line 1: unknown name missing) of your last reply.'};
+    const say = (role, text) => ({at: AT, role, text});
+    const entries = [say('user', 'Show the secrets plan'), say('assistant', fence(owner)),
+      say('user', 'Show the hosts'), say('assistant', 'The hosts:\n\n' + wrong), ask, say('assistant', fence('root = Stack([Card("Hosts", [Text("pve1")])])')),
+      say('user', 'Show the disks'), say('assistant', wrong), ask, say('assistant', wrong), ask, say('assistant', wrong)];
+    await open(t, {chat: {sessions: [H.SESS('ses-blocks', 'Blocks')], transcript: {'ses-blocks': entries}}});
+    await H.pick(t, 'Record in session', /Blocks/);
+    const replies = conv(t).locator('.msg[data-role=assistant]'); await replies.nth(5).waitFor();
+    const notes = conv(t).locator('[data-correction-note]'); assert.equal(await notes.count(), 3); assert.equal(await conv(t).locator('.msg[data-role=system]').count(), 0);
+    assert.equal(await notes.first().locator('p').isVisible(), false); await notes.first().locator('summary').click(); assert.match(await notes.first().locator('p').innerText(), /Interface block check: .*unknown name missing/); await notes.first().locator('summary').click();
+    const first = replies.nth(0).locator('.oui'); assert.equal(await first.getAttribute('data-openui'), 'ok');
+    assert.match(await first.innerText(), /Planned secret references[\s\S]*PVE1_API_TOKEN/);
+    await first.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`openui-owner-${t.vpName}.png`);
+    const fixed = replies.nth(1);
+    assert.equal(await fixed.locator('[data-openui-asked]').innerText(), 'The agent was asked to correct this block.');
+    assert.equal(await fixed.locator('[data-openui-error]').count(), 0); assert.equal(await fixed.locator('pre.oui-src').isVisible(), false);
+    await fixed.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`openui-corrected-${t.vpName}.png`);
+    for (const i of [3, 4]) { assert.equal(await replies.nth(i).locator('[data-openui-asked]').count(), 1, `reply ${i}`); assert.equal(await replies.nth(i).locator('[data-openui-error]').count(), 0, `reply ${i}`); }
+    assert.equal(await replies.nth(5).locator('[data-openui-error]').count(), 1);
+    assert.match(await replies.nth(5).locator('[data-openui-error]').innerText(), /line 1: unknown name missing/);
+    await replies.nth(5).scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`openui-wrong-${t.vpName}.png`);
+  }},
   {name: 'm731 recorded chat: an interaction entry is read by id and shows its outcome; a missing row says so', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const entries = [{at: AT, role: 'user', text: 'pick'}, {at: AT, role: 'interaction', text: JSON.stringify({id: 'intr-h1', kind: 'question', title: 'Colour'})},
       {at: AT, role: 'interaction', text: JSON.stringify({id: 'intr-gone', kind: 'render', title: 'Old'})}, {at: AT, role: 'assistant', text: 'Blue it is.'}];

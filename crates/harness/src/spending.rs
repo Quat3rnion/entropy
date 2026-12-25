@@ -855,6 +855,19 @@ impl RunSpend<'_> {
         outcome.map_err(ToolError::Workspace)
     }
 
+    /// Whether the project and card limits allow one more request. Charges
+    /// nothing.
+    pub(crate) fn allows_request(&self) -> bool {
+        permit(
+            self.controller,
+            self.project,
+            self.card,
+            Some(self.session),
+            Utc::now(),
+        )
+        .is_ok()
+    }
+
     pub(crate) fn admit(&self) -> Result<(), AgentError> {
         crate::card_run_lifecycle::admit_request(self)
     }

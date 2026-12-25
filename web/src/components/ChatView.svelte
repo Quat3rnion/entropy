@@ -53,7 +53,9 @@
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
-  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText, streamOutcome, answerText, hasNewerInput, unrecordedReply, withoutLiveTurn} from '../lib/chatstream.js';
+  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText, streamOutcome, answerText, hasNewerInput, unrecordedReply, withoutLiveTurn, unansweredRows} from '../lib/chatstream.js';
+  import {askedReplies, CORRECTION_PREFIX, FAILED_PREFIX} from '../lib/openui.js';
+  import CorrectionNote from './CorrectionNote.svelte';
   import {liveStream, liveSid, trackStream, noteStreamSession, releaseStream} from '../lib/chatLive.js';
   import {deliveredRole} from '../lib/steering.js';
   import ApprovalChoices from './ApprovalChoices.svelte';
@@ -219,12 +221,8 @@
     }
     // A reload loses the reader too. An empty newly created session is also
     // "running", but has no unanswered input and must still offer Send.
-    else if (!last && sel?.status === 'running' && unanswered(history)) recovering = eff;
+    else if (!last && sel?.status === 'running' && unansweredRows(history)) recovering = eff;
   });
-  function unanswered(entries) {
-    const last = entries?.findLast(e => !e.reverted && ['user', 'queued', 'steer', 'assistant', 'assistant_interrupted'].includes(e.role));
-    return last && ['user', 'queued', 'steer'].includes(last.role);
-  }
   // Only read the accepted session. A prompt is never retried, even if the first read fails.
   $effect(() => {
     const reconnect = detached;
@@ -249,7 +247,7 @@
           if (!liveSession(session)) {
             recovering = ''; stopping = false;
           }
-          if (!detached || !unanswered(entries) || hasNewerInput(entries, lostIndex)) partial = '';
+          if (!detached || !unansweredRows(entries) || hasNewerInput(entries, lostIndex)) partial = '';
         }
         if (!sameEntries(history, entries)) {
           history = entries;
@@ -743,6 +741,7 @@
   const partialAfter = $derived(!detached || !partialRest || turns.length ? -1 : partialRest.length < partial.trim().length ? histRows.length - 1
     : histRows.findLastIndex(row => !row.reverted && ['user', 'queued', 'steer'].includes(row.role)));
   const restoreAt = $derived(restoreRows(histRows));
+  const askedRows = $derived(askedReplies(histRows));
   // The operator message after each transcript row: a recorded openui-lang block that this message answered stays answered after a reload.
   const nextInput = $derived.by(() => { const out = []; let next = ''; for (let i = histRows.length - 1; i >= 0; i--) { out[i] = next; if (['user', 'steer', 'queued'].includes(histRows[i].role)) next = histRows[i].text; } return out; });
   // M775: read state of this session's agent messages, read when the history or a finished turn has messages.
@@ -890,7 +889,7 @@
       <div class="think-b" id="think-{uid}-{t.id}-{i}" hidden={!open}><p class="pre-wrap">{redactText(p.text)}</p></div>
     </div>
   {:else if p.kind === 'text'}
-    <div class="m-text" data-answer><AnswerText text={modelInfo(t).state === 'control' ? controlText(p.text) : p.text} label="assistant message" copy onaction={blockAction} disabled={t.streaming} /></div>
+    <div class="m-text" data-answer><AnswerText text={modelInfo(t).state === 'control' ? controlText(p.text) : p.text} label="assistant message" copy onaction={blockAction} disabled={t.streaming} asked={askedReplies(t.parts).has(i)} /></div>
   {:else if p.kind === 'guidance'}
     <GuidanceLine {p} />
   {:else if p.kind === 'harness_notice'}
@@ -1056,6 +1055,8 @@
           {/if}
           {#if m.role === 'harness_notice'}
             <HarnessNotice record={m.text} at={m.at} />
+          {:else if m.role === 'system' && (m.text.startsWith(CORRECTION_PREFIX) || m.text.startsWith(FAILED_PREFIX))}
+            <CorrectionNote text={m.text} at={m.at} />
           {:else}
           <div class="msg" data-role={m.role} data-source="transcript">
             {#if dense}<LineHead role={m.role} at={m.at} zen={ui.zen} extra={m.echo ? 'echo: the controller repeated the message, no model reply was generated' : ''} />{:else}
@@ -1074,7 +1075,7 @@
                   {:else}{@render histCall(g.item, m.reverted, nextInput[i])}{/if}
                 {/each}
               {/if}
-              {#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant' && !m.text}<!-- Only the parts above were recorded. -->{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} answered={nextInput[i]} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>{#if restoreAt.has(i)}{@render restoreButton(m.turn)}{/if}</div>{' '}
+              {#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant' && !m.text}<!-- Only the parts above were recorded. -->{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} answered={nextInput[i]} asked={askedRows.has(i)} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>{#if restoreAt.has(i)}{@render restoreButton(m.turn)}{/if}</div>{' '}
           {/if}
         </li>{#if i === partialAfter}
           <li class="chat-note"><p class="hint xs">Partial reply</p><p class="pre-wrap">{redactText(partialRest)}</p></li>

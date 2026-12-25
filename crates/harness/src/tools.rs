@@ -672,6 +672,11 @@ impl Builtin {
                                     "ui must be nonempty and at most 200 KB".into(),
                                 )
                             })?;
+                        crate::openui::check(ui).map_err(|invalid| {
+                            ToolError::BadArguments(format!(
+                                "ui is not a valid openui-lang program: {invalid}. Nothing was shown. Correct it and call render again."
+                            ))
+                        })?;
                         json!({"title":title,"ui":ui,"await":mode})
                     }
                     _ => {

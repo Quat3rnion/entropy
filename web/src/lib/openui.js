@@ -3,6 +3,9 @@
 // positional only. Values are strings ("..." with \" escapes), numbers, true, false, null, arrays [...], objects {key: value}, component
 // calls and references to other names. This file parses a program into a tree of plain nodes and holds the pure helpers the renderer uses
 // (values, the chat message a Button sends, decision groups, chart scales). No DOM.
+// The controller checks programs with the same acceptance (crates/harness/src/openui.rs); the shared programs in
+// crates/harness/tests/fixtures/openui_programs.json keep the two in step.
+import {redactText} from './format.js';
 
 /** Positional signatures. The renderer knows exactly these components; any other name renders as "unsupported component X". */
 export const SIGNATURES = {
@@ -16,7 +19,7 @@ export const SIGNATURES = {
 export const COMPONENTS = Object.keys(SIGNATURES);
 export const TONES = ['neutral', 'info', 'success', 'warning', 'error'];
 export const FIELDS = ['Choice', 'Input', 'DateInput', 'Slider'];
-const MAX_SOURCE = 200000, MAX_DEPTH = 40, MAX_NODES = 5000;
+const MAX_SOURCE = 200000, MAX_DEPTH = 40, MAX_TREE_DEPTH = 200, MAX_NODES = 5000;
 
 /** A tone the renderer knows, or neutral. */
 export const tone = v => (TONES.includes(v) ? v : 'neutral');
@@ -119,20 +122,55 @@ function parseTokens(tokens) {
 }
 
 // ---------- references and nodes ----------
-function resolve(v, defs, stack, count) {
+function resolve(v, defs, stack, count, depth = 0, line = 0) {
   if (++count.n > MAX_NODES) throw new ParseError('the program is too large');
-  if (Array.isArray(v)) return v.map(x => resolve(x, defs, stack, count));
+  if (depth > MAX_TREE_DEPTH) throw new ParseError('the program nests too deeply', line);
+  const sub = (x, at = line, names = stack) => resolve(x, defs, names, count, depth + 1, at);
+  if (Array.isArray(v)) return v.map(x => sub(x));
   if (v && typeof v === 'object') {
     if ('$ref' in v) {
       const d = defs.get(v.$ref);
       if (!d) throw new ParseError(`unknown name ${v.$ref}`, v.line);
       if (stack.includes(v.$ref)) throw new ParseError(`${v.$ref} refers to itself (${[...stack, v.$ref].join(' -> ')})`, v.line);
-      return resolve(d.value, defs, [...stack, v.$ref], count);
+      return sub(d.value, v.line, [...stack, v.$ref]);
     }
-    if ('$c' in v) return {$c: v.$c, args: v.args.map(x => resolve(x, defs, stack, count)), line: v.line};
-    const o = {}; for (const [k, x] of Object.entries(v)) o[k] = resolve(x, defs, stack, count); return o;
+    if ('$c' in v) return {$c: v.$c, args: v.args.map(x => sub(x, v.line)), line: v.line};
+    const o = {}; for (const [k, x] of Object.entries(v)) o[k] = sub(x); return o;
   }
   return v;
+}
+
+// ---------- redaction ----------
+// Redaction runs on the parsed values. A rule that runs on the source can change the program and stop the parse.
+const CREDENTIAL = /(api[_-]?key|access[_-]?key|token|secret|passw(or)?d|authorization|credential|cookie)\w*$/i;
+const HIDDEN = '[redacted]';
+// Numbers and booleans pass. Each string under a hidden entry goes.
+function hide(v) {
+  if (typeof v === 'string') return HIDDEN;
+  if (Array.isArray(v)) return v.map(hide);
+  if (!v || typeof v !== 'object') return v;
+  if ('$c' in v) return {...v, args: v.args.map(hide)};
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, hide(x)]));
+}
+const VALUE_COMPONENTS = ['Text', 'Badge', 'Stat', 'Callout'];
+// A token or password, not a sentence or a label.
+const looksLikeValue = v => typeof v === 'string' && !/\s/.test(v) && v.length >= 6 && (/\d/.test(v) || v.length >= 12);
+function mask(v) {
+  if (typeof v === 'string') return redactText(v);
+  if (Array.isArray(v)) return v.map(mask);
+  if (!v || typeof v !== 'object') return v;
+  if ('$c' in v) return {...v, args: v.args.map(mask)};
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, CREDENTIAL.test(k) ? hide(x) : mask(x)]));
+}
+// A statement such as password = "..." or password = Text("...") holds the value itself. Other components draw as usual.
+function maskNamed(defs) {
+  for (const [name, d] of defs) {
+    if (!CREDENTIAL.test(name)) continue;
+    const v = d.value;
+    if (typeof v === 'string') d.value = HIDDEN;
+    else if (Array.isArray(v)) d.value = v.map(x => (typeof x === 'string' ? HIDDEN : x));
+    else if (VALUE_COMPONENTS.includes(v?.$c)) d.value = {...v, args: v.args.map(x => (looksLikeValue(x) ? HIDDEN : x))};
+  }
 }
 
 const isCall = v => !!v && typeof v === 'object' && !Array.isArray(v) && typeof v.$c === 'string';
@@ -215,8 +253,9 @@ function stepStatus(s) {
 /**
  * Parse a program. Returns {ok: true, root, fields, groups, buttons} or {ok: false, error, line}. root is a node tree; fields are the Choice,
  * Input, DateInput and Slider nodes in order; groups are the decision groups (one per Card that holds a Button, or 'root').
+ * redact: hide secrets in every value and in the error. The panel uses it for all that it shows or sends.
  */
-export function parseOpenUI(source) {
+export function parseOpenUI(source, {redact = false} = {}) {
   const src = String(source ?? '');
   try {
     if (!src.trim()) throw new ParseError('the program is empty');
@@ -224,15 +263,17 @@ export function parseOpenUI(source) {
     const {defs, order} = parseTokens(tokenize(src));
     const rootName = defs.has('root') ? 'root' : null;
     if (!rootName) throw new ParseError(`no root statement; start with root = Stack([...])${order.length ? ` (found ${order.slice(0, 3).join(', ')})` : ''}`);
-    const value = resolve(defs.get('root').value, defs, ['root'], {n: 0});
+    if (redact) maskNamed(defs);
+    let value = resolve(defs.get('root').value, defs, ['root'], {n: 0});
+    if (redact) value = mask(value);
     const ctx = {next: 0, group: null, fields: [], groups: [], buttons: []};
     const root = toNode(value, ctx);
     const names = new Set(), dup = ctx.fields.find(f => (names.has(f.props.name) ? true : (names.add(f.props.name), false)));
     if (dup) throw new ParseError(`the field name ${dup.props.name} is used twice`);
     return {ok: true, root, fields: ctx.fields, groups: ctx.groups, buttons: ctx.buttons, unknown: unknownNames(root)};
   } catch (e) {
-    if (!(e instanceof ParseError)) return {ok: false, error: `could not read the program: ${e.message}`, line: 0};
-    return {ok: false, error: e.message, line: e.line};
+    if (!(e instanceof ParseError)) return {ok: false, error: `could not read the program: ${redact ? redactText(e.message) : e.message}`, line: 0};
+    return {ok: false, error: redact ? redactText(e.message) : e.message, line: e.line};
   }
 }
 function unknownNames(node, out = new Set()) {
@@ -307,6 +348,28 @@ export function splitOpenUI(markdown) {
     const end = Math.min(j, lines.length - 1); md.push(...lines.slice(i, end + 1)); i = end + 1;
   }
   flush();
+  return out;
+}
+
+// ---------- corrections ----------
+/** Start of the controller message that asks the agent to correct a block (crates/harness/src/openui.rs). */
+export const CORRECTION_PREFIX = 'Interface block check: ';
+/** Start of the controller row for a correction request that failed. The reply before it stays as it is. */
+export const FAILED_PREFIX = 'Interface block correction failed: ';
+/**
+ * The replies that a correction request followed. Their failed blocks need only a short line; the reply after the last request keeps the
+ * warning. items are transcript rows, or the parts of a live turn. Returns a Set of indices.
+ */
+export function askedReplies(items) {
+  const out = new Set();
+  let asked = false, failed = false;
+  for (let i = (items?.length ?? 0) - 1; i >= 0; i--) {
+    const item = items[i], role = item?.kind === 'text' ? 'assistant' : item?.role, text = String(item?.text ?? '');
+    if (role === 'system' && text.startsWith(FAILED_PREFIX)) failed = true;
+    else if (role === 'system' && text.startsWith(CORRECTION_PREFIX)) { asked = !failed; failed = false; }
+    else if (role === 'assistant' && text.trim()) { if (asked) out.add(i); asked = false; }
+    else if (['user', 'steer', 'queued'].includes(role)) asked = false;
+  }
   return out;
 }
 

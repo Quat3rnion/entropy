@@ -22,3 +22,10 @@ This file lists changes since [v0.5.3](v0.5.3.md). Copy it into the release note
 - **Chat on a phone:** Zen shows one header row, and the messages get most of the screen. **Chat options** holds the view switches, usage, active jobs and the profile. The message field starts with one line and grows with the text. **Stop** keeps its place.
 - **Model picker:** the model name comes first and in full. The provider follows and shortens first when there is not much room. The pickers for agents, phases, best-of and experiments use the same order.
 - **Cost:** calls without a price show as "3 calls unpriced" in place of "at least $0.00".
+
+## Interface blocks
+
+- A valid `openui-lang` block no longer fails to draw when a statement has a name such as `secrets`, `token` or `password`. The panel now hides secrets after it reads the block.
+- When a chat reply has a block that the panel cannot draw, the controller asks the agent to correct it, at most two times for each operator message. The request is a `system` row in the transcript and uses model tokens.
+- The `render` tool now refuses a wrong `ui` program before it shows anything or sends a notification.
+- A turn that was corrected returns only the corrected reply in its final answer, for example in `entropy-cli`. The transcript keeps both replies.

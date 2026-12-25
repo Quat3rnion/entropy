@@ -140,7 +140,7 @@
     {/if}
   {:else if kind === 'render'}
     {#if typeof row.payload.ui === 'string'}
-      <OpenUI source={redactText(row.payload.ui)} label={title} onaction={answerable && !needAns ? uiAction : null} disabled={!can}
+      <OpenUI source={row.payload.ui} label={title} onaction={answerable && !needAns ? uiAction : null} disabled={!can}
         actionNote={wait === 'none' ? 'Display only: the agent does not wait for an answer.' : !pending ? 'This page is no longer waiting for an answer.' : needAns ? 'Answering needs the operator role.' : ''} />
     {:else if typeof row.payload.html === 'string'}
       <HtmlFrame html={row.payload.html} {title} canSubmit={wait !== 'none'} pending={answerable && !needAns && !sending} onsubmit={answerable && !needAns ? sendRender : null} />

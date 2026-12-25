@@ -19,6 +19,7 @@ use crate::tools::{authorize, Authorization, ToolContext, ToolEgress, ToolRegist
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord, UsageSample};
 mod completion;
+mod correction;
 
 /// The short form of the Entropy guide for card workers and subagents. Chat
 /// carries the full guide through its own prompt sections instead.
@@ -500,6 +501,11 @@ pub struct RunOptions<'a> {
     /// The turn count of a card run or scheduled prompt. Its subagents share it.
     #[doc(hidden)]
     pub run_meter: Option<crate::run_budget::RunMeter>,
+    /// Set when the panel draws the replies of this run: a wrong openui-lang
+    /// block goes back to the agent. When that request fails, the loop puts
+    /// the reply to end the turn with here.
+    #[doc(hidden)]
+    pub correct_blocks: Option<&'a Mutex<Option<String>>>,
     #[doc(hidden)]
     pub defer_terminal_handoff: bool,
     #[doc(hidden)]
@@ -554,6 +560,7 @@ impl Default for RunOptions<'_> {
             card_budget: None,
             deadline: None,
             run_meter: None,
+            correct_blocks: None,
             defer_terminal_handoff: false,
             environment: None,
         }
@@ -1786,6 +1793,7 @@ impl AgentLoop {
                 let mut previous_denial = BTreeSet::new();
                 let mut denied_write_stop: Option<String> = None;
                 let mut inspection_stop = false;
+                let mut corrections = correction::Corrections::default();
                 loop {
                     if let Some(deadline) = options.deadline.filter(|d| d.reached()) {
                         return Err(AgentError::Tool(deadline.reason.into()));
@@ -1871,6 +1879,7 @@ impl AgentLoop {
                                 working.user_added(messages.len());
                             }
                             messages.push(ModelMessage::User(injection.text.clone()));
+                            corrections.delivered(&injection);
                             if let Some(scope) =
                                 checkpoint.as_mut().filter(|scope| scope.card.is_none())
                             {
@@ -2276,9 +2285,19 @@ impl AgentLoop {
                         }
                         let estimated_input = message_tokens(&input) + tool_tokens;
                         if let Some(limit) = hard_budget.filter(|limit| estimated_input > *limit) {
-                            return Err(AgentError::Tool(format!(
+                            let error = AgentError::Tool(format!(
                                 "The input and tools do not fit the model context window: estimated {estimated_input} prompt tokens, limit {limit}. Shorten the input or narrow the tool requests."
-                            )));
+                            ));
+                            if corrections.failed(
+                                &options,
+                                session_scope,
+                                cancellation.as_ref(),
+                                &error,
+                            )? {
+                                turn_complete = true;
+                                continue;
+                            }
+                            return Err(error);
                         }
                         if let Some((ledger, card)) =
                             options.card_budget.filter(|_| spending.is_none())
@@ -2329,7 +2348,22 @@ impl AgentLoop {
                             continue;
                         }
                         retry_context = false;
-                        result?
+                        match result {
+                            Ok(response) => response,
+                            Err(error) => {
+                                if corrections.failed(
+                                    &options,
+                                    session_scope,
+                                    cancellation.as_ref(),
+                                    &error,
+                                )? {
+                                    adapter.take_partial();
+                                    turn_complete = true;
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                        }
                     };
                     if !direct && !matches!(response, ModelResponse::ModelSwitched { .. }) {
                         if let Some(meter) = &mut meter {
@@ -2368,7 +2402,17 @@ impl AgentLoop {
                             // Chat also uses a session ID in ctx.card_id. Do
                             // not authorize extra chat or scheduled requests.
                             if wiring.usage_kind != UsageKind::Card {
-                                return Err(AgentError::Tool("The model reached its output limit before finishing the response.".into()));
+                                let error = AgentError::Tool("The model reached its output limit before finishing the response.".into());
+                                if corrections.failed(
+                                    &options,
+                                    session_scope,
+                                    cancellation.as_ref(),
+                                    &error,
+                                )? {
+                                    turn_complete = true;
+                                    continue;
+                                }
+                                return Err(error);
                             }
                             // An unlimited run must not spin on reasoning-only
                             // replies or the same incomplete tool arguments.
@@ -2417,6 +2461,22 @@ impl AgentLoop {
                                     messages.push(ModelMessage::User(reminder));
                                     continue;
                                 }
+                            }
+                            // Last check: this reply would end the turn.
+                            if let Some(note) = corrections.request(&correction::Reply {
+                                text: &text,
+                                options: &options,
+                                session: session_scope,
+                                cancellation: cancellation.as_ref(),
+                                spending: spending.as_ref(),
+                            })? {
+                                adapter.take_partial();
+                                messages.push(ModelMessage::Assistant {
+                                    text,
+                                    tool_calls: Vec::new(),
+                                });
+                                messages.push(ModelMessage::User(note));
+                                continue;
                             }
                             plugin_event(
                                 PluginHook::ModelResponse,

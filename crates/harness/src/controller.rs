@@ -1046,6 +1046,7 @@ impl Controller {
         editor: Option<&crate::editor_chat::Editor<'_>>,
         native_operator_turn: bool,
         inline_queue_provider: Option<&str>,
+        drawn: bool,
     ) -> Result<ChatTurn, String> {
         // The operator chose "allow everything" for the orchestrator; seed
         // that once so a fresh controller is not silently tool-less. A saved
@@ -1167,6 +1168,7 @@ impl Controller {
                     text: entry.text.clone(),
                     tool_calls: Vec::new(),
                 }),
+                "system" => earlier.extend(crate::openui::replayed(&entry.text)),
                 "user" | "steer" | "queued" | "forge_event" => {
                     let records = transcript
                         .get(index + 1)
@@ -1266,6 +1268,8 @@ impl Controller {
             .map(|record| record.id.as_str())
             .collect();
         let direct = first_task.is_some();
+        // The reply to end the turn with when a correction request failed.
+        let uncorrected = std::sync::Mutex::new(None);
         let (result, steps) = std::thread::scope(|scope| {
             let run = scope.spawn(|| {
                 let loop_ = crate::agent::AgentLoop::new(
@@ -1289,6 +1293,8 @@ impl Controller {
                     first_task,
                     deadline: run_deadline,
                     run_meter: run_meter.clone(),
+                    correct_blocks: (drawn && session_id.is_some() && editor.is_none())
+                        .then_some(&uncorrected),
                     ..crate::agent::RunOptions::default()
                 };
                 let outcome = loop_.run_with_instructions(
@@ -1343,7 +1349,11 @@ impl Controller {
             }
             output
         } else {
-            record.last_text
+            uncorrected
+                .lock()
+                .map_err(|e| e.to_string())?
+                .take()
+                .unwrap_or(record.last_text)
         };
         Ok(ChatTurn {
             context,
@@ -3834,6 +3844,9 @@ impl Controller {
                                         matches!(action, OrchestratorAction::RunTool { .. })
                                     }),
                                 selection.inline_queue_provider,
+                                // A platform message has no panel that draws
+                                // the reply.
+                                native_input.is_some(),
                             );
                             match outcome {
                                 Ok(turn) => {
