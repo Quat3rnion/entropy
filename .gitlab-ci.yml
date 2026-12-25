@@ -50,6 +50,7 @@ merge-check:
     - apt-get update && apt-get install -y --no-install-recommends python3-yaml
     - curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --component rustfmt --default-toolchain 1.99.1 --no-modify-path
   script:
+    - bash scripts/secret-scan.sh "${CI_MERGE_REQUEST_DIFF_BASE_SHA:?}..$CI_COMMIT_SHA"
     - python3 scripts/check-wiki.py
     - bash scripts/check-github-workflows.sh
     - python3 scripts/test-dependency-cooldown.py

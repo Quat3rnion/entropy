@@ -1,0 +1,23 @@
+# Exact fingerprints of examined test values and prose. See
+# docs/evidence/R2-secret-scan.md. Do not add path or rule exceptions.
+e6b7a236ef6789598da9ecf8a13e7368bc85de08:crates/harness/src/experiments/agents/runtime.rs:generic-api-key:137
+ee665b89c2ebf711d6fb4e04f4b4a13576f0197c:crates/harness/src/experiments/agents/runtime.rs:generic-api-key:212
+e6b7a236ef6789598da9ecf8a13e7368bc85de08:crates/harness/src/experiments/fleet.rs:generic-api-key:2470
+e6b7a236ef6789598da9ecf8a13e7368bc85de08:crates/harness/src/experiments/host_shell.rs:generic-api-key:1023
+2717d6bc18e5cecf0040e671243e57c805518c75:crates/harness/tests/chat_agent_create.rs:gitlab-pat:366
+3340fa701ffd3c2ef99e1cd0274f78b91b032a03:crates/harness/tests/dc1_docs_local.rs:generic-api-key:372
+a75bb5ae3213274b4b4d58c64e5ac510d143dd55:crates/harness/tests/dc1_docs_local.rs:generic-api-key:477
+d3ebf384235df8a92b21453fe5f7b2c546aaf874:crates/harness/tests/m16_fs.rs:generic-api-key:16
+8d30127d66482182f5ff5fc25b8f3f65dc89c26e:crates/harness/tests/m36_web_search.rs:generic-api-key:227
+702e0837fcb270c3e3efea2baf10fd8845442277:crates/harness/tests/state_tools.rs:generic-api-key:147
+76db22a6b1d53a2de84accadd880fceb3cab30b0:crates/harness/tests/windows_dpapi.rs:private-key:132
+a4ab5c02b441335723452a4a5eea71e91746c69c:crates/push-relay/src/fcm.rs:private-key:241
+9cb35cd730461d8ab634f0f36fe8d400ab3a4593:docs/evidence/M5.5-test.txt:generic-api-key:7
+9b3f30ff763a1605fc451879decf2f7fcff7b4d4:scripts/test-android-local.py:generic-api-key:92
+3a3c8f8b99e5a692fd6748e3da4391545ef71c5e:web/test/browser/scratch.sh:generic-api-key:24
+9f995560d0b4d78f5813f743da6f1aafd7ef808f:web/test/browser/suites/forge.cjs:gitlab-pat:83
+69f808c2ca18a9df40345acc06635d4a5b9e1217:web/test/browser/suites/management.cjs:generic-api-key:211
+ee799ea12082e4fd8be2ef99c3ce064963a093cc:web/test/browser/suites/orchestrator.cjs:generic-api-key:32
+9f995560d0b4d78f5813f743da6f1aafd7ef808f:web/test/forge.test.js:gitlab-pat:19
+ee799ea12082e4fd8be2ef99c3ce064963a093cc:web/test/management.test.js:generic-api-key:24
+69f808c2ca18a9df40345acc06635d4a5b9e1217:web/test/management.test.js:generic-api-key:9

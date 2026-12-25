@@ -26,6 +26,8 @@
 - For the offline handbook, set `ENTROPY_LOOM_KIT` to the vendored `.opencode/skills` directory and `ENTROPY_LOOM_SDK_BIN` to the trusted hrx-loom 0.3.0 SDK bin directory or its captured help fixture. Run `cargo test -p harness --lib handbook -- --include-ignored` and `cargo test -p harness --test experiment_handbook --test chat_visible_tools`.
 - For storage changes, run the SurrealDB tests locally: `cargo test --locked -p harness --features surrealdb --lib storage --test m105_storage`. Run `cargo test --locked -p harness --features surrealdb --test m105_storage` separately to run the full integration matrix without the `storage` name filter.
 - Format check: `cargo fmt --all -- --check` (format with `cargo fmt --all`)
+- Secret scan: `bash scripts/secret-scan.sh` (all history of `HEAD`) or `bash scripts/secret-scan.sh BASE..HEAD`. A new false match needs its exact fingerprint in `.gitleaksignore`.
+- Android unit tests: `ANDROID_HOME=~/Android/Sdk bash scripts/test-android-unit.sh` with JDK 21 and the Rust `aarch64-linux-android` target.
 - Web: from `web/`, run `npm ci --ignore-scripts`, `npm test`, `npm run build`, and `npm run test:browser`.
 - TypeScript client: from `clients/ts/`, run `npm ci --ignore-scripts`, `npm test`, and `npm run build`. The tests and build use Bun.
 - Dependency policy: run `bash scripts/check-github-workflows.sh`, `python3 scripts/test-dependency-cooldown.py`, and `cargo deny --locked --config packaging/deny.toml --features entropy-desktop/native,entropy-desktop/mobile check advisories licenses`.

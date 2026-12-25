@@ -24,6 +24,7 @@ on:
       - '.gitlab-ci.yml'
       - '.github/workflows/**'
       - '!**/*.md'
+      - 'NOTICE'
       - 'THIRD_PARTY_NOTICES.md'
       - 'wiki/**'
   pull_request:
@@ -48,6 +49,7 @@ on:
       - '.gitlab-ci.yml'
       - '.github/workflows/**'
       - '!**/*.md'
+      - 'NOTICE'
       - 'THIRD_PARTY_NOTICES.md'
       - 'wiki/**'
   workflow_dispatch:
@@ -235,6 +237,52 @@ jobs:
       - name: Show disk use after tests
         if: always()
         run: df -h /
+
+  android-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check for Android changes
+        id: changes
+        env:
+          PREVIOUS_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          run=true
+          if [[ -n "$PREVIOUS_SHA" ]] && git cat-file -e "$PREVIOUS_SHA^{commit}" 2>/dev/null &&
+            git diff --quiet "$PREVIOUS_SHA" HEAD -- crates/desktop scripts/test-android-unit.sh \
+              .github/workflows/ci.yml; then
+            run=false
+            echo 'No Android changes. The unit tests did not run.' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.changes.outputs.run == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Set up the Android SDK and Rust
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --target aarch64-linux-android
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.changes.outputs.run == 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Run the Android unit tests
+        if: steps.changes.outputs.run == 'true'
+        run: bash scripts/test-android-unit.sh
 
   windows:
     runs-on: windows-latest
