@@ -34,6 +34,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
@@ -126,10 +127,13 @@ class MainActivity : TauriActivity() {
       }
       onBackPressedDispatcher.addCallback(this, setupBack)
       ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
-        val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
-          WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+        val handled = WindowInsetsCompat.Type.systemBars() or
+          WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()
+        val bars = insets.getInsets(handled)
         view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-        insets
+        // Zero what the padding covers. A WebView below would apply it again
+        // as CSS safe-area insets.
+        WindowInsetsCompat.Builder(insets).setInsets(handled, Insets.NONE).build()
       }
       setContentView(root)
       uiReady = true
@@ -446,7 +450,8 @@ class MainActivity : TauriActivity() {
       gravity = Gravity.CENTER_VERTICAL
       setBackgroundResource(R.color.entropy_surface)
       val pad = SetupUi.dp(this@MainActivity, 10)
-      setPadding(pad, pad / 2, pad, pad / 2)
+      // The 48 dp menu button gives the height; vertical padding only adds to it.
+      setPadding(pad, 0, pad, 0)
     }
     val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     column.addView(TextView(this).apply {
@@ -493,7 +498,7 @@ class MainActivity : TauriActivity() {
       gravity = Gravity.CENTER_VERTICAL
       setBackgroundResource(R.drawable.setup_strip)
       val pad = SetupUi.dp(this@MainActivity, 12)
-      setPadding(pad, pad / 2, pad, pad / 2)
+      setPadding(pad, pad / 6, pad, pad / 6)
     }
     strip.addView(TextView(this).apply {
       text = getString(R.string.not_encrypted_strip)
@@ -680,6 +685,7 @@ class MainActivity : TauriActivity() {
     web.webViewClient = object : WebViewClient() {
       private var mainFrameFailed = false
       private var controllerRootCommitted = false
+      private var noPanel = false
 
       override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val target = parseUri(request.url.toString())
@@ -702,6 +708,7 @@ class MainActivity : TauriActivity() {
         super.onPageStarted(view, url, favicon)
         mainFrameFailed = false
         controllerRootCommitted = false
+        noPanel = false
         setUpdateRoot(view, false)
         val target = parseUri(url)
         if (target == null || !sameOrigin(origin, target)) {
@@ -712,11 +719,25 @@ class MainActivity : TauriActivity() {
       }
       override fun onPageCommitVisible(view: WebView, url: String) {
         val committed = parseUri(url)?.let { sameOrigin(origin, it) } == true
-        view.visibility = if (committed) View.VISIBLE else View.INVISIBLE
+        view.visibility = if (committed && !noPanel) View.VISIBLE else View.INVISIBLE
         // An HTTP error page can commit too; only a real load clears the panel.
         if (committed && !mainFrameFailed) errorPanel.visibility = View.GONE
         controllerRootCommitted = !mainFrameFailed && isControllerRoot(origin, url)
         setUpdateRoot(view, controllerRootCommitted)
+      }
+      // An API-only answer is not a panel. This check does not depend on the
+      // order of the HTTP error and page callbacks.
+      override fun onPageFinished(view: WebView, url: String) {
+        if (parseUri(url)?.let { sameOrigin(origin, it) } != true) return
+        view.evaluateJavascript("document.contentType") { type ->
+          if (panel !== view || !ControllerProbe.lacksPanel(type)) return@evaluateJavascript
+          noPanel = true
+          mainFrameFailed = true
+          controllerRootCommitted = false
+          setUpdateRoot(view, false)
+          view.visibility = View.INVISIBLE
+          errorPanel.visibility = View.VISIBLE
+        }
       }
       override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
         setUpdateRoot(view, controllerRootCommitted && isControllerRoot(origin, url))

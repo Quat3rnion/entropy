@@ -14,7 +14,12 @@ internal enum class FailureKind { Dns, Refused, Timeout, Tls, Network }
 
 /** One raw GET outcome: an HTTP answer, or a failure before an answer arrived. */
 internal sealed interface ProbeExchange {
-  data class Response(val status: Int, val body: String, val location: String?) : ProbeExchange
+  data class Response(
+    val status: Int,
+    val body: String,
+    val location: String?,
+    val contentType: String? = null,
+  ) : ProbeExchange
   data class Failure(val kind: FailureKind, val reason: String?) : ProbeExchange
 }
 
@@ -39,6 +44,9 @@ internal sealed interface ProbeResult {
 
   /** Something answered, but it is not an Entropy controller. */
   data object NotEntropy : ProbeResult
+
+  /** An Entropy controller answered, but this address does not serve the operator panel. */
+  data object NoPanel : ProbeResult
 
   /** The address could not be reached. [reason] carries the TLS detail when present. */
   data class Failed(val kind: FailureKind, val reason: String? = null) : ProbeResult
@@ -68,27 +76,51 @@ internal object ControllerProbe {
 
   private fun probeScheme(address: ControllerAddress, scheme: String, fetcher: ProbeFetcher): ProbeResult {
     val base = address.urlFor(scheme)
-    var url = endpoint(base, "/api/health")
-    var redirects = 0
-    while (true) {
-      when (val exchange = fetcher.fetch(url)) {
-        is ProbeExchange.Failure -> return ProbeResult.Failed(exchange.kind, exchange.reason)
-        is ProbeExchange.Response -> {
-          if (exchange.status in 300..399) {
-            val target = exchange.location?.let { location -> resolveSameOrigin(url, location) }
-            if (target == null || redirects >= MAX_REDIRECTS) return ProbeResult.NotEntropy
-            redirects++
-            url = target
-            continue
-          }
-          if (exchange.status != 200) return ProbeResult.NotEntropy
-          val fields = ProbeJson.parse(exchange.body) ?: return ProbeResult.NotEntropy
-          if (ProbeJson.text(fields, "status") != "ok") return ProbeResult.NotEntropy
-          return reachable(base, scheme, fields, fetcher)
-        }
+    return when (val exchange = fetchFollowing(endpoint(base, "/api/health"), fetcher)) {
+      is ProbeExchange.Failure -> ProbeResult.Failed(exchange.kind, exchange.reason)
+      is ProbeExchange.Response -> {
+        if (exchange.status != 200) return ProbeResult.NotEntropy
+        val fields = ProbeJson.parse(exchange.body) ?: return ProbeResult.NotEntropy
+        if (ProbeJson.text(fields, "status") != "ok") return ProbeResult.NotEntropy
+        panelProblem(base, fetcher) ?: reachable(base, scheme, fields, fetcher)
       }
     }
   }
+
+  /** One GET that follows redirects on the same origin only. */
+  private fun fetchFollowing(start: String, fetcher: ProbeFetcher): ProbeExchange {
+    var url = start
+    var redirects = 0
+    while (true) {
+      val exchange = fetcher.fetch(url)
+      if (exchange !is ProbeExchange.Response || exchange.status !in 300..399 || redirects >= MAX_REDIRECTS) {
+        return exchange
+      }
+      url = exchange.location?.let { resolveSameOrigin(url, it) } ?: return exchange
+      redirects++
+    }
+  }
+
+  /** The rule of the desktop `check_panel`: the page the app opens must answer with HTML. */
+  private fun panelProblem(base: String, fetcher: ProbeFetcher): ProbeResult? {
+    // A relative redirect cannot resolve against an empty path.
+    val page = if (URI(base).rawPath.isEmpty()) "$base/" else base
+    return when (val exchange = fetchFollowing(page, fetcher)) {
+      // The scheme already answered, so this failure must not start the HTTP fallback.
+      is ProbeExchange.Failure -> ProbeResult.Failed(
+        if (exchange.kind == FailureKind.Timeout) FailureKind.Timeout else FailureKind.Network,
+      )
+      is ProbeExchange.Response -> {
+        val type = exchange.contentType?.substringBefore(';')?.trim()
+        if (exchange.status in 200..299 && type.equals("text/html", ignoreCase = true)) null
+        else ProbeResult.NoPanel
+      }
+    }
+  }
+
+  /** [documentType] is `document.contentType` of a loaded page, as the WebView encodes it. */
+  fun lacksPanel(documentType: String?): Boolean =
+    documentType != null && documentType.startsWith('"') && documentType != "\"text/html\""
 
   private fun reachable(base: String, scheme: String, health: Map<String, ProbeValue>, fetcher: ProbeFetcher): ProbeResult {
     val version = ProbeJson.text(health, "version")
@@ -167,7 +199,7 @@ internal object HttpProbeFetcher : ProbeFetcher {
       connection.connectTimeout = 5000
       connection.readTimeout = 5000
       connection.useCaches = false
-      connection.setRequestProperty("Accept", "application/json")
+      connection.setRequestProperty("Accept", "application/json, text/html")
       // tiny_http can wait for a line ending when it receives a TLS ClientHello.
       // Separate handshake reads from timeouts reading an actual HTTPS response.
       if (connection is javax.net.ssl.HttpsURLConnection) {
@@ -186,7 +218,7 @@ internal object HttpProbeFetcher : ProbeFetcher {
       } else {
         ""
       }
-      return ProbeExchange.Response(status, body, connection.getHeaderField("Location"))
+      return ProbeExchange.Response(status, body, connection.getHeaderField("Location"), connection.contentType)
     } catch (error: Exception) {
       return ControllerProbe.classifyFailure(error)
     } finally {

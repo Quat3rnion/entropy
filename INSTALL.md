@@ -747,7 +747,9 @@ services.
   use `127.0.0.1:0`; the OS selects the port.
 - `ENTROPY_CAPACITY` defaults to `2`. It sets the number of worker slots.
 - `ENTROPY_WEB_DIR` enables same-port panel files. If unset, only the API
-  is served. The image sets `/opt/entropy/web`; local launchers set
+  is served. Then the Android and desktop apps cannot connect to this port,
+  and the controller does not advertise itself with mDNS unless
+  `ENTROPY_MDNS=1`. The image sets `/opt/entropy/web`; local launchers set
   their bundled panel path.
 - `ENTROPY_REQUIRE_AUTH=1` forces sign-in. The image sets it. On a standalone
   controller, sign-in is off by default unless it was enabled in state.

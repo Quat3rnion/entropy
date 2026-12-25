@@ -12,11 +12,11 @@ This page lists operator-facing environment variables and profile defaults. Set 
 | --- | --- |
 | `ENTROPY_STATE_DIR` | `/var/lib/entropy` for the service; launchers use their own paths. |
 | `ENTROPY_LISTEN` | `127.0.0.1:8080`; container and app launchers set their own addresses. |
-| `ENTROPY_MDNS` | Unset; advertise `_entropy._tcp.local.` only when `ENTROPY_LISTEN` binds a non-loopback address. Set to `1` to force the advertisement on, or `0` to turn it off. |
+| `ENTROPY_MDNS` | Unset; advertise `_entropy._tcp.local.` only when `ENTROPY_LISTEN` binds a non-loopback address and `ENTROPY_WEB_DIR` is set. Set to `1` to force the advertisement on, or `0` to turn it off. |
 | `ENTROPY_MDNS_NAME` | Unset; the advertisement uses the host name as its instance name. Set a name to override it. |
 | `ENTROPY_CAPACITY` | `2` worker slots. |
 | `ENTROPY_BUILD_COMMANDS` | Unset; the builtin build command list is used. A comma-separated list of command prefixes that take a build slot. It applies only until the settings are saved in Control Center. See [Resource Guard](Resource-Guard). |
-| `ENTROPY_WEB_DIR` | Unset; the controller serves the API only. Set a panel directory to serve the web UI. |
+| `ENTROPY_WEB_DIR` | Unset; the controller serves the API only and does not advertise itself with mDNS. Set a panel directory to serve the web UI. The desktop and Android apps connect to an address that serves the panel. |
 | `ENTROPY_REQUIRE_AUTH` | Unset; sign-in is off on a new standalone controller. Set to `1` to require sign-in. |
 | `ENTROPY_ALLOW_OPEN_LISTEN` | Unset. While sign-in is off, the controller listens only on a loopback address. `ENTROPY_ALLOW_OPEN_LISTEN=1` allows another address. Then every client that reaches the address controls the controller. |
 | `TMPDIR` | Unset; the controller uses `scratch/` in the state directory (mode `0700`) for worktrees and temporary files. The controller does not start if it cannot write there. Cloned projects are in `projects/` in the state directory. |

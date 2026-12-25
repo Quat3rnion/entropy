@@ -174,10 +174,22 @@ fn run(
     let mut api = Api::new(Arc::new(controller)).with_listen_name(addr);
     // Before the listener is advertised or announced as ready.
     api.check_listen(address)?;
+    let web = std::env::var_os("ENTROPY_WEB_DIR");
+    let serves_panel = web.is_some();
+    if let Some(web) = web {
+        api = api
+            .with_panel(&PathBuf::from(web))
+            .map_err(|error| format!("Cannot open the panel at ENTROPY_WEB_DIR: {error}"))?;
+    }
     // Advertise the controller where the server starts listening. An mDNS
     // failure is a warning, never a stop: the controller serves on without
     // discovery.
-    let mdns = match harness::mdns::start(addr, address) {
+    let forced = harness::mdns::override_from(std::env::var("ENTROPY_MDNS").ok().as_deref());
+    let advertised = match harness::mdns::withheld_reason(addr, forced, serves_panel) {
+        Some(reason) => Err(reason.to_string()),
+        None => harness::mdns::start(addr, address),
+    };
+    let mdns = match advertised {
         Ok(responder) => responder,
         Err(error) => {
             eprintln!("mDNS advertisement is off: {error}");
@@ -207,11 +219,6 @@ fn run(
             pricing.shutdown();
             std::process::exit(0);
         });
-    }
-    if let Some(web) = std::env::var_os("ENTROPY_WEB_DIR") {
-        api = api
-            .with_panel(&PathBuf::from(web))
-            .map_err(|error| format!("Cannot open the panel at ENTROPY_WEB_DIR: {error}"))?;
     }
     if local {
         api = api.with_local_origin(address);

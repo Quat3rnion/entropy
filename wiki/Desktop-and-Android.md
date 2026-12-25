@@ -3,7 +3,7 @@
 Use a desktop package or the Android app as a client for a local or remote controller. A client does not remove controller-side access, policy, or sandbox limits.
 
 1. Start the AppImage or Flatpak on Linux, run the Windows desktop installer, or install the Android APK. Verify the release file first. Expected result: the app opens its first-run setup screen.
-2. Select local mode only when the app supports a local controller. Otherwise enter the trusted controller URL and connect. Expected result: the app opens the selected controller.
+2. Select local mode only when the app supports a local controller. Otherwise enter the trusted controller URL and connect. Expected result: the app opens the selected controller. Enter the address that serves the panel. A controller serves it only when `ENTROPY_WEB_DIR` is set; with a separate proxy, use the address of the proxy. The apps refuse a controller address without a panel.
 3. Create or use an owner account before you expose a new controller. Expected result: the panel shows an authenticated user.
 4. Add a remote model provider for local desktop or Android mode. Expected result: chat and model work can use that provider.
 5. Check the platform limits before you run a card. Expected result: you know which checks and tools are available on that client.

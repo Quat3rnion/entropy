@@ -67,6 +67,19 @@ pub fn should_advertise(listen: &str, override_enabled: Option<bool>) -> bool {
     }
 }
 
+/// Why the automatic decision stays silent for a controller that would
+/// otherwise advertise. Clients open the advertised address, so a controller
+/// without the panel must not offer it. ENTROPY_MDNS=1 still forces it.
+pub fn withheld_reason(
+    listen: &str,
+    override_enabled: Option<bool>,
+    serves_panel: bool,
+) -> Option<&'static str> {
+    (!serves_panel && override_enabled.is_none() && should_advertise(listen, None)).then_some(
+        "this controller does not serve the panel. Set ENTROPY_WEB_DIR, or set ENTROPY_MDNS=1 to advertise it.",
+    )
+}
+
 /// The TXT records: `path`, `scheme`, and `version`, and nothing else.
 /// The server cannot know whether it sits behind TLS, so the scheme is the
 /// configured public URL's scheme when one is set, else http.
@@ -200,6 +213,19 @@ mod tests {
         assert!(!should_advertise("192.168.1.5:8080", Some(false)));
         // ENTROPY_MDNS=1 forces it on, even on loopback.
         assert!(should_advertise("127.0.0.1:8080", Some(true)));
+    }
+
+    #[test]
+    fn a_controller_without_a_panel_does_not_advertise_itself() {
+        let reason = withheld_reason("0.0.0.0:8080", None, false).unwrap();
+        assert!(reason.contains("ENTROPY_WEB_DIR") && reason.contains("ENTROPY_MDNS=1"));
+        assert!(withheld_reason("192.168.1.5:8080", None, false).is_some());
+        assert_eq!(withheld_reason("0.0.0.0:8080", None, true), None);
+        // A forced or disabled advertisement is the operator's decision.
+        assert_eq!(withheld_reason("0.0.0.0:8080", Some(true), false), None);
+        assert_eq!(withheld_reason("0.0.0.0:8080", Some(false), false), None);
+        // Loopback never advertises, so there is nothing to explain.
+        assert_eq!(withheld_reason("127.0.0.1:8080", None, false), None);
     }
 
     #[test]

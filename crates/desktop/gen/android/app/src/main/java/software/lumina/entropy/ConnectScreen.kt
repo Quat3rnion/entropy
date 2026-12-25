@@ -223,6 +223,7 @@ internal class ConnectScreen(private val context: Context, private val actions: 
         resultPanel.addView(resultLine(signIn, R.color.entropy_text2))
       }
       is ProbeResult.NotEntropy -> resultPanel.addView(resultLine(context.getString(R.string.err_not_entropy), R.color.entropy_bad))
+      is ProbeResult.NoPanel -> resultPanel.addView(resultLine(context.getString(R.string.err_no_panel), R.color.entropy_bad))
       is ProbeResult.Failed -> resultPanel.addView(resultLine(describeFailure(result), R.color.entropy_bad))
     }
     setConnectEnabled(reachable)

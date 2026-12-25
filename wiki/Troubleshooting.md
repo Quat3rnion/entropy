@@ -2,7 +2,7 @@
 
 Use the symptom to choose a check. Stop when the result does not match the expected result.
 
-1. **The web panel does not open.** Check whether `ENTROPY_WEB_DIR` points to the panel files. If it is unset, the controller serves only the API. Expected result: the panel loads from the configured directory or a separate proxy.
+1. **The web panel does not open.** Check whether `ENTROPY_WEB_DIR` points to the panel files. If it is unset, the controller serves only the API. Expected result: the panel loads from the configured directory or a separate proxy. If the app says that the address "is an Entropy controller, but it does not serve the panel", enter the address of the panel, which often uses a different port, or set `ENTROPY_WEB_DIR` on the controller. **Find nearby** does not list a controller without a panel.
 2. **The health check passes, but a card cannot run.** Check the sandbox status and the host's Bubblewrap and user-namespace support. Expected result: worker isolation reports ready; an HTTP health response alone is not enough.
 3. **A provider test fails.** Check the endpoint, model, protocol, and credential source on the controller host. Expected result: the test reports a real connection result and any discovered model IDs.
 4. **The provider concurrency controls are unavailable.** If the page says, "This controller does not offer concurrency caps," the controller does not support caps. Use a controller release that supports caps. If the page says, "The controller did not report access for this action," report a controller/panel access-hint issue. Changing a role will not add a missing hint. If the page says, "Needs the admin role," sign in as Admin or Owner. Expected result: the panel shows cap controls and an accurate access hint.

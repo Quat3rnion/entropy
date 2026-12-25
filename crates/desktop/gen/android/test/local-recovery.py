@@ -17,6 +17,7 @@ Scenarios:
   mainframe                                       4.03: main-frame error shows a
     persistent Retry + Switch panel; HTTP-failure and offline->online retries
     recover the same controller
+  nopanel  an address without a panel is refused; a saved one shows Retry/Switch
   back                                            4.03: Back returns one trusted
     route before exit instead of leaving the app
   all                                             everything above, in order
@@ -54,6 +55,7 @@ STARTUP_TIMEOUT_MSG = "did not start"
 STARTUP_EXITED_MSG = "stopped before"
 STARTUP_BUNDLE_MSG = "incomplete"
 PANEL_FAILED_MSG = "Cannot load the controller page"
+NO_PANEL_MSG = "does not serve the panel"
 LEGACY_TOAST = "Cannot start the controller on this phone"
 TOAST_ERROR = "Cannot open the controller"
 PANEL_LOADED = ["No project open", "Open the Projects page"]
@@ -83,19 +85,38 @@ class MockController(threading.Thread):
 
     def __init__(self, mode):
         super().__init__(daemon=True)
-        self.mode = mode  # refuse | http503
+        self.mode = mode  # refuse | http503 | apionly | lostpanel
 
         outer = self
 
         class Handler(socketserver.BaseRequestHandler):
             def handle(self):
-                line = self.request.makefile("rb").readline().decode(errors="replace")
+                reader = self.request.makefile("rb")
+                line = reader.readline().decode(errors="replace")
+                agent = ""
+                for header in iter(reader.readline, b""):
+                    if header in (b"\r\n", b"\n"):
+                        break
+                    if header.lower().startswith(b"user-agent:"):
+                        agent = header.decode(errors="replace")
+                # The WebView names Mozilla; the address probe does not.
+                webview = "Mozilla" in agent
                 parts = line.split(" ")
                 path = parts[1] if len(parts) >1 else "/"
                 if path.startswith("/api/health"):
                     body = b'{"status":"ok","version":"mock"}'
                     self.request.sendall(
                         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
+                elif not path.startswith("/api/") and outer.mode != "apionly" and not webview:
+                    body = b"<title>mock panel</title>"
+                    self.request.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+                        b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
+                elif outer.mode in ("apionly", "lostpanel"):
+                    body = b'{"error":"sign in required"}'
+                    self.request.sendall(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n"
                         b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
                 elif outer.mode == "refuse":
                     pass  # no answer at all
@@ -318,12 +339,12 @@ def reset():
     time.sleep(2.0)
 
 
-def type_address(tag, port):
+def type_address(tag, port, host="10.0.2.2"):
     field = find(tag, "android.widget.EditText", "class", exact=True)
     if field is None:
         raise RuntimeError("address field not found")
     tap(field)
-    adb("shell", "input", "text", f"http://10.0.2.2:{port}")
+    adb("shell", "input", "text", f"http://{host}:{port}")
     # The open keyboard clips the dump viewport; the Check button sits below it.
     adb("shell", "input", "keyevent", "111")
     time.sleep(0.8)
@@ -337,10 +358,10 @@ def type_address(tag, port):
         time.sleep(0.6)
 
 
-def connect_to(port, tag):
+def connect_to(port, tag, host="10.0.2.2"):
     """Onboarding -> connect screen -> check -> connect through the prompt."""
     tap_text(tag, "Connect to a controller")
-    type_address(tag, port)
+    type_address(tag, port, host)
 
 
 def make_variants(base_apk, out_dir):
@@ -483,6 +504,107 @@ def scenario_mainframe(base_apk, server_bin, panel_dir):
         scratch.stop()
 
 
+def scenario_nopanel(base_apk):
+    """An API-only address is refused; a saved one that lost its panel recovers."""
+    print(adb("install", "-r", "-g", str(base_apk)), flush=True)
+    mock = MockController("apionly")
+    mock.start()
+    try:
+        reset()
+        tap_text("nopanel", "Connect to a controller")
+        field = find("nopanel", "android.widget.EditText", "class", exact=True)
+        if field is None:
+            return False, "address field not found"
+        tap(field)
+        adb("shell", "input", "text", f"http://10.0.2.2:{mock.port}")
+        adb("shell", "input", "keyevent", "111")
+        time.sleep(0.8)
+        tap_text("nopanel", "Check address")
+        if wait("nopanel-result", [NO_PANEL_MSG], timeout=20) is None:
+            return False, "an API-only address was not refused"
+        if find("nopanel-result", "Connect", exact=True) is not None:
+            return False, "Connect is offered for an address without a panel"
+        if find("nopanel-result", f"10.0.2.2:{mock.port}") is None:
+            return False, "the typed address was not kept"
+        mock.set_mode("lostpanel")
+        reset()
+        connect_to(mock.port, "lostpanel")
+        for tag in ("lostpanel", "lostpanel-restart"):
+            if tag == "lostpanel-restart":
+                adb("shell", "am", "force-stop", PKG)
+                adb("shell", "am", "start", "-W", "-n", f"{PKG}/.MainActivity")
+                time.sleep(2.0)
+                accept = wait(tag, ["Connect anyway"], timeout=3, exact=True)
+                if accept is not None:
+                    tap(accept[1])
+            if wait(tag, [PANEL_FAILED_MSG], timeout=30) is None:
+                return False, f"{tag}: no recovery screen"
+            time.sleep(3.0)  # late page callbacks must not undo it
+            if find(tag, "sign in required") is not None:
+                return False, f"{tag}: the raw answer is on the screen"
+            if find(tag, RETRY, exact=True) is None or find(tag, SWITCH, exact=True) is None:
+                return False, f"{tag}: Retry or Switch is missing"
+        return True, "API-only address refused; a saved one shows Retry and Switch, also after a restart"
+    finally:
+        mock.stop()
+
+
+def scenario_insets(base_apk, server_bin, panel_dir):
+    """The shell pads for the system insets, so the page must get none of them.
+
+    PANEL must show "safe <top> <right> <bottom> <left> height <innerHeight>" from
+    env(safe-area-inset-*) with viewport-fit=cover, and hold one text input.
+    """
+    print(adb("install", "-r", "-g", str(base_apk)), flush=True)
+    print(adb("shell", "dumpsys", "webviewupdate").split("Current WebView package")[-1].splitlines()[0], flush=True)
+    scratch = ScratchController(server_bin, panel_dir)
+    scratch.start()
+    overlays = "com.android.internal.systemui.navbar."
+    cutout = "com.android.internal.display.cutout.emulation.tall"
+    problems, seen = [], []
+
+    def measure(label):
+        time.sleep(2.0)
+        found = wait("insets-" + label, ["safe "], timeout=30)
+        if found is None:
+            problems.append(f"{label}: no reading")
+            return None
+        values = list(map(int, re.findall(r"\d+", found[1].get("text"))))
+        seen.append(f"{label}={values}")
+        if values[:4] != [0, 0, 0, 0]:
+            problems.append(f"{label}: the page got insets {values[:4]}")
+        shot = subprocess.run([ADB, "-s", SERIAL, "exec-out", "screencap", "-p"], capture_output=True).stdout
+        (EVIDENCE / f"insets-{label}.png").write_bytes(shot)
+        return values[4]
+
+    try:
+        reset()
+        # Without sign-in the controller accepts loopback host names only.
+        adb("reverse", f"tcp:{scratch.port}", f"tcp:{scratch.port}")
+        connect_to(scratch.port, "insets", "127.0.0.1")
+        adb("shell", "cmd", "overlay", "enable", cutout, fail=False)
+        for mode in ("gestural", "threebutton"):
+            adb("shell", "cmd", "overlay", "enable-exclusive", "--category", overlays + mode, fail=False)
+            closed = measure(mode)
+            field = find("insets-field", "android.widget.EditText", "class", exact=True)
+            if field is not None and closed is not None:
+                tap(field)
+                opened = measure(mode + "-keyboard")
+                if opened is not None and opened >= closed:
+                    problems.append(f"{mode}: the keyboard did not shrink the page")
+                adb("shell", "input", "keyevent", "111")
+            adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
+            adb("shell", "settings", "put", "system", "user_rotation", "1")
+            measure(mode + "-landscape")
+            adb("shell", "settings", "put", "system", "user_rotation", "0")
+        return not problems, "; ".join(problems or ["no inset reaches the page"]) + " | " + " ".join(seen)
+    finally:
+        adb("shell", "settings", "put", "system", "user_rotation", "0", fail=False)
+        adb("shell", "cmd", "overlay", "disable", cutout, fail=False)
+        adb("shell", "cmd", "overlay", "enable-exclusive", "--category", overlays + "gestural", fail=False)
+        scratch.stop()
+
+
 def scenario_back(base_apk, server_bin, panel_dir):
     """4.03: Back returns one trusted route before exit."""
     print(adb("install", "-r", "-g", str(base_apk)), flush=True)
@@ -572,7 +694,7 @@ def main():
     parser.add_argument("apk")
     parser.add_argument("--scenario", default="all",
                         choices=["all", "variants", "startup-exit", "startup-timeout",
-                                 "startup-nobundle", "cancel", "mainframe", "back", "a11y"])
+                                 "startup-nobundle", "cancel", "nopanel", "insets", "mainframe", "back", "a11y"])
     parser.add_argument("--server", default="/home/quaternion/Projects/Entropy/target/release/entropy-server")
     parser.add_argument("--panel", default="/home/quaternion/Projects/Entropy/target/entropy-web")
     args = parser.parse_args()
@@ -596,6 +718,8 @@ def main():
         "startup-nobundle": lambda: scenario_startup_failure(variants_dir / "variant-nobundle.apk"),
         "cancel": lambda: scenario_cancel(variants_dir / "variant-slow.apk"),
         "startup-timeout": lambda: scenario_startup_failure(variants_dir / "variant-slow.apk", timeout_case=True),
+        "nopanel": lambda: scenario_nopanel(base_apk),
+        "insets": lambda: scenario_insets(base_apk, args.server, args.panel),
         "mainframe": lambda: scenario_mainframe(base_apk, args.server, args.panel),
         "back": lambda: scenario_back(base_apk, args.server, args.panel),
         "a11y": lambda: scenario_a11y(base_apk, args.server, args.panel),
@@ -603,6 +727,7 @@ def main():
     names = list(scenarios) if args.scenario == "all" else [args.scenario]
     if args.scenario == "all":
         names.remove("a11y")  # a11y runs standalone (it changes font_scale)
+        names.remove("insets")  # needs its own PANEL, see scenario_insets
     failures = 0
     for name in names:
         try:

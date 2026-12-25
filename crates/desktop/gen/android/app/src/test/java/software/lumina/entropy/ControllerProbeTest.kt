@@ -1,6 +1,7 @@
 package software.lumina.entropy
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -12,11 +13,16 @@ import javax.net.ssl.SSLHandshakeException
 
 class ControllerProbeTest {
   /** Records every URL the probe asked for and answers from a fixed table. */
-  private class FakeFetcher(private val answers: Map<String, ProbeExchange>) : ProbeFetcher {
+  private class FakeFetcher(
+    private val answers: Map<String, ProbeExchange>,
+    private val panel: Boolean = true,
+  ) : ProbeFetcher {
     val requested = mutableListOf<String>()
     override fun fetch(url: String): ProbeExchange {
       requested.add(url)
-      return answers[url] ?: ProbeExchange.Response(404, "", null)
+      return answers[url]
+        ?: if (panel && "/api/" !in url) ProbeExchange.Response(200, "<title>Panel</title>", null, "text/html")
+        else ProbeExchange.Response(404, "", null)
     }
   }
 
@@ -43,7 +49,7 @@ class ControllerProbeTest {
       ProbeResult.Reachable(base, "0.3.1", encrypted = true, signInNeeded = false),
       result,
     )
-    assertEquals(listOf("$base/api/health", "$base/api/auth/state"), fetcher.requested)
+    assertEquals(listOf("$base/api/health", "$base/", "$base/api/auth/state"), fetcher.requested)
   }
 
   @Test
@@ -136,6 +142,7 @@ class ControllerProbeTest {
       listOf(
         "https://10.0.2.2:8080/api/health",
         "http://10.0.2.2:8080/api/health",
+        "http://10.0.2.2:8080/",
         "http://10.0.2.2:8080/api/auth/state",
       ),
       fetcher.requested,
@@ -197,6 +204,90 @@ class ControllerProbeTest {
       ControllerProbe.probe(parse("https://only.example"), secure),
     )
     assertEquals(listOf("https://only.example/api/health"), secure.requested)
+  }
+
+  /** A healthy controller at [base] whose entry page at [page] answers [panel]. */
+  private fun probeWithPanel(
+    address: String,
+    panel: Map<String, ProbeExchange>,
+  ): Pair<ProbeResult, List<String>> {
+    val base = address.trimEnd('/')
+    val fetcher = FakeFetcher(mapOf(
+      "$base/api/health" to ProbeExchange.Response(200, health(), null),
+      "$base/api/auth/state" to ProbeExchange.Response(200, okAuth, null),
+    ) + panel, panel = false)
+    return ControllerProbe.probe(parse(address), fetcher) to fetcher.requested
+  }
+
+  private fun page(status: Int = 200, type: String? = "text/html; charset=utf-8") =
+    ProbeExchange.Response(status, "", null, type)
+
+  @Test
+  fun refusesAControllerThatDoesNotServeThePanel() {
+    for (answer in listOf(
+      page(401, "application/json"),
+      page(404, "text/plain"),
+      page(200, "application/json"),
+      page(200, null),
+    )) {
+      val (result, _) = probeWithPanel("http://10.0.0.1:8080", mapOf("http://10.0.0.1:8080/" to answer))
+      assertEquals(answer.toString(), ProbeResult.NoPanel, result)
+    }
+  }
+
+  @Test
+  fun neverDowngradesToHttpBecauseAnHttpsControllerHasNoPanel() {
+    val (result, requested) = probeWithPanel("https://api.example", mapOf("https://api.example/" to page(401)))
+    assertEquals(ProbeResult.NoPanel, result)
+    val bare = FakeFetcher(mapOf(
+      "https://api.example/api/health" to ProbeExchange.Response(200, health(), null),
+      "https://api.example/" to ProbeExchange.Failure(FailureKind.Refused, null),
+    ), panel = false)
+    assertTrue(ControllerProbe.probe(parse("api.example"), bare) is ProbeResult.Failed)
+    assertTrue((requested + bare.requested).none { it.startsWith("http://") })
+  }
+
+  @Test
+  fun findsAPanelUnderAPathPrefixAndBehindASameOriginRedirect() {
+    val (prefix, requested) = probeWithPanel(
+      "https://host.example/entropy",
+      mapOf(
+        "https://host.example/entropy" to ProbeExchange.Response(301, "", "/entropy/"),
+        "https://host.example/entropy/" to page(),
+      ),
+    )
+    assertTrue(prefix.toString(), prefix is ProbeResult.Reachable)
+    assertEquals("https://host.example/entropy", (prefix as ProbeResult.Reachable).base)
+    assertTrue("https://host.example/entropy/" in requested)
+
+    val (relative, _) = probeWithPanel("https://host.example", mapOf(
+      "https://host.example/" to ProbeExchange.Response(302, "", "login"),
+      "https://host.example/login" to page(),
+    ))
+    assertTrue(relative.toString(), relative is ProbeResult.Reachable)
+  }
+
+  @Test
+  fun treatsAGatewayAsTheDesktopRuleDoes() {
+    // A sign-in page served as HTML on this origin is accepted.
+    val (html, _) = probeWithPanel("https://gate.example", mapOf("https://gate.example/" to page()))
+    assertTrue(html is ProbeResult.Reachable)
+    // The app cannot follow a gateway to another origin, and does not ask it.
+    val (away, requested) = probeWithPanel("https://gate.example", mapOf(
+      "https://gate.example/" to ProbeExchange.Response(302, "", "https://sso.example/login"),
+    ))
+    assertEquals(ProbeResult.NoPanel, away)
+    assertTrue(requested.none { "sso.example" in it })
+  }
+
+  @Test
+  fun knowsFromTheDocumentTypeThatASavedControllerHasNoPanel() {
+    assertTrue(ControllerProbe.lacksPanel("\"application/json\""))
+    assertTrue(ControllerProbe.lacksPanel("\"text/plain\""))
+    assertFalse(ControllerProbe.lacksPanel("\"text/html\""))
+    // No answer from the page is not proof.
+    assertFalse(ControllerProbe.lacksPanel("null"))
+    assertFalse(ControllerProbe.lacksPanel(null))
   }
 
   @Test

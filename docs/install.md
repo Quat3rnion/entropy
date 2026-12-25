@@ -310,9 +310,15 @@ passwords. Run a debug build for local tests; it does not use those keys.
 On first start, select **Run on this phone** or **Connect to a controller**.
 To change modes, open **Controller menu** and select **Switch controller**.
 For a remote controller, enter a URL or an address such as `192.168.1.10:8080`.
+Enter the address that serves the panel. The controller serves the panel only
+when `ENTROPY_WEB_DIR` is set. With a separate proxy for the panel, enter the
+address of the proxy, which often uses a different port. If the address is a
+controller without a panel, the app says so and does not save it.
 Select **Check address**. Without a scheme, the app tries HTTPS first and
 can fall back to HTTP. Enter `https://` explicitly to require encryption.
-Check the address and connection status before you select **Connect**.
+Check the address and connection status before you select **Connect**. If a
+saved address stops serving the panel, select **Try again** or
+**Switch controller**.
 
 If you see **Not encrypted**, other users on the network can read or change
 the traffic, including sign-in data. Use HTTPS whenever possible. The app
@@ -437,8 +443,10 @@ name, the listen port, and the controller version. An announcement never
 carries a token, a user name, or project data.
 
 The controller advertises only when `ENTROPY_LISTEN` binds a non-loopback
-address. Set `ENTROPY_MDNS=1` to force an advertisement on a loopback
-listen address, or `ENTROPY_MDNS=0` to turn the advertisement off. Set
+address and `ENTROPY_WEB_DIR` is set, because clients open the advertised
+address. Without a panel it writes one log line with the reason. Set
+`ENTROPY_MDNS=1` to force an advertisement on a loopback listen address or
+without a panel, or `ENTROPY_MDNS=0` to turn the advertisement off. Set
 `ENTROPY_MDNS_NAME` to name the instance instead of the host name. The TXT
 records carry `path=/`, the scheme of `ENTROPY_PUBLIC_URL` when you set it,
 and the controller version. A failed advertisement logs a warning; the

@@ -57,6 +57,7 @@
     <string name="err_tls">The secure connection failed.</string>
     <string name="err_network">Could not reach the server.</string>
     <string name="err_not_entropy">That address is not an Entropy controller.</string>
+    <string name="err_no_panel">This address is an Entropy controller, but it does not serve the panel. Enter the address of the panel, which often uses a different port. As an alternative, set ENTROPY_WEB_DIR on the controller.</string>
     <string name="err_invalid_address">Use a full URL, a host, or host:port, without credentials, a query, or a fragment.</string>
 
     <!-- Top bar and menu -->
