@@ -1098,6 +1098,7 @@ fn invoke(
                 cwd: parsed.cwd,
                 env: parsed.env,
                 script: String::new(),
+                host: true,
             });
         }
     }
