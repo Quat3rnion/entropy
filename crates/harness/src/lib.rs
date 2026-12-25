@@ -101,6 +101,7 @@ pub(crate) mod glob_pattern;
 mod goals;
 mod grep;
 mod harness_notice;
+mod history;
 mod hosts;
 pub mod instructions;
 pub mod interactions;

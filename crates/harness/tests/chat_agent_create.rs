@@ -885,10 +885,14 @@ fn create_visible(request: &Value) -> bool {
     })
 }
 
+/// The results of the turn in progress. Earlier turns come before it.
 fn tool_results(request: &Value) -> Vec<&str> {
-    request["messages"]
-        .as_array()
-        .unwrap()
+    let messages = request["messages"].as_array().unwrap();
+    let start = messages
+        .iter()
+        .rposition(|message| message["role"] == "user")
+        .unwrap_or(0);
+    messages[start..]
         .iter()
         .filter(|message| message["role"] == "tool")
         .map(|message| message["content"].as_str().unwrap())

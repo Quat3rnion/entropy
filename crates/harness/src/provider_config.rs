@@ -168,7 +168,16 @@ const RESERVED_HEADER_NAMES: [&str; 4] =
 /// Reasoning effort levels this store accepts. The set is deliberately the
 /// union the current vendors name; t_83963401 maps a level per provider and
 /// reports an honest unsupported state instead of guessing.
-pub const REASONING_EFFORT_LEVELS: [&str; 5] = ["none", "minimal", "low", "medium", "high"];
+pub const REASONING_EFFORT_LEVELS: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Whether the endpoint is on `domain` or below it.
+pub(crate) fn host_is(endpoint: &str, domain: &str) -> bool {
+    url::Url::parse(endpoint).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host == domain || host.ends_with(&format!(".{domain}")))
+    })
+}
 
 /// Largest whole-request timeout, in seconds (one day).
 pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 86_400;
@@ -265,6 +274,14 @@ impl ProviderConfig {
             }
         }
         Ok(())
+    }
+
+    /// DeepSeek requires the reasoning of every earlier tool call to come
+    /// back. It is not stored, so earlier calls go to it as plain text.
+    pub(crate) fn plain_call_history(&self) -> bool {
+        self.endpoint
+            .as_deref()
+            .is_some_and(|endpoint| host_is(endpoint, "deepseek.com"))
     }
 
     /// The reasoning effort level configured for `model`, when the operator

@@ -7,7 +7,7 @@ import {keepAuth} from './management.js';
 // Header names the controller sets itself; a custom header may not replace one.
 export const RESERVED_HEADER_NAMES = ['authorization', 'content-type', 'content-length', 'host'];
 // The reasoning effort levels this store accepts, in the controller's order.
-export const REASONING_EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high'];
+export const REASONING_EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const MAX_REQUEST_TIMEOUT_SECS = 86400;
 export const MAX_PROVIDER_RETRIES = 10;
 export const MAX_RETRY_BASE_DELAY_MS = 60000;

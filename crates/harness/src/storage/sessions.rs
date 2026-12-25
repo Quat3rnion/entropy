@@ -185,6 +185,14 @@ impl SessionStorage for SurrealStorage {
         })
     }
 
+    fn profile_boundary(&self, id: &str) -> Result<i64, SessionError> {
+        self.db.transaction(|tx| {
+            tx.get(EVIDENCE, id)
+                .map(|boundary| boundary.unwrap_or(0_i64))
+                .map_err(SessionError::Io)
+        })
+    }
+
     fn operator_evidence(
         &self,
         project: &str,

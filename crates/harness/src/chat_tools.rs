@@ -12,7 +12,8 @@
 //! model exactly as it runs on the scripted one.
 
 use crate::agent::{
-    AgentError, InferenceRoute, ModelAdapter, ModelMessage, ModelResponse, ModelUsage, ToolCall,
+    AgentError, InferenceRoute, ModelAdapter, ModelMessage, ModelResponse, ModelUsage, Phase,
+    Reply, StopKind, ToolCall,
 };
 use crate::chat_model::{
     classify_failure, join_url, read_sse_lines, retry_stance, Accumulator, ChatEvent,
@@ -44,6 +45,8 @@ pub struct Turn {
     /// The provider ended this turn at its output-token limit. The text and
     /// any tool calls are partial and must not be treated as a usable reply.
     pub truncated: bool,
+    pub stop: StopKind,
+    reply: Reply,
     reported: ReportedUsage,
 }
 
@@ -134,6 +137,55 @@ fn is_event_stream(response: &reqwest::Response) -> bool {
         .get("content-type")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"))
+}
+
+/// Provider items go back only to the provider and model that made them.
+fn replay_key(provider: &ProviderConfig) -> String {
+    format!("{}\n{}", provider.id, provider.model)
+}
+
+/// The saved thinking level of the model. Bounded model-only requests keep
+/// the provider default.
+fn effort<'a>(io: &RequestIo<'_>, provider: &'a ProviderConfig) -> Option<&'a str> {
+    let level = provider
+        .reasoning_effort_for(&provider.model)
+        .filter(|_| io.response_limit.is_none());
+    // Protocols differ in their lowest and highest values.
+    let level = level.map(|level| match (provider.protocol, level) {
+        _ if oauth::vendor(provider) == Some(Vendor::Codex) => level,
+        (ProviderProtocol::Anthropic, "none" | "minimal") => "low",
+        (ProviderProtocol::Gemini, "none") => "minimal",
+        (ProviderProtocol::Gemini, "max") => "xhigh",
+        _ => level,
+    });
+    io.effort.replace(level.map(str::to_owned));
+    level
+}
+
+/// A refusal that names the thinking level parameter, with the provider's own
+/// reason.
+fn effort_refusal(level: &str, body: &[u8], secret: Option<&str>) -> Option<String> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let reason = [&body["error"]["message"], &body["detail"], &body["message"]]
+        .into_iter()
+        .find_map(Value::as_str)?;
+    let param = body["error"]["param"].as_str().unwrap_or_default();
+    [
+        "reasoning_effort",
+        "reasoning.effort",
+        "output_config",
+        "thinkingLevel",
+        "thinking_level",
+    ]
+    .iter()
+    .any(|name| param.contains(name) || reason.contains(name))
+    .then(|| {
+        let reason: String = redact_error(reason.as_bytes(), secret)
+            .chars()
+            .take(300)
+            .collect();
+        format!("HTTP 400: the provider refused the thinking level '{level}': {reason}")
+    })
 }
 
 fn request_status_error(
@@ -245,7 +297,13 @@ fn request_status_error(
             retry_after,
             rejected_before_inference: false,
         },
-        FailureKind::Permanent => ChatModelError::Http(message),
+        FailureKind::Permanent => ChatModelError::Http(
+            (status == 400)
+                .then(|| io.effort.borrow().clone())
+                .flatten()
+                .and_then(|level| effort_refusal(&level, &snippet, secret))
+                .unwrap_or(message),
+        ),
     }
 }
 
@@ -397,6 +455,10 @@ struct RequestIo<'a> {
     unexpected_output: std::cell::Cell<bool>,
     /// The last HTTP answer refused the request before a model worked on it.
     refused: std::cell::Cell<bool>,
+    /// The thinking level of the request in flight.
+    effort: std::cell::RefCell<Option<String>>,
+    /// The provider refused replayed items: leave them out.
+    no_replay: std::cell::Cell<bool>,
 }
 
 impl<'a> RequestIo<'a> {
@@ -426,6 +488,8 @@ impl<'a> RequestIo<'a> {
             stream_limit_hit: Default::default(),
             unexpected_output: Default::default(),
             refused: Default::default(),
+            effort: Default::default(),
+            no_replay: Default::default(),
         })
     }
 
@@ -1651,6 +1715,13 @@ fn retryable_before_first_event(error: &ChatModelError) -> bool {
     }
 }
 
+fn mark_truncated(mut turn: Turn) -> Turn {
+    if turn.truncated {
+        turn.stop = StopKind::Truncated;
+    }
+    turn
+}
+
 /// `provider_output` is set when the provider produces output this turn, of
 /// any kind: the OAuth redaction hold records the text deltas it keeps back,
 /// and the Codex decoder records any output item it accumulates, including
@@ -1709,7 +1780,7 @@ fn converse_with(
     else {
         let turn = run(sink, &output);
         *provider_output = output.get();
-        return turn;
+        return turn.map(mark_truncated);
     };
     // Hold OAuth response deltas until we can redact across chunk boundaries.
     // Do not let a credential echoed by a vendor into a tool argument reach
@@ -1723,7 +1794,7 @@ fn converse_with(
         other => other,
     });
     *provider_output = output.get();
-    let mut turn = attempt?;
+    let mut turn = mark_truncated(attempt?);
     // A scrubbed answer is not the exact verdict for a model-only request.
     io.reject_output_if(turn.text.contains(secret));
     let scrub = |text: &mut String| *text = text.replace(secret, "[redacted]");
@@ -1733,6 +1804,14 @@ fn converse_with(
         scrub(&mut call.id);
         scrub(&mut call.name);
         oauth::scrub_values(&mut call.arguments, secret);
+    }
+    if turn
+        .reply
+        .items
+        .iter()
+        .any(|item| item.to_string().contains(secret))
+    {
+        turn.reply.items.clear();
     }
     if !turn.thinking.is_empty() {
         sink(ChatEvent::Thinking(turn.thinking.clone()));
@@ -1745,10 +1824,20 @@ fn converse_with(
 
 // ---------------------------------------------------------------- OpenAI --
 
-fn openai_messages(messages: &[ModelMessage]) -> Vec<Value> {
-    messages
+/// The messages, and whether they carry reasoning back. `key` names the
+/// target whose own reasoning returns with its tool calls.
+fn openai_messages(messages: &[ModelMessage], key: Option<&str>) -> (Vec<Value>, bool) {
+    let mut reply: Option<&Reply> = None;
+    let mut carried = false;
+    let messages = messages
         .iter()
-        .map(|message| match message {
+        .filter(|message| match message {
+            ModelMessage::Assistant { text, tool_calls } => {
+                !text.is_empty() || !tool_calls.is_empty()
+            }
+            _ => true,
+        })
+        .filter_map(|message| Some(match message {
             ModelMessage::System(text) => json!({"role": "system", "content": text}),
             ModelMessage::User(text) => json!({"role": "user", "content": text}),
             ModelMessage::UserImages { text, images } => {
@@ -1776,13 +1865,30 @@ fn openai_messages(messages: &[ModelMessage]) -> Vec<Value> {
                         }))
                         .collect::<Vec<_>>());
                 }
+                let own = reply.take().filter(|reply| {
+                    !tool_calls.is_empty() && key == Some(reply.key.as_str())
+                });
+                if let Some(fields) = own
+                    .and_then(|reply| reply.items.first())
+                    .and_then(Value::as_object)
+                {
+                    for (name, field) in fields {
+                        value[name.as_str()] = field.clone();
+                        carried = true;
+                    }
+                }
                 value
             }
             ModelMessage::ToolResult { id, output } => {
                 json!({"role": "tool", "tool_call_id": id, "content": output})
             }
-        })
-        .collect()
+            ModelMessage::Reply(next) => {
+                reply = Some(next);
+                return None;
+            }
+        }))
+        .collect();
+    (messages, carried)
 }
 
 /// Apply the provider's custom request headers to an async (streaming)
@@ -1810,9 +1916,14 @@ fn openai(
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
+    let key = replay_key(provider);
+    // OpenAI's own endpoint does not take the field.
+    let key = (!io.no_replay.get() && !crate::provider_config::host_is(endpoint, "openai.com"))
+        .then_some(key.as_str());
+    let (converted, carried) = openai_messages(messages, key);
     let mut body = json!({
         "model": provider.model,
-        "messages": openai_messages(messages),
+        "messages": converted,
         "max_tokens": if io.response_limit.is_some() { 2048 } else { crate::agent::reply_budget(provider.context_window(&provider.model)) },
         "stream": true,
         "stream_options": {"include_usage": true},
@@ -1821,6 +1932,9 @@ fn openai(
         // Local structured triage shares the output budget with reasoning.
         body["max_tokens"] = json!(4096);
         body["response_format"] = format.clone();
+    }
+    if let Some(level) = effort(io, provider) {
+        body["reasoning_effort"] = json!(level);
     }
     if !tools.is_empty() {
         body["tools"] = json!(tools
@@ -1836,12 +1950,21 @@ fn openai(
             .collect::<Vec<_>>());
     }
     let started = Instant::now();
-    let mut request = io.client.post(join_url(endpoint, "chat/completions"));
-    request = apply_provider_headers(request, provider);
-    if let Some(secret) = secret {
-        request = oauth::authenticate_async(request, provider, secret);
+    let send = |body: &Value| {
+        let mut request = io.client.post(join_url(endpoint, "chat/completions"));
+        request = apply_provider_headers(request, provider);
+        if let Some(secret) = secret {
+            request = oauth::authenticate_async(request, provider, secret);
+        }
+        io.run(|| request.json(body).send())
+    };
+    let mut response = send(&body)?;
+    // A server that refuses the field has not run the model: send once without.
+    if matches!(response.status().as_u16(), 400 | 422) && carried {
+        io.no_replay.set(true);
+        body["messages"] = json!(openai_messages(messages, None).0);
+        response = send(&body)?;
     }
-    let response = io.run(|| request.json(&body).send())?;
     if !response.status().is_success() {
         return Err(request_status_error(io, response, secret));
     }
@@ -1857,6 +1980,28 @@ fn openai(
     // index -> (id, name, arguments text)
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
     let mut truncated = false;
+    let mut reasoning = String::new();
+    let mut details: Vec<Value> = Vec::new();
+    let mut finish = String::new();
+    let mut refused = false;
+    let mut keep = |message: &Value| {
+        if let Some(text) = ["reasoning_content", "reasoning"]
+            .iter()
+            .find_map(|name| message[*name].as_str())
+        {
+            reasoning.push_str(text);
+        }
+        details.extend(
+            message["reasoning_details"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        refused |= message["refusal"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty());
+    };
     let mut usage = |usage: &Value, sample: &mut UsageSample| {
         if usage.is_object() {
             reported.observe(
@@ -1907,7 +2052,11 @@ fn openai(
             if choice["finish_reason"].as_str() == Some("length") {
                 truncated = true;
             }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                finish = reason.to_owned();
+            }
             let delta = &choice["delta"];
+            keep(delta);
             io.reject_output_if(openai_non_text(delta));
             for key in ["reasoning_content", "reasoning"] {
                 if let Some(text) = delta[key].as_str() {
@@ -1966,6 +2115,11 @@ fn openai(
         if choice["finish_reason"].as_str() == Some("length") {
             truncated = true;
         }
+        finish = choice["finish_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        keep(message);
         for key in ["reasoning_content", "reasoning"] {
             if let Some(text) = message[key].as_str() {
                 acc.reasoning(text);
@@ -1996,7 +2150,27 @@ fn openai(
     }
     sample.latency_ms = (started.elapsed().as_millis() as u64).max(1);
     let completion = acc.finish(sample);
+    let stop = if refused || finish == "content_filter" {
+        StopKind::Refused
+    } else if finish == "tool_calls" && calls.values().all(|(_, name, _)| name.is_empty()) {
+        StopKind::Empty
+    } else {
+        StopKind::Final
+    };
+    let items = if !details.is_empty() {
+        vec![json!({ "reasoning_details": details })]
+    } else if !reasoning.is_empty() {
+        vec![json!({ "reasoning_content": reasoning })]
+    } else {
+        Vec::new()
+    };
     Ok(Turn {
+        stop,
+        reply: Reply {
+            key: replay_key(provider),
+            items,
+            ..Default::default()
+        },
         text: completion.text,
         thinking: completion.thinking,
         tool_calls: calls
@@ -2028,20 +2202,20 @@ fn openai_non_text(message: &Value) -> bool {
             && !message["tool_calls"].as_array().is_some_and(Vec::is_empty))
 }
 
-fn codex(
-    io: &RequestIo<'_>,
+/// The Responses input, and whether it holds replayed provider items.
+fn codex_input(
     provider: &ProviderConfig,
-    endpoint: &str,
-    secret: Option<&str>,
     messages: &[ModelMessage],
-    tools: &[Value],
-    sink: &mut dyn FnMut(ChatEvent),
-    provider_output: &std::cell::Cell<bool>,
-) -> Result<Turn, ChatModelError> {
+    replay: bool,
+) -> (Vec<Value>, bool) {
+    let key = replay_key(provider);
     let mut input = Vec::new();
+    let mut reply: Option<&Reply> = None;
+    let mut replayed = false;
     for message in messages {
         match message {
             ModelMessage::System(_) => {}
+            ModelMessage::Reply(next) => reply = Some(next),
             ModelMessage::User(text) => {
                 input.push(json!({"role":"user","content":[{"type":"input_text","text":text}]}))
             }
@@ -2053,9 +2227,23 @@ fn codex(
                 input.push(json!({"role":"user","content":parts}));
             }
             ModelMessage::Assistant { text, tool_calls } => {
+                let reply = reply.take();
+                if let Some(reply) =
+                    reply.filter(|reply| replay && reply.key == key && !reply.items.is_empty())
+                {
+                    input.extend(reply.items.iter().cloned());
+                    replayed = true;
+                    continue;
+                }
                 if !text.is_empty() {
+                    let phase = match reply.and_then(|reply| reply.phase) {
+                        Some(Phase::Commentary) => "commentary",
+                        Some(Phase::FinalAnswer) => "final_answer",
+                        None if tool_calls.is_empty() => "final_answer",
+                        None => "commentary",
+                    };
                     input.push(
-                        json!({"role":"assistant","content":[{"type":"output_text","text":text}]}),
+                        json!({"role":"assistant","phase":phase,"content":[{"type":"output_text","text":text}]}),
                     );
                 }
                 input.extend(tool_calls.iter().map(|call| json!({
@@ -2067,24 +2255,52 @@ fn codex(
             })),
         }
     }
+    (input, replayed)
+}
+
+fn codex(
+    io: &RequestIo<'_>,
+    provider: &ProviderConfig,
+    endpoint: &str,
+    secret: Option<&str>,
+    messages: &[ModelMessage],
+    tools: &[Value],
+    sink: &mut dyn FnMut(ChatEvent),
+    provider_output: &std::cell::Cell<bool>,
+) -> Result<Turn, ChatModelError> {
     let tools: Vec<Value> = tools.iter().map(|tool| json!({
         "type":"function","name":tool["name"],"description":tool["description"],"parameters":tool["input_schema"],
     })).collect();
-    let mut body = json!({
-        "model":provider.model,"instructions":system_text(messages),"input":input,
-        "tools":tools,"tool_choice":"auto","parallel_tool_calls":true,"store":false,"stream":true,
-    });
-    if io.response_limit.is_some() {
-        body["tool_choice"] = json!("none");
-        body["parallel_tool_calls"] = json!(false);
-    }
+    let level = effort(io, provider);
     let start = Instant::now();
-    let mut request = io.client.post(join_url(endpoint, "responses"));
-    request = apply_provider_headers(request, provider);
-    if let Some(secret) = secret {
-        request = oauth::authenticate_async(request, provider, secret);
-    }
-    let response = io.run(|| request.json(&body).send())?;
+    let response = loop {
+        let (input, replayed) = codex_input(provider, messages, !io.no_replay.get());
+        let mut body = json!({
+            "model":provider.model,"instructions":system_text(messages),"input":input,
+            "tools":tools,"tool_choice":"auto","parallel_tool_calls":true,"store":false,"stream":true,
+        });
+        if io.response_limit.is_some() {
+            body["tool_choice"] = json!("none");
+            body["parallel_tool_calls"] = json!(false);
+        } else {
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+        if let Some(level) = level {
+            body["reasoning"] = json!({ "effort": level });
+        }
+        let mut request = io.client.post(join_url(endpoint, "responses"));
+        request = apply_provider_headers(request, provider);
+        if let Some(secret) = secret {
+            request = oauth::authenticate_async(request, provider, secret);
+        }
+        let response = io.run(|| request.json(&body).send())?;
+        // A stale item is refused before inference: send once without.
+        if response.status().as_u16() == 400 && replayed {
+            io.no_replay.set(true);
+            continue;
+        }
+        break response;
+    };
     if !response.status().is_success() {
         return Err(request_status_error(io, response, secret));
     }
@@ -2097,6 +2313,12 @@ fn codex(
     };
     let mut acc = Accumulator::new(&mut observe);
     let mut calls = Vec::new();
+    let mut reply = Reply {
+        key: replay_key(provider),
+        ..Default::default()
+    };
+    let mut reasoned = false;
+    let mut unfinished = false;
     let mut sample = UsageSample::default();
     let mut reported = ReportedUsage::default();
     let mut complete = false;
@@ -2125,6 +2347,28 @@ fn codex(
                     item["type"].as_str(),
                     Some("message" | "reasoning")
                 ));
+                if event["type"] == "response.output_item.done" {
+                    match item["phase"].as_str() {
+                        Some("final_answer") => reply.phase = Some(Phase::FinalAnswer),
+                        Some("commentary") if reply.phase.is_none() => {
+                            reply.phase = Some(Phase::Commentary)
+                        }
+                        _ => {}
+                    }
+                    let encrypted = item["encrypted_content"].is_string();
+                    reasoned |= item["type"] == "reasoning" && encrypted;
+                    if matches!(item["type"].as_str(), Some("message" | "function_call"))
+                        || encrypted
+                    {
+                        // Without storage, the provider cannot resolve item ids.
+                        let mut item = item.clone();
+                        if let Some(object) = item.as_object_mut() {
+                            object.remove("id");
+                            object.remove("status");
+                        }
+                        reply.items.push(item);
+                    }
+                }
                 if event["type"] == "response.output_item.done" && item["type"] == "function_call" {
                     first.mark();
                     calls.push(ToolCall {
@@ -2160,6 +2404,7 @@ fn codex(
                 sample.cache_read_tokens = usage["input_tokens_details"]["cached_tokens"]
                     .as_u64()
                     .unwrap_or(0);
+                unfinished = event["response"]["end_turn"].as_bool() == Some(false);
                 truncated |= incomplete;
                 complete = true;
             }
@@ -2179,7 +2424,18 @@ fn codex(
     io.reject_output_if(!complete || truncated);
     sample.latency_ms = start.elapsed().as_millis().max(1) as u64;
     let completion = acc.finish(sample);
+    // Without reasoning, the plain form says the same.
+    if !reasoned {
+        reply.items.clear();
+    }
+    let stop = if unfinished || reply.phase == Some(Phase::Commentary) {
+        StopKind::Commentary
+    } else {
+        StopKind::Final
+    };
     Ok(Turn {
+        stop,
+        reply,
         text: completion.text,
         thinking: completion.thinking,
         tool_calls: calls,
@@ -2193,7 +2449,8 @@ fn codex(
 
 // ------------------------------------------------------------- Anthropic --
 
-fn anthropic_messages(messages: &[ModelMessage]) -> Vec<Value> {
+/// `key` names the target that takes its thinking blocks back.
+fn anthropic_messages(messages: &[ModelMessage], key: Option<&str>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     // Anthropic requires alternating roles: consecutive same-role turns
     // (several tool results, or a result then a user note) merge.
@@ -2208,9 +2465,14 @@ fn anthropic_messages(messages: &[ModelMessage]) -> Vec<Value> {
         }
         out.push(json!({"role": role, "content": blocks}));
     };
+    let mut replay: Option<&Reply> = None;
     for message in messages {
         match message {
             ModelMessage::System(_) => {}
+            ModelMessage::Reply(reply) => {
+                replay = Some(reply.as_ref())
+                    .filter(|reply| key == Some(reply.key.as_str()) && !reply.items.is_empty());
+            }
             ModelMessage::User(text) => push("user", vec![json!({"type": "text", "text": text})]),
             ModelMessage::UserImages { text, images } => {
                 let mut blocks = vec![json!({"type":"text","text":text})];
@@ -2220,6 +2482,10 @@ fn anthropic_messages(messages: &[ModelMessage]) -> Vec<Value> {
                 push("user", blocks);
             }
             ModelMessage::Assistant { text, tool_calls } => {
+                if let Some(reply) = replay.take() {
+                    push("assistant", reply.items.clone());
+                    continue;
+                }
                 let mut blocks = Vec::new();
                 if !text.is_empty() {
                     blocks.push(json!({"type": "text", "text": text}));
@@ -2252,26 +2518,42 @@ fn anthropic(
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
+    let key = replay_key(provider);
+    let replay = (!io.no_replay.get()).then_some(key.as_str());
+    let converted = anthropic_messages(messages, replay);
+    let replayed = replay.is_some() && converted != anthropic_messages(messages, None);
     let mut body = json!({
         "model": provider.model,
         "system": system_text(messages),
-        "messages": anthropic_messages(messages),
+        "messages": converted,
         "max_tokens": if io.response_limit.is_some() { 2048 } else { crate::agent::reply_budget(provider.context_window(&provider.model)) },
         "stream": true,
     });
     if !tools.is_empty() {
         body["tools"] = json!(tools);
     }
-    let started = Instant::now();
-    let mut request = io
-        .client
-        .post(join_url(endpoint, "v1/messages"))
-        .header("anthropic-version", "2023-06-01");
-    request = apply_provider_headers(request, provider);
-    if let Some(secret) = secret {
-        request = oauth::authenticate_async(request, provider, secret);
+    if let Some(level) = effort(io, provider) {
+        body["output_config"] = json!({ "effort": level });
     }
-    let response = io.run(|| request.json(&body).send())?;
+    let started = Instant::now();
+    let send = |body: &Value| {
+        let mut request = io
+            .client
+            .post(join_url(endpoint, "v1/messages"))
+            .header("anthropic-version", "2023-06-01");
+        request = apply_provider_headers(request, provider);
+        if let Some(secret) = secret {
+            request = oauth::authenticate_async(request, provider, secret);
+        }
+        io.run(|| request.json(body).send())
+    };
+    let mut response = send(&body)?;
+    // A stale block is refused before inference: send once without.
+    if response.status().as_u16() == 400 && replayed {
+        io.no_replay.set(true);
+        body["messages"] = json!(anthropic_messages(messages, None));
+        response = send(&body)?;
+    }
     if !response.status().is_success() {
         return Err(request_status_error(io, response, secret));
     }
@@ -2285,6 +2567,7 @@ fn anthropic(
     // block index -> (id, name, partial json)
     let mut reported = ReportedUsage::default();
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    let mut blocks: BTreeMap<u64, Value> = BTreeMap::new();
     let mut truncated = false;
     if first.streaming {
         let mut complete = false;
@@ -2315,6 +2598,7 @@ fn anthropic(
                 }
                 Some("content_block_start") => {
                     let block = &event["content_block"];
+                    blocks.insert(index, block.clone());
                     io.reject_output_if(anthropic_non_text(block));
                     if block["type"] == "tool_use" {
                         first.mark();
@@ -2337,6 +2621,14 @@ fn anthropic(
                 }
                 Some("content_block_delta") => {
                     let delta = &event["delta"];
+                    if let Some(block) = blocks.get_mut(&index) {
+                        for field in ["text", "thinking", "signature"] {
+                            if let Some(part) = delta[field].as_str() {
+                                let text = block[field].as_str().unwrap_or("").to_owned() + part;
+                                block[field] = json!(text);
+                            }
+                        }
+                    }
                     match delta["type"].as_str() {
                         Some("thinking_delta") => {
                             acc.reasoning(delta["thinking"].as_str().unwrap_or(""))
@@ -2393,6 +2685,7 @@ fn anthropic(
             .enumerate()
         {
             io.reject_output_if(anthropic_non_text(block));
+            blocks.insert(index as u64, block.clone());
             match block["type"].as_str() {
                 Some("thinking") => acc.reasoning(block["thinking"].as_str().unwrap_or("")),
                 Some("text") => acc.content(block["text"].as_str().unwrap_or("")),
@@ -2425,9 +2718,17 @@ fn anthropic(
             .unwrap_or(0);
         sample.cost = parsed["usage"]["cost"].as_f64().filter(|v| *v >= 0.0);
     }
+    for (index, (_, _, arguments)) in &calls {
+        if let Some(block) = blocks.get_mut(index) {
+            block["input"] = parse_arguments(arguments);
+        }
+    }
+    let reply = anthropic_reply(replay_key(provider), blocks.into_values().collect());
     sample.latency_ms = (started.elapsed().as_millis() as u64).max(1);
     let completion = acc.finish(sample);
     Ok(Turn {
+        stop: Default::default(),
+        reply,
         text: completion.text,
         thinking: completion.thinking,
         tool_calls: calls
@@ -2445,6 +2746,49 @@ fn anthropic(
         truncated,
         reported,
     })
+}
+
+/// The blocks to send back, when they hold signed or redacted thinking.
+fn anthropic_reply(key: String, mut items: Vec<Value>) -> Reply {
+    let filled = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+    // The provider refuses unsigned thinking and empty text.
+    items.retain(|block| match block["type"].as_str() {
+        Some("thinking") => filled(&block["signature"]),
+        Some("text") => filled(&block["text"]),
+        _ => true,
+    });
+    if !items.iter().any(|block| {
+        matches!(
+            block["type"].as_str(),
+            Some("thinking" | "redacted_thinking")
+        )
+    }) {
+        items.clear();
+    }
+    Reply {
+        key,
+        items,
+        ..Default::default()
+    }
+}
+
+/// The model parts to send back, when one of them is signed.
+fn gemini_reply(key: String, parsed: &Value) -> Reply {
+    let mut items = parsed["candidates"][0]["content"]["parts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !items
+        .iter()
+        .any(|part| part["thoughtSignature"].is_string())
+    {
+        items.clear();
+    }
+    Reply {
+        key,
+        items,
+        ..Default::default()
+    }
 }
 
 fn anthropic_non_text(block: &Value) -> bool {
@@ -2480,9 +2824,18 @@ fn gemini(
     // that precede each result.
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     let mut contents: Vec<Value> = Vec::new();
+    // Parts and call ids that go back as the provider sent them: a signature
+    // belongs to its exact part.
+    let key = replay_key(provider);
+    let mut replay: Option<&Reply> = None;
+    let mut provider_ids: HashSet<&str> = HashSet::new();
     for message in messages {
         match message {
             ModelMessage::System(_) => {}
+            ModelMessage::Reply(reply) => {
+                replay = Some(reply.as_ref())
+                    .filter(|reply| reply.key == key && !reply.items.is_empty());
+            }
             ModelMessage::User(text) => {
                 contents.push(json!({"role": "user", "parts": [{"text": text}]}))
             }
@@ -2496,6 +2849,19 @@ fn gemini(
                 contents.push(json!({"role":"user","parts":parts}));
             }
             ModelMessage::Assistant { text, tool_calls } => {
+                if let Some(reply) = replay.take() {
+                    for call in tool_calls {
+                        names.insert(call.id.clone(), call.name.clone());
+                    }
+                    provider_ids.extend(
+                        reply
+                            .items
+                            .iter()
+                            .filter_map(|part| part["functionCall"]["id"].as_str()),
+                    );
+                    contents.push(json!({"role": "model", "parts": reply.items}));
+                    continue;
+                }
                 let mut parts = Vec::new();
                 if !text.is_empty() {
                     parts.push(json!({"text": text}));
@@ -2509,13 +2875,16 @@ fn gemini(
                     contents.push(json!({"role": "model", "parts": parts}));
                 }
             }
-            ModelMessage::ToolResult { id, output } => contents.push(json!({
-                "role": "user",
-                "parts": [{"functionResponse": {
+            ModelMessage::ToolResult { id, output } => {
+                let mut response = json!({
                     "name": names.get(id).cloned().unwrap_or_default(),
                     "response": {"content": output},
-                }}],
-            })),
+                });
+                if provider_ids.contains(id.as_str()) {
+                    response["id"] = json!(id);
+                }
+                contents.push(json!({"role": "user", "parts": [{"functionResponse": response}]}));
+            }
         }
     }
     let mut body = json!({
@@ -2523,6 +2892,9 @@ fn gemini(
         "systemInstruction": {"parts": [{"text": system_text(messages)}]},
         "generationConfig": {"maxOutputTokens": if io.response_limit.is_some() { 2048 } else { crate::agent::reply_budget(provider.context_window(&provider.model)) }},
     });
+    if let Some(level) = effort(io, provider) {
+        body["generationConfig"]["thinkingConfig"] = json!({ "thinkingLevel": level });
+    }
     if !tools.is_empty() {
         body["tools"] = json!([{"functionDeclarations": tools
             .iter()
@@ -2564,7 +2936,10 @@ fn gemini(
         io.reject_output_if(!part["text"].is_string() || part.get("functionCall").is_some());
         if let Some(call) = part.get("functionCall") {
             tool_calls.push(ToolCall {
-                id: format!("gemini-call-{}", uuid::Uuid::new_v4()),
+                id: call["id"].as_str().map_or_else(
+                    || format!("gemini-call-{}", uuid::Uuid::new_v4()),
+                    str::to_owned,
+                ),
                 name: call["name"].as_str().unwrap_or_default().to_string(),
                 arguments: call["args"].clone(),
             });
@@ -2606,6 +2981,8 @@ fn gemini(
         reasoning_tokens,
         ttft_ms: None,
         truncated,
+        stop: Default::default(),
+        reply: gemini_reply(replay_key(provider), &parsed),
         reported,
     })
 }
@@ -2621,6 +2998,24 @@ pub fn message_tokens(message: &ModelMessage) -> usize {
         ModelMessage::UserImages { text, images } => crate::compaction::estimate_tokens(text)
             .saturating_add(images.len().saturating_mul(crate::compaction::IMAGE_TOKENS)),
         ModelMessage::ToolResult { output, .. } => crate::compaction::estimate_tokens(output),
+        // Text and calls count with the assistant message. Count only what
+        // the items add, at one token for four bytes.
+        ModelMessage::Reply(reply) => reply
+            .items
+            .iter()
+            .flat_map(|item| {
+                [
+                    "encrypted_content",
+                    "signature",
+                    "data",
+                    "thoughtSignature",
+                    "reasoning_content",
+                ]
+                .map(|key| &item[key])
+            })
+            .filter_map(Value::as_str)
+            .map(|opaque| opaque.len().div_ceil(4))
+            .sum(),
         ModelMessage::Assistant { text, tool_calls } => {
             crate::compaction::estimate_tokens(text)
                 + crate::compaction::estimate_tokens(
@@ -2681,6 +3076,9 @@ pub struct ProviderAdapter {
     /// The project's run budget. Only card runs have one.
     run_meter: Option<crate::run_budget::RunMeter>,
     partial: Mutex<String>,
+    reply: Mutex<Option<Reply>>,
+    /// Set when the provider refused replayed items in this run.
+    replay_refused: std::sync::atomic::AtomicBool,
 }
 
 struct ActiveTarget {
@@ -2847,6 +3245,8 @@ impl ProviderAdapter {
             cancellation: None,
             run_meter: None,
             partial: Mutex::new(String::new()),
+            reply: Mutex::new(None),
+            replay_refused: Default::default(),
             observer: None,
         }
     }
@@ -2997,6 +3397,10 @@ impl ModelAdapter for ProviderAdapter {
             .unwrap_or_default()
     }
 
+    fn take_reply(&self) -> Option<Reply> {
+        self.reply.lock().ok()?.take()
+    }
+
     fn yield_provider(&self) {
         if let Ok(mut active) = self.active.lock() {
             drop(active.permit.take());
@@ -3052,6 +3456,7 @@ impl ModelAdapter for ProviderAdapter {
     ) -> Result<ModelResponse, AgentError> {
         self.check_cancelled()?;
         self.take_partial();
+        self.take_reply();
         // Only a card run has a run budget (turns, minutes, cost). Chat and
         // subagents started from chat have no limit of their own; the
         // operator stops them with Stop, and the project spending limits
@@ -3187,6 +3592,9 @@ impl ModelAdapter for ProviderAdapter {
             // before any provider output exists, so the provider-output
             // signal has nothing to guard here.
             let mut provider_output = false;
+            let refused = &self.replay_refused;
+            io.no_replay
+                .set(refused.load(std::sync::atomic::Ordering::Relaxed));
             let answer = converse_with(
                 &io,
                 &active.provider,
@@ -3196,6 +3604,7 @@ impl ModelAdapter for ProviderAdapter {
                 &mut sink,
                 &mut provider_output,
             );
+            refused.store(io.no_replay.get(), std::sync::atomic::Ordering::Relaxed);
             if let Some(record) = &self.record_send {
                 record.answered(matches!(
                     &answer,
@@ -3541,6 +3950,12 @@ impl ModelAdapter for ProviderAdapter {
                 meter.count_turn();
             }
         }
+        if let Ok(mut reply) = self.reply.lock() {
+            *reply = (!turn.truncated).then_some(Reply {
+                stop: turn.stop,
+                ..turn.reply
+            });
+        }
         // A provider token-limit stop is never a usable answer: report it
         // as truncated with the partial text, after the same usage and
         // spending accounting as any other completed turn.
@@ -3607,7 +4022,7 @@ mod anthropic_builder_tests {
             },
             ModelMessage::User("a note after the results".into()),
         ];
-        let out = anthropic_messages(&messages);
+        let out = anthropic_messages(&messages, None);
         assert_eq!(
             out.len(),
             2,

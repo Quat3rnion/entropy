@@ -29,3 +29,14 @@ This file lists changes since [v0.5.3](v0.5.3.md). Copy it into the release note
 - When a chat reply has a block that the panel cannot draw, the controller asks the agent to correct it, at most two times for each operator message. The request is a `system` row in the transcript and uses model tokens.
 - The `render` tool now refuses a wrong `ui` program before it shows anything or sends a notification.
 - A turn that was corrected returns only the corrected reply in its final answer, for example in `entropy-cli`. The transcript keeps both replies.
+
+## Chat turns and model context
+
+- A Codex subscription model no longer ends its turn after a comment such as "Next up is ...". Entropy now keeps the phase of each assistant message and sends it back. It sends at most 3 follow-up requests in a row without a tool call.
+- Within a turn, Entropy sends the reasoning data of Codex and Anthropic models back to the same model.
+- The saved thinking level of a model is now sent to the provider. Before, Entropy stored it and did not use it. Check the levels that you saved: a level that the model does not accept now makes the request fail, and higher levels can cost more. The store also accepts `xhigh` and `max`.
+- Entropy asks again, at most 3 times in a row, after an empty reply or a tool stop without a call. Then the turn fails. A turn whose tools already ran does not fail: Entropy asks one more time and then ends the turn with a note. A refusal or a content filter fails at once. Before, these turns showed as completed.
+- OpenAI-compatible servers (llama.cpp, Halogen, DeepSeek, OpenRouter) now get their own reasoning back with the tool calls of the turn.
+- Gemini thought signatures and call IDs now go back within a turn.
+- A later chat turn now shows the model its earlier tool calls and results, shortened. This makes requests larger in long chats. After a profile change in a session, only the text of earlier turns goes to the model. If you change the provider in a session, the new provider receives the earlier tool results, within the local-only and offline rules.
+- The orchestrator and worker prompts now tell the agent to carry on until the goal is reached. A custom system prompt of an agent does not change.

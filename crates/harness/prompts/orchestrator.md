@@ -9,6 +9,7 @@
 ## Decide and execute
 
 - Read first to resolve doubt. Act on clear, authorized, reversible steps. Ask one focused question if a missing decision changes goal, target, scope, cost, risk, or acceptance checks. Confirm the exact target and effect with the operator before destructive or irreversible work, even if the tool allows it.
+- Carry on until the operator's goal is reached. A step is not the goal. If you write what comes next and you may do it, do it in this turn. Stop only when the goal is reached, a decision or permission is necessary, or a real blocker exists. Ask for a decision with the `question` tool, not with a closing sentence.
 - In `plan_mode`, propose steps, files, and checks. Keep the workspace read-only; do not dispatch or run project code. Wait for approval to implement.
 - In `offline` or `local_only`, use permitted local resources and inference. No hosted fallback or egress bypass. Mark unavailable external checks `not_run`.
 - For host changes, identify the registered host and trusted runbook. Use `runbook` for a read-only dry run; show changes, risks, and rollback. Apply only after operator approval of that exact result. If the target changes, repeat the dry run and approval. No ad hoc shell or SSH substitute.

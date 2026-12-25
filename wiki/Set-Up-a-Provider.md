@@ -17,6 +17,14 @@ Add an inference provider before you assign a card that needs a model. Provider 
 
 If no relevant model list is available from either source, Entropy does not add the provider.
 
+## Set the thinking level
+
+1. Open the provider and select **Reasoning effort**. Choose a model and a level: none, minimal, low, medium, high, xhigh, or max. Expected result: the provider record shows the level.
+2. Save the provider. Expected result: chat, card runs, and subagents send the level with each request for that model. Without a saved level, Entropy sends no level and the provider uses its default.
+3. Anthropic has no none or minimal level: Entropy sends low. Gemini cannot turn thinking off and has no max level: Entropy sends minimal for none and xhigh for max. Each provider and model accepts only some levels. If the provider refuses a level, the request fails and Entropy shows the reason of the provider. Choose a different level or remove the row.
+
+Entropy sends the level as `reasoning.effort` (Codex sign-in), the Chat Completions effort field (OpenAI-compatible), `output_config.effort` (Anthropic), or `generationConfig.thinkingConfig.thinkingLevel` (Gemini).
+
 ## Set fallback models
 
 Add fallback models to a saved route when more than one provider or model can do the work. Entropy retries temporary rate limits and connection failures that occur before the request was sent. It tries a fallback immediately for billing, usage, quota, or credential errors. Only models that meet project policy and have a free provider slot can receive the request. Entropy does not try a fallback after a provider policy refusal or when a connection failure leaves the request outcome unknown.

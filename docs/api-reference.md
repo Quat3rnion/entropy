@@ -182,6 +182,8 @@ override a permission rule or a dependency. Card history is available at
 | POST | `/api/providers/antigravity/exchange` | Exchange `{code, state}`. Include `name` and `endpoint` (and optional `model`) to create a provider with an encrypted credential. Without them the response contains a sensitive `refresh_pair`; do not log it. |
 | POST | `/api/providers/:id/antigravity/refresh` | Test the saved OAuth credential. Returns project, expiry and an email hint, not the credential. |
 
+`reasoning_effort` in a provider record maps a model ID to `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. The controller sends the level only when it is set.
+
 Provider writes and tests need the Admin role when sign-in is on. The API does
 not return stored key material.
 
@@ -253,6 +255,7 @@ the project ID. See [Custom slash commands](chat.md#custom-slash-commands).
   `subagent_finished` carries `{id, status, result_excerpt, usage: {tokens, cost}}`. The status is `done`, `error` or `stopped`.
   Cost can be null. An estimated usage count also includes `estimated: true`. If a chat started without a session and recorded
   one to run a task, the `done` response includes the recorded `session_id`.
+- A model can report that its reply is not the end of its turn. Then the controller sends at most 3 follow-up requests in a row without a tool call, and `delta` separates the parts with a blank line. After the limit, the transcript has a `system` entry that says so. The trace event `turn.ended` records `final_answer`, `followup_limit`, `stopped`, or the error.
 - `done` carries the same response object as `POST /api/chat`. `error` carries a JSON error string. If the client disconnects, the
   controller stops sending frames, but does not stop the run.
 

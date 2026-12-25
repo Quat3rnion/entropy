@@ -160,13 +160,16 @@ impl WorkingContext {
     pub(crate) fn sync(&mut self, raw: &[ModelMessage], end: usize) {
         while self.next < end {
             let start = self.next;
-            let next = start + 1;
-            let role = match &raw[start] {
+            // Provider data stays with its assistant message.
+            let message = start + usize::from(matches!(raw[start], ModelMessage::Reply(_)));
+            let next = message + 1;
+            let role = match &raw[message] {
                 ModelMessage::System(_) => "system",
                 ModelMessage::User(_) | ModelMessage::UserImages { .. } => "user",
                 ModelMessage::ToolResult { .. } => "tool",
                 ModelMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty() => "tool_turn",
                 ModelMessage::Assistant { .. } => "assistant",
+                ModelMessage::Reply(_) => "assistant",
             };
             self.entries.push(Entry {
                 range: start..next,

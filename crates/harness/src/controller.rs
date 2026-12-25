@@ -1162,37 +1162,39 @@ impl Controller {
                 answers,
             )));
         }
-        for (index, entry) in transcript.iter().enumerate() {
-            match entry.role.as_str() {
-                "assistant" | "assistant_interrupted" => earlier.push(ModelMessage::Assistant {
-                    text: entry.text.clone(),
-                    tool_calls: Vec::new(),
-                }),
-                "system" => earlier.extend(crate::openui::replayed(&entry.text)),
-                "user" | "steer" | "queued" | "forge_event" => {
-                    let records = transcript
-                        .get(index + 1)
-                        .filter(|next| next.role == "attachments")
-                        .and_then(|next| {
-                            serde_json::from_str::<RecordedAttachments>(&next.text).ok()
-                        })
-                        .map(|row| {
-                            row.ids
-                                .iter()
-                                .filter_map(|id| self.attachments.get(id).ok().flatten())
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    let (text, images) = chat_user_parts(&entry.text, &records, vision);
-                    earlier.push(if images.is_empty() {
-                        ModelMessage::User(text)
-                    } else {
-                        ModelMessage::UserImages { text, images }
-                    });
+        // Where the profile of this session last changed. When that is not
+        // known, no earlier tool row goes to the model.
+        let boundary = session_id.map_or(0, |id| {
+            self.sessions.profile_boundary(id).unwrap_or(i64::MAX)
+        });
+        earlier.extend(crate::history::rebuild(
+            transcript,
+            crate::history::limit(
+                provider.context_window(&provider.model),
+                run_context.self_managed_context(),
+            ),
+            provider.plain_call_history(),
+            boundary,
+            |index, entry| {
+                let records = transcript
+                    .get(index + 1)
+                    .filter(|next| next.role == "attachments")
+                    .and_then(|next| serde_json::from_str::<RecordedAttachments>(&next.text).ok())
+                    .map(|row| {
+                        row.ids
+                            .iter()
+                            .filter_map(|id| self.attachments.get(id).ok().flatten())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let (text, images) = chat_user_parts(&entry.text, &records, vision);
+                if images.is_empty() {
+                    ModelMessage::User(text)
+                } else {
+                    ModelMessage::UserImages { text, images }
                 }
-                _ => {}
-            }
-        }
+            },
+        ));
         let project = self.board.project(project_id).ok();
         let root_path = project
             .as_ref()
@@ -4249,7 +4251,9 @@ impl Controller {
                         if session_id.is_none() {
                             approval.record(&self.sessions, id);
                         }
-                        let mut entry = json!({"name":name, "arguments":display, "output":output});
+                        // The operator ran this: later turns do not show it
+                        // to the model as its own call.
+                        let mut entry = json!({"name":name, "arguments":display, "output":output, "origin":"operator"});
                         if let Some(wait) = resource_wait {
                             entry["resource_wait"] = wait;
                         }

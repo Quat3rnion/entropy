@@ -213,6 +213,7 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     field forge_gate: std::sync::OnceLock<Arc<crate::forge_feed::ForgeGate>>;]
     @storage [
         fn switch_profile(&self, id: &str, agent: &str, profile: &str) -> Result<(), SessionError>;
+        fn profile_boundary(&self, id: &str) -> Result<i64, SessionError>;
         fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError>;
         fn fail_running(&self, id: &str) -> Result<(), SessionError>;
         fn stop_with_injection(&self, id: &str, project: Option<&str>, injection: Option<&Injection>) -> Result<(), SessionError>;
@@ -776,6 +777,11 @@ impl SessionRegistry {
         self.storage.link_card(card_id, session_id)
     }
 
+    /// The last transcript row before the latest profile change, or 0.
+    pub(crate) fn profile_boundary(&self, id: &str) -> Result<i64, SessionError> {
+        self.storage.profile_boundary(id)
+    }
+
     pub(crate) fn operator_evidence(
         &self,
         project: &str,
@@ -1211,6 +1217,17 @@ impl SqliteSessionRegistry {
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
         tx.commit().map_err(|e| SessionError::Io(e.to_string()))
+    }
+
+    /// The last transcript row before the latest profile change, or 0.
+    fn profile_boundary(&self, id: &str) -> Result<i64, SessionError> {
+        self.lock()?
+            .query_row(
+                "SELECT coalesce((SELECT after_message FROM operator_evidence_boundaries WHERE session_id=?1),0)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))
     }
 
     fn operator_evidence(

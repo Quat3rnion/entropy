@@ -25,7 +25,7 @@ const record = (over = {}) => ({
 
 test('the reserved header names and the reasoning effort levels match the controller', () => {
   assert.deepEqual(RESERVED_HEADER_NAMES, ['authorization', 'content-type', 'content-length', 'host']);
-  assert.deepEqual(REASONING_EFFORT_LEVELS, ['none', 'minimal', 'low', 'medium', 'high']);
+  assert.deepEqual(REASONING_EFFORT_LEVELS, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
   assert.equal(MAX_REQUEST_TIMEOUT_SECS, 86400);
   assert.equal(MAX_PROVIDER_RETRIES, 10);
   assert.equal(MAX_RETRY_BASE_DELAY_MS, 60000);

@@ -1,5 +1,5 @@
 //! Text that a model writes next to its tool calls stays in the history of the
-//! run and in the transcript. The next chat turn does not replay it.
+//! run and in the transcript. The next chat turn replays it with its calls.
 
 use harness::controller::Controller;
 use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
@@ -89,8 +89,8 @@ fn check_rows(rows: &[(String, String)]) {
 fn check_requests(requests: &[Value]) {
     assert_eq!(requests.len(), 4);
     assert!(
-        !requests[3].to_string().contains(PLAN),
-        "the next chat turn must not replay the progress text: {}",
+        requests[3].to_string().contains(PLAN),
+        "the next chat turn must replay the progress text: {}",
         requests[3]
     );
 }
