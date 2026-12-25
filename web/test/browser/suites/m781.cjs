@@ -67,7 +67,7 @@ module.exports = suite('m781', [
     await conv(t).getByText('Partial answer').waitFor();
     // CH-1: a lazily recorded root session is not explained by a subagent.
     const note = conv(t).locator('[data-recording-started]'); await note.waitFor();
-    assert.match(await note.innerText(), /Recording started with this message in session ses-chat/); assert.doesNotMatch(await note.innerText(), /subagent/);
+    assert.match(await note.innerText(), /Recording started with this message in session chat\./); assert.doesNotMatch(await note.innerText(), /subagent/);
     await text.fill('first note'); await text.press('Enter');
     const pending = t.page.getByRole('list', {name: 'Pending queued messages'});
     await pending.getByText('first note', {exact: true}).waitFor();
