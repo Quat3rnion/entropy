@@ -14,7 +14,7 @@ const P = [
 test('agent model options name the provider and the model of each enabled provider, never a capability marker', () => {
   const o = agentModelOptions(P, []);
   assert.deepEqual(o.map(x => x.value), ['prv-1/big-1', 'prv-1/small-2', 'prv-2/small-2']);
-  assert.deepEqual(o.map(x => x.label), ['Main / big-1', 'Main / small-2', 'Other / small-2']);
+  assert.deepEqual(o.map(x => x.label), ['big-1 \u00b7 Main', 'small-2 \u00b7 Main', 'small-2 \u00b7 Other']);
 });
 test('a saved agent model that is not an option stays choosable and is marked; empty input gives an empty list', () => {
   const o = agentModelOptions(P, [], 'gone-9');
@@ -34,7 +34,7 @@ test('a target value round-trips provider_id and model, and an invalid value par
 test('chat target options list the models of enabled providers only, plus the saved primary when it is not listed', () => {
   const o = chatTargetOptions(P);
   assert.deepEqual(o.map(x => parseTarget(x.value)), [{provider_id: 'prv-1', model: 'big-1'}, {provider_id: 'prv-1', model: 'small-2'}, {provider_id: 'prv-2', model: 'small-2'}]);
-  assert.equal(o[0].label, 'Main / big-1');
+  assert.equal(o[0].label, 'big-1 \u00b7 Main');
   const s = chatTargetOptions(P, {provider_id: 'prv-3', model: 'off-1'});
   assert.equal(s.length, 4); assert.match(s.at(-1).sub, /saved in the route/);
   assert.deepEqual(chatTargetOptions(null), []);

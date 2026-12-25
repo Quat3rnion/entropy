@@ -11,7 +11,8 @@ test('CH-1: the recording note names a subagent only when a subagent made the se
   const plain = recordingNote({recordingStarted: 'ses-b', parentSession: ''});
   assert.doesNotMatch(plain, /subagent/);
   assert.match(plain, /Recording started with this message/);
-  assert.match(plain, /ses-b/);
+  const long = recordingNote({recordingStarted: 'ses-57e8669b-4f28-44cf-85d7-0440988c821c', parentSession: ''});
+  assert.match(long, /in session 57e8669b\./, 'the note uses the short ID, as other places do');
   assert.equal(recordingNote({}), '');
 });
 

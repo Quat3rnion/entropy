@@ -114,7 +114,7 @@ test('active skills come from $name tokens the catalog knows; dropSkill removes 
 
 test('the quick picker shows the selected provider, discovered model and its own window', () => {
   const providers = [{id: 'p', name: 'Local', enabled: true, model: 'large', models: ['owner/small:1'], context_windows: {large: 32000, 'owner/small:1': 8000}}];
-  const value = chatModelOptions([], providers).find(o => o.label === 'Local / owner/small:1')?.value;
+  const value = chatModelOptions([], providers).find(o => o.label === 'owner/small:1 \u00b7 Local')?.value;
   const choice = pickerTarget(value, [], providers, null);
   assert.equal(pickerText(choice), 'Local · owner/small:1');
   assert.equal(choice.window, 8000);

@@ -69,7 +69,7 @@ test('chat choices preserve provider defaults and send only distinct usable disc
   const codex = {id: 'oauth', name: 'Codex', enabled: true, model: 'codex-auto-review', auth: {type: 'oauth', preset: 'codex'},
     models: ['codex-auto-review', 'capability:tools', ' \t', 'bad\nid', 'small']};
   const opts = chatModelOptions([], [p, codex, {...codex, id: 'empty', model: ' ', models: []}, {...p, id: 'off', enabled: false}]);
-  assert.deepEqual(opts.map(o => o.label), ['Main / big-1', 'Main / owner/small:1', 'Codex / small']);
+  assert.deepEqual(opts.map(o => o.label), ['big-1 \u00b7 Main', 'owner/small:1 \u00b7 Main', 'small \u00b7 Codex']);
   assert.deepEqual(opts.map(o => chatModelFields(o.value, opts)), [
     {provider_id: 'prv-1'}, {provider_id: 'prv-1', model: 'owner/small:1'}, {provider_id: 'oauth', model: 'small'}]);
   assert.deepEqual(chatModelFields(opts[1].value, chatModelOptions([], [{...p, models: []}])), {});

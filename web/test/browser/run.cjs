@@ -87,6 +87,7 @@ names.push('safe-actions');
 names.push('kept-drafts');
 names.push('newer-versions', 'record-conflicts');
 names.push('unknown-results');
+names.push('phone-chat', 'model-picker');
 names.push('m3-perf'); // opt-in: the M3 measurement suite reports SKIP unless M3_MEASURE=1
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 if (requested.includes('prefixed-proxy')) names.push('prefixed-proxy');

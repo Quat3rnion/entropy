@@ -225,7 +225,7 @@ module.exports = suite('newer-versions', [
     inOrder(await read(), 'Check the data', PROGRESS, 'data.txt', 'All correct.'); assert.equal(once(await read(), PROGRESS), 1); assert.ok(!(await read()).includes('assistant_progress'), 'the page shows the name of the internal role');
     assert.equal(await conv(t).locator('.msg').count(), 2, 'one turn is not one assistant message'); assert.equal(await conv(t).locator('.msg[data-role=assistant]').count(), 1);
     await noOverflow(t); await t.shot(`progress-chat-${t.vpName}.png`);
-    await t.page.locator('[data-zen-toggle]').first().click(); await conv(t).locator('.zen-work, [data-zen-work]').first().waitFor(); assert.ok(await conv(t).getByText(PROGRESS).isVisible(), 'Zen hides text that the agent wrote'); await t.page.locator('[data-zen-toggle]').first().click();
+    await t.page.locator('[data-zen-toggle]').first().click(); await conv(t).locator('.zen-work, [data-zen-work]').first().waitFor(); assert.ok(await conv(t).getByText(PROGRESS).isVisible(), 'Zen hides text that the agent wrote'); await (await H.headControl(t, '[data-zen-toggle]')).click();
     await fake(t).route(['GET /api/sessions/{session}/injections'], r => json(r, []));
     await t.go('sessions'); await t.page.locator('[data-session-row="ses-old"] .rowbtn').click(); const tr = t.page.locator('ol.transcript'); await tr.getByText('All correct.').waitFor();
     assert.deepEqual(await tr.locator(':scope > li').evaluateAll(es => es.map(e => e.dataset.role)), ['user', 'assistant', 'tool', 'assistant']); inOrder((await tr.innerText()).replace(/\s+/g, ' '), PROGRESS, 'data.txt', 'All correct.'); assert.ok(!(await tr.innerText()).includes('assistant_progress'));

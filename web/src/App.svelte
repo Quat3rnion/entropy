@@ -26,6 +26,7 @@
   import ResizeBands from './components/ResizeBands.svelte';
   import {chatScope} from './lib/chatView.js';
   import {leaveDrafts} from './lib/unsaved.js';
+  import {phone} from './lib/phone.svelte.js';
   const loadExperiment = () => import('./components/Experiment.svelte');
   let comparison = $state(new URLSearchParams(location.search).get('experiment'));
   const comparing = $derived(!!comparison && comparison === ui.selected && ui.view === 'board' && !!ui.project);
@@ -163,7 +164,7 @@
 
 <div class="chrome" bind:this={chromeEl} inert={railSheet || cardSheet}>
   <Header />
-  <JobStrip />
+  <JobStrip quiet={ui.view === 'chat' && !!ui.project && phone.narrow && (ui.zen || phone.low)} />
   <Fireworks />
 </div>
 <WindowControls base />

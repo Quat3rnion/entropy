@@ -11,6 +11,6 @@ export const targetLabel = target => target?.route ? `Route ${target.route}` : t
 export function phaseModelOptions(routes, providers, project) {
   return [
     ...routesFor(routes, project).map(r => ({target: {route: r.key}, label: `Route ${r.key}`, sub: r.primary?.model})),
-    ...chatTargetOptions(providers).map(o => ({target: parseTarget(o.value), label: o.label, sub: o.sub, keywords: o.keywords})),
+    ...chatTargetOptions(providers).map(o => ({target: parseTarget(o.value), label: o.label, model: o.model, provider: o.provider, sub: o.sub, keywords: o.keywords})),
   ].map(o => ({...o, value: phaseKey(o.target)}));
 }

@@ -2,6 +2,8 @@
   import {ui, cards, selectCard} from '../lib/store.svelte.js';
   import InfoNote from './InfoNote.svelte';
   import {activeJobs, relTime, stallOf} from '../lib/format.js';
+  // quiet: Chat on a phone has the same strip in Chat options, so only a job that needs attention shows here.
+  let {quiet = false} = $props();
   const pending = $derived(Object.entries(ui.pending).filter(([, job]) => job.project === ui.project));
   // A card the controller lists as stalled (GET /api/projects/:id/stalled) is warning-toned and does not pulse, whatever the run list says.
   const jobs = $derived(activeJobs({cards: cards(), sessions: ui.sessions ?? [], runs: ui.runs}).map(j => {
@@ -26,7 +28,7 @@
   }
 </script>
 
-{#if jobs.length || pending.length}
+{#if quiet ? jobs.some(j => j.orphan) : jobs.length || pending.length}
   <section class="jobs" aria-label="Active jobs">
     <span class="eyebrow">Active <span class="count">{total}</span></span>
     {#if jobs.some(j => j.orphan)}<InfoNote topic="running cards without a run" data-orphan-note>A warning-toned card has status running and an open attempt, but no worker heartbeat: the controller lists it as stalled, or no run exists for it. Nothing works on it, and it still takes a capacity slot. The controller does not reclaim it by itself; open the card and release it to ready.</InfoNote>{/if}

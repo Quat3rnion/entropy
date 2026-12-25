@@ -79,7 +79,7 @@ module.exports = suite('m789', [
     await t.openDrawer(card.title);
     await t.inspect('Workspace');
     await pick(t, 'Planner model', 'arch', /Route architect/);
-    await pick(t, 'Editor model', 'editor', /Fixture \/ editor-model/);
+    await pick(t, 'Editor model', 'editor', /editor-model \u00b7 Fixture/);
     await t.page.getByRole('button', {name:'Save run settings'}).click();
     await t.page.getByText('Saved.', {exact:true}).waitFor();
     assert.deepEqual(calls.map(({planner_model, editor_model}) => [planner_model, editor_model]), [[planner, editor]]);
@@ -94,7 +94,7 @@ module.exports = suite('m789', [
     const dialog = t.page.getByRole('dialog', {name:'Phase models for worker'});
     assert.ok(await dialog.isVisible(), 'Phase model changes belong in a named modal.');
     await pick(t, 'Planner model', 'arch', /Route architect/);
-    await pick(t, 'Editor model', 'editor', /Fixture \/ editor-model/);
+    await pick(t, 'Editor model', 'editor', /editor-model \u00b7 Fixture/);
     t.page.once('dialog', d => d.dismiss()); await dialog.getByRole('button', {name:'Cancel'}).click();
     await t.shot(`agent-phase-models-${t.vpName}.png`);
     await t.page.getByRole('button', {name:'Save phase models'}).click();

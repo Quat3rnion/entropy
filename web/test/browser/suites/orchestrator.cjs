@@ -227,6 +227,12 @@ const chatOpen = async t => { await t.open({view: 'chat'}); await composer(t).wa
 const send = async (t, text) => { await composer(t).fill(text); await t.page.getByRole('form', {name: 'Message composer'}).getByRole('button', {name: 'Send', exact: true}).click(); await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === '', null, {timeout: 8000}); };
 const sugg = (t, name) => t.page.getByRole('listbox', {name});
 
+// In Zen on a phone, and on a short phone, the header controls of the chat are in Chat options. Open it when the control is not in view.
+const headControl = async (t, sel) => {
+  const c = t.page.locator('.c-head ' + sel); if (!(await c.isVisible())) await t.page.getByRole('button', {name: /^Chat options/}).click();
+  await c.waitFor(); return c;
+};
+
 // The chat request body as the UI sends it now. A turn without a session asks the controller to record one (record_session, the steer
 // and queue change in 2fb9dab), and every turn names the chat profile (abbc54b): with no choice that is the General profile, which the
 // controller always has. Tests list the other fields they expect; nothing else may be sent.
@@ -538,7 +544,7 @@ const SUITE = suite('orchestrator', [
     const close = dialog.getByRole('button', {name: 'Close'}), cancel = dialog.getByRole('button', {name: 'Cancel'});
     await close.focus(); await t.page.keyboard.press('Shift+Tab'); assert.ok(await cancel.evaluate(b => b === document.activeElement));
     await t.page.keyboard.press('Tab'); assert.ok(await close.evaluate(b => b === document.activeElement));
-    await pick(t, 'Agent model', /^Agent fixture \/ m2\b/);
+    await pick(t, 'Agent model', /^m2 \u00b7 Agent fixture/);
     const allowlist = dialog.getByRole('combobox', {name: 'Tool allowlist'});
     await allowlist.scrollIntoViewIfNeeded();
     await t.page.waitForTimeout(200); // A pending scroll closes a newly opened list (see openCombo).
@@ -667,10 +673,10 @@ const SUITE = suite('orchestrator', [
     await agentModels(t);
     const st = fakeAgents(t, {globals: [AG('auditor', 'm1', ['read'])]}); await cc(t, 'Agents'); const glob = panel(t).locator('section[aria-labelledby=ag-h]'); await glob.locator('[data-agent=auditor]').waitFor();
     await glob.getByRole('button', {name: 'Add global agent'}).click(); const form = t.page.getByRole('dialog'); await form.getByLabel(/^Name/).fill('auditor'); assert.match(await form.innerText(), /A global agent with this name exists/); assert.ok(await form.getByRole('button', {name: 'Create agent'}).isDisabled());
-    await form.getByLabel(/^Name/).fill('bad name'); assert.match(await form.innerText(), /Use letters, digits/); assert.ok(await form.getByRole('button', {name: 'Create agent'}).isDisabled()); await form.getByLabel(/^Name/).fill('writer'); await pick(t, 'Agent model', /^Agent fixture \/ w-1\b/); await form.getByLabel('SOUL.md').fill('# Writer'); await form.getByLabel(/^System prompt/).fill('Write.'); await form.getByLabel(/Tool allowlist/).fill('read, write');
+    await form.getByLabel(/^Name/).fill('bad name'); assert.match(await form.innerText(), /Use letters, digits/); assert.ok(await form.getByRole('button', {name: 'Create agent'}).isDisabled()); await form.getByLabel(/^Name/).fill('writer'); await pick(t, 'Agent model', /^w-1 \u00b7 Agent fixture/); await form.getByLabel('SOUL.md').fill('# Writer'); await form.getByLabel(/^System prompt/).fill('Write.'); await form.getByLabel(/Tool allowlist/).fill('read, write');
     await form.getByRole('button', {name: 'Create agent'}).click(); await t.page.locator('.note.ok', {hasText: 'Global agent writer saved.'}).waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'POST', path: '/agents/definitions/global/create', body: {name: 'writer', soul_md: '# Writer', system_prompt: 'Write.', model: 'prv-agent-fixture/w-1', tool_allow: ['read', 'write'], scope: 'global'}});
     await t.page.getByRole('dialog', {name: 'Edit global agent writer'}).getByRole('button', {name: 'Cancel'}).click();
-    await glob.getByRole('button', {name: 'Edit global agent auditor'}).click(); assert.equal(await form.getByLabel(/^Name/).getAttribute('aria-readonly'), 'true'); await pick(t, 'Agent model', /^Agent fixture \/ m2\b/); await form.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Global agent auditor saved.'}).waitFor();
+    await glob.getByRole('button', {name: 'Edit global agent auditor'}).click(); assert.equal(await form.getByLabel(/^Name/).getAttribute('aria-readonly'), 'true'); await pick(t, 'Agent model', /^m2 \u00b7 Agent fixture/); await form.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Global agent auditor saved.'}).waitFor();
     assert.deepEqual(st.calls.slice(1), [{m: 'PATCH', path: '/agents/definitions', body: AG('auditor', 'prv-agent-fixture/m2', ['read'])}]);
     const card = glob.locator('[data-agent=writer]'); await card.getByRole('button', {name: 'Delete'}).click(); assert.equal(st.calls.filter(c => c.m === 'DELETE').length, 0, 'deleted without the second click'); await card.getByRole('button', {name: 'Confirm delete'}).click(); await t.page.locator('.note.ok', {hasText: 'Global agent writer removed.'}).waitFor(); assert.equal(await glob.locator('[data-agent=writer]').count(), 0);
   }},
@@ -678,7 +684,7 @@ const SUITE = suite('orchestrator', [
     await agentAuth(t, 'admin');
     await agentModels(t);
     const st = fakeAgents(t, {globals: [AG('auditor', 'keep-me', ['read'])], patchError: 'invalid agent definition'}); await cc(t, 'Agents'); const glob = panel(t).locator('section[aria-labelledby=ag-h]'); await glob.locator('[data-agent=auditor]').waitFor();
-    await glob.getByRole('button', {name: 'Edit global agent auditor'}).click(); const af = t.page.getByRole('dialog'); await pick(t, 'Agent model', /^Agent fixture \/ new\b/); await af.getByRole('button', {name: 'Save changes'}).click(); await af.getByRole('alert').filter({hasText: 'invalid agent definition'}).waitFor(); assert.equal(await af.getByRole('combobox', {name: 'Agent model'}).inputValue(), 'Agent fixture / new');
+    await glob.getByRole('button', {name: 'Edit global agent auditor'}).click(); const af = t.page.getByRole('dialog'); await pick(t, 'Agent model', /^new \u00b7 Agent fixture/); await af.getByRole('button', {name: 'Save changes'}).click(); await af.getByRole('alert').filter({hasText: 'invalid agent definition'}).waitFor(); assert.equal(await af.getByRole('combobox', {name: 'Agent model'}).inputValue(), 'new \u00b7 Agent fixture');
     assert.deepEqual(st.calls.map(c => c.m), ['PATCH']); assert.deepEqual(st.globals, [AG('auditor', 'keep-me', ['read'])]);
   }},
   {name: 'agents: project creation rejects a global name; deleting a legacy override restores the inherited global agent', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
@@ -694,8 +700,8 @@ const SUITE = suite('orchestrator', [
     await agentModels(t);
     const P = t.data.projectId, local = {...AG('local-helper', 'old', [], {project:P}), planner_model:{route:'architect'}, editor_model:{provider_id:'fixture', model:'editor-model'}};
     const st = fakeAgents(t, {projects: {[P]: [local]}}); await cc(t, 'Agents'); const proj = panel(t).locator('section[aria-labelledby=ap-h]'); await proj.locator('[data-agent=local-helper]').waitFor();
-    await proj.getByRole('button', {name: 'Edit project agent local-helper'}).click(); const f = t.page.getByRole('dialog'); assert.equal(await t.combo('Agent model').inputValue(), 'old'); await pick(t, 'Agent model', /^Agent fixture \/ new\b/); await f.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Project agent local-helper saved.'}).waitFor(); assert.deepEqual(st.calls, [{m:'PATCH', path:`/projects/${P}/agents`, body:{...local, model:'prv-agent-fixture/new'}}]);
-    const o = panel(t).getByRole('form', {name: 'Orchestrator'}); await pick(t, 'Orchestrator model', /^Agent fixture \/ orch-model\b/); await o.getByRole('button', {name: 'Save orchestrator'}).click(); await t.page.locator('.note.ok', {hasText: 'Orchestrator saved.'}).waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'PUT', path: '/agents/global', body: {...defOrch, model: 'prv-agent-fixture/orch-model', tool_allow: []}});
+    await proj.getByRole('button', {name: 'Edit project agent local-helper'}).click(); const f = t.page.getByRole('dialog'); assert.equal(await t.combo('Agent model').inputValue(), 'old'); await pick(t, 'Agent model', /^new \u00b7 Agent fixture/); await f.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Project agent local-helper saved.'}).waitFor(); assert.deepEqual(st.calls, [{m:'PATCH', path:`/projects/${P}/agents`, body:{...local, model:'prv-agent-fixture/new'}}]);
+    const o = panel(t).getByRole('form', {name: 'Orchestrator'}); await pick(t, 'Orchestrator model', /^orch-model \u00b7 Agent fixture/); await o.getByRole('button', {name: 'Save orchestrator'}).click(); await t.page.locator('.note.ok', {hasText: 'Orchestrator saved.'}).waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'PUT', path: '/agents/global', body: {...defOrch, model: 'prv-agent-fixture/orch-model', tool_allow: []}});
   }},
   {name: 'agents: orchestrator reset requires confirmation and reloads the built-in prompt', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
     const st = fakeAgents(t, {orch: {...defOrch, system_prompt: 'Saved custom prompt.'}});
@@ -742,5 +748,5 @@ const SUITE = suite('orchestrator', [
     assert.equal((await call('GET', '/agents/definitions/global')).body.some(a => a.name === name), false);
   }}
 ]);
-SUITE.helpers = {chatBody, addProvider, reveal, modelPop, sessionPop, startRecorded, fakeAgents, agentAuth, fakeProviders, PV, PRESETS, defOrch, BLOB, fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, openCombo, pick, noOverflow, cc, panel, call, HELP};
+SUITE.helpers = {chatBody, headControl, addProvider, reveal, modelPop, sessionPop, startRecorded, fakeAgents, agentAuth, fakeProviders, PV, PRESETS, defOrch, BLOB, fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, openCombo, pick, noOverflow, cc, panel, call, HELP};
 module.exports = SUITE;

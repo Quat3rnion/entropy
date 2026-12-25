@@ -18,6 +18,11 @@ export function presetProtocol(preset) {
 // A provider record from an older controller has no protocol: it behaves as openai.
 export const protocolOf = p => (p?.protocol === 'anthropic' ? 'anthropic' : p?.protocol === 'gemini' ? 'gemini' : 'openai');
 
+// The label of a chosen model in a narrow control: the model first, because the end of a long label is cut. Every select that offers the models of
+// several providers uses it. The list draws the parts on their own, so the provider that tells two equal model names apart stays in view.
+export const modelLabel = (provider, model) => [model, provider].filter(Boolean).join(' \u00b7 ');
+const modelChoice = (provider, model) => ({label: modelLabel(provider, model), model, provider});
+
 // ---- options built from loaded data ----
 export const providerOptions = list => (Array.isArray(list) ? list : []).map(p => ({value: p.id, label: p.name || p.id,
   sub: `${p.model || 'no model'} | ${protocolLabel(protocolOf(p))} | ${p.enabled ? 'enabled' : 'disabled'}`, keywords: `${p.model} ${p.kind} ${protocolOf(p)} ${p.enabled ? 'enabled' : 'disabled'}`}));
@@ -78,7 +83,10 @@ export function routePayload(f) {
   const t = x => ({provider_id: x.provider_id, model: x.model.trim()});
   return {key: f.key.trim(), project_id: f.scope === 'project' ? f.project_id : null, primary: t(f.primary), fallbacks: f.fallbacks.map(t)};
 }
-export const targetText = (t, providers) => `${(providers ?? []).find(p => p.id === t?.provider_id)?.name ?? 'unknown provider'} / ${t?.model ?? ''}`;
+const providerName = (providers, id) => (providers ?? []).find(p => p.id === id)?.name ?? 'unknown provider';
+// A target in running text, where nothing is cut.
+export const targetText = (t, providers) => `${providerName(providers, t?.provider_id)} / ${t?.model ?? ''}`;
+export const targetChoice = (t, providers) => modelLabel(providerName(providers, t?.provider_id), t?.model);
 
 // The first problem that blocks Save, or ''. Provider ids must be in the loaded list; this page types none of them.
 export function routeProblem(f, providers) {
@@ -113,7 +121,7 @@ export function chatModelOptions(routes, providers) {
     for (const model of new Set([p.model, ...(Array.isArray(p.models) ? p.models : [])])) {
       if (!chatModelUsable(p, model)) continue;
       const value = model === p.model ? `provider:${p.id}` : `model:${targetValue({provider_id: p.id, model})}`;
-      out.push({value, label: `${p.name || p.id} / ${model}`, sub: `direct provider | ${protocolLabel(protocolOf(p))}`, keywords: `provider direct ${p.name} ${model}`});
+      out.push({value, ...modelChoice(p.name || p.id, model), sub: `direct provider | ${protocolLabel(protocolOf(p))}`, keywords: `provider direct ${p.name} ${model}`});
     }
   }
   return out;
@@ -152,7 +160,7 @@ export function agentModelUnused(providers, value) {
 export function agentModelLabel(providers, value) {
   if (value?.startsWith('route:')) return `Route ${value.slice(6)}`;
   const d = agentDirect(Array.isArray(providers) ? providers : [], value ?? '');
-  return d ? `${d.provider.name || d.provider.id} / ${d.model}` : value ?? '';
+  return d ? modelLabel(d.provider.name || d.provider.id, d.model) : value ?? '';
 }
 // project is '' for a global agent, which can use global routes only.
 export function agentModelOptions(providers, routes, saved = '', project = '') {
@@ -165,7 +173,7 @@ export function agentModelOptions(providers, routes, saved = '', project = '') {
     for (const m of new Set([p.model, ...(Array.isArray(p.models) ? p.models : [])])) {
       const value = `${p.id}/${m}`;
       // The controller refuses a value that is also the key of a route.
-      if (chatModelUsable(p, m) && !known.some(r => r.key === value)) out.push({value, label: `${p.name || p.id} / ${m}`, sub: `direct provider | ${protocolLabel(protocolOf(p))}`, keywords: `${p.name} ${m}`});
+      if (chatModelUsable(p, m) && !known.some(r => r.key === value)) out.push({value, ...modelChoice(p.name || p.id, m), sub: `direct provider | ${protocolLabel(protocolOf(p))}`, keywords: `${p.name} ${m}`});
     }
   }
   if (saved && !out.some(o => o.value === saved)) out.push({value: saved, label: agentModelLabel(list, saved),
@@ -187,10 +195,10 @@ export function chatTargetOptions(providers, saved = null) {
   const out = [];
   for (const p of Array.isArray(providers) ? providers : []) {
     if (!p.enabled) continue;
-    for (const m of modelOptions(providers, p.id)) out.push({value: targetValue({provider_id: p.id, model: m.value}), label: `${p.name || p.id} / ${m.value}`, sub: `${protocolLabel(protocolOf(p))} | ${m.sub}`, keywords: `${p.name} ${m.value}`});
+    for (const m of modelOptions(providers, p.id)) out.push({value: targetValue({provider_id: p.id, model: m.value}), ...modelChoice(p.name || p.id, m.value), sub: `${protocolLabel(protocolOf(p))} | ${m.sub}`, keywords: `${p.name} ${m.value}`});
   }
   if (saved?.provider_id && saved?.model && !out.some(o => o.value === targetValue(saved)))
-    out.push({value: targetValue(saved), label: targetText(saved, providers), sub: 'saved in the route; the provider is disabled or does not list this model'});
+    out.push({value: targetValue(saved), ...modelChoice(providerName(providers, saved.provider_id), saved.model), sub: 'saved in the route; the provider is disabled or does not list this model'});
   return out;
 }
 export function chatRouteInEffect(routes, projectId) {

@@ -106,7 +106,7 @@ module.exports = suite('session-naming', [
       {id: 'main', name: 'Primary', model: 'large', models: ['small'], enabled: true}
     ]);
     await H.chatOpen(t); await H.pick(t, 'Record in session', /Operator chat/);
-    await H.pick(t, 'Model for this chat', /Primary \/ large/);
+    await H.pick(t, 'Model for this chat', /large \u00b7 Primary/);
     await H.composer(t).fill('Keep this draft');
     session.title = 'Review indexing';
     await t.page.locator('[data-session-label]', {hasText: session.title}).waitFor({timeout: 10000});

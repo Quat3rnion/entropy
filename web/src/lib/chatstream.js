@@ -7,6 +7,7 @@ import {messageOf, liveCallFor, resultIds, parseChildCard} from './messages.js';
 import {deliveredRole} from './steering.js';
 import {phaseLabel} from './phaseModels.js';
 import {harnessNotice} from './harnessNotice.js';
+import {shortId} from './format.js';
 
 const allMessages = parts => (parts ?? []).flatMap(p => (p.kind === 'message' ? [p] : p.kind === 'tool' && p.messages ? p.messages : []));
 
@@ -384,7 +385,7 @@ export function recordingNote(turn) {
   if (!made && turn?.recordingStarted !== true) return '';
   return made && turn.parentSession === made
     ? 'Recording started with this message. A subagent needs a recorded session, so the controller made one. Earlier messages of this tab are not in it.'
-    : `Recording started with this message${made ? ` in session ${made}` : ''}. Earlier messages of this tab are not in it.`;
+    : `Recording started with this message${made ? ` in session ${shortId(made)}` : ''}. Earlier messages of this tab are not in it.`;
 }
 
 /** A control response is line-based controller text: each single line break stays a line break (Markdown hard break), except in code fences. */

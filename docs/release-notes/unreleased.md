@@ -16,3 +16,9 @@ This file lists changes since [v0.5.3](v0.5.3.md). Copy it into the release note
 - A tool call with an empty optional ID or filter, or with default paging values, is no longer refused. An empty command of `tests` or `diagnostics` now runs the default command.
 - With the sandbox off on Linux, `managed_shell` now keeps the working directory and shell state between commands, and the result says that the command ran on the host as the controller user.
 - `board_update_card` with an empty `acceptance_checks` or `labels` list no longer removes the entries. Use `clear` to remove them.
+
+## Chat on a phone and the model picker
+
+- **Chat on a phone:** Zen shows one header row, and the messages get most of the screen. **Chat options** holds the view switches, usage, active jobs and the profile. The message field starts with one line and grows with the text. **Stop** keeps its place.
+- **Model picker:** the model name comes first and in full. The provider follows and shortens first when there is not much room. The pickers for agents, phases, best-of and experiments use the same order.
+- **Cost:** calls without a price show as "3 calls unpriced" in place of "at least $0.00".

@@ -11,7 +11,7 @@
   import {api} from '../lib/api.js';
   import SpendMark from './SpendMark.svelte';
   import {coalesced} from '../lib/coalesce.js';
-  let {snap = null, compact = false, empty = 'hide', name = 'Context', spendingPath = ''} = $props();
+  let {snap = null, compact = false, empty = 'hide', name = 'Context', spendingPath = '', onspend} = $props();
   let spend = $state(null), spendReader = $state(null);
   // One reader per spending path: the first read starts at once. A streamed turn sends a measurement per model request; those share
   // one trailing read at most every 2 s (3.07), and the last measurement is always followed by a read.
@@ -26,9 +26,12 @@
     spendReader = reader;
     return () => reader.cancel();
   });
+  $effect(() => { onspend?.(spend?.path === spendingPath ? spend.data : null); return () => onspend?.(null); });
   // Reload recorded spend when the meter receives another measurement.
   $effect(() => { snap; spendReader?.request(); });
   const v = $derived(contextView(snap));
+  // The count and the share are separate, so a narrow composer can show only the share.
+  const cut = $derived(v.state === 'known' ? v.label.lastIndexOf('\u00b7') + 2 : 0);
   const facts = $derived(contextFacts(snap, t => `${relTime(t, ui.now)} (${clock(t)})`));
   // The ring: the arc is the share of the window, capped at a full circle. pathLength 100 makes the dash a percent.
   const arc = $derived(v.ratio === null ? 0 : Math.max(v.ratio > 0 ? 2 : 0, Math.min(100, v.ratio * 100)));
@@ -53,7 +56,7 @@
   <span class="cm" data-context-meter data-state={v.state} data-tone={v.tone}>
     {#if v.state === 'known'}<span class="sr" role="meter" aria-label={name} aria-valuemin="0" aria-valuemax={v.snap.window} aria-valuenow={Math.min(v.snap.tokens, v.snap.window)} aria-valuetext={v.aria}></span>{/if}
     <InfoNote topic={name.toLowerCase()} triggerLabel="{name}: {v.label}. Details" btnClass="cm-btn" data-context-pop>
-      {#snippet trigger()}{@render ring()}<span class="cm-l num" data-context-label>{v.label}</span>{/snippet}
+      {#snippet trigger()}{@render ring()}<span class="cm-l num" data-context-label><span class="cm-abs">{v.label.slice(0, cut)}</span>{v.label.slice(cut)}</span>{/snippet}
       <b>{name}</b>{#each facts as [k, val] (k)}<span class="cm-row"><span class="cm-k">{k}</span><span data-fact={k.toLowerCase()} data-unknown-window={k === 'Window' && v.state === 'unknown' ? '' : undefined}>{val}</span></span>{/each}
       <span class="cm-row cm-foot">Entropy compacts the history at {Math.round(COMPACT_AT * 100)}% of a known window.</span>
     </InfoNote>

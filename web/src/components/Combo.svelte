@@ -134,7 +134,7 @@
     <input bind:this={input} id={inputId ?? uid} type={filter === undefined ? 'text' : 'search'} role="combobox" autocomplete="off" spellcheck="false" aria-autocomplete="list" aria-haspopup="listbox"
       aria-expanded={open} aria-controls="{uid}-l" aria-activedescendant={open && matches[active] ? `${uid}-o${active}` : undefined}
       aria-describedby={reason || hint ? `${uid}-h` : undefined}
-      disabled={disabled || (filter === undefined && (loading || options.length === 0))} placeholder={open ? (selectedLabel || placeholder) : placeholder}
+      disabled={disabled || (filter === undefined && (loading || options.length === 0))} placeholder={open ? (selectedLabel || placeholder) : placeholder} title={selectedLabel || undefined}
       value={filter ?? (open ? q : selectedLabel)} oninput={e => { q = e.currentTarget.value; if (filter !== undefined) filter = q; if (options.length) typed(); }} onfocus={show} onclick={() => { if (!open) show(); }} onkeydown={key}>
     <span class="combo-caret" aria-hidden="true"></span>
     {#if clearable && chosen.length && !multiple}<button type="button" class="clear" aria-label="Clear {label}" onclick={clear}>x</button>{/if}
@@ -145,7 +145,7 @@
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <li id="{uid}-o{i}" role="option" aria-selected={chosen.includes(o.value)} class:on={i === active} class:sel={chosen.includes(o.value)}
           onmousedown={e => e.preventDefault()} onclick={() => pick(o)} onmousemove={() => (active = i)}>
-          {#if o.swatches}<span class="o-sw" aria-hidden="true">{#each o.swatches as c, j (j)}<i style:background={c}></i>{/each}</span>{/if}<span class="o-l truncate">{o.label}</span>{#if o.sub}<span class="o-s truncate">{o.sub}</span>{/if}
+          {#if o.swatches}<span class="o-sw" aria-hidden="true">{#each o.swatches as c, j (j)}<i style:background={c}></i>{/each}</span>{/if}{#if o.provider && o.model}<span class="o-l o-model">{o.model}<span class="o-provider">{` \u00b7 ${o.provider}`}</span></span>{:else}<span class="o-l truncate">{o.label}</span>{/if}{#if o.sub}<span class="o-s truncate">{o.sub}</span>{/if}
         </li>
       {:else}<li class="none" role="option" aria-selected="false" aria-disabled="true">No loaded option matches "{filter ?? q}". {options.length} loaded.</li>{/each}
     </ul>

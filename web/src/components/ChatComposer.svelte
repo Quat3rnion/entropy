@@ -13,18 +13,20 @@
   import RoleNeed from './RoleNeed.svelte';
   const opNeed = $derived(need('POST', '/chat'));
   import {api, post, del, enc, outcomeUnknown} from '../lib/api.js';
-  import {humanSize, relTime, outputSpeed, usageTiles, cardOptions, filterOptions, redactText, shortId} from '../lib/format.js';
+  import {humanSize, relTime, cardOptions, filterOptions, redactText, shortId} from '../lib/format.js';
   import {tokenAt, suggest, applySuggestion, commandWithArguments, commandHint} from '../lib/orchestrator.js';
   import {activeSkills, dropSkill} from '../lib/context.js';
   import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
   import {composerAction} from '../lib/steering.js';
   import PendingQueue from './PendingQueue.svelte';
   import ChatInputDivider from './ChatInputDivider.svelte';
+  import ChatUsage from './ChatUsage.svelte';
+  import {phone} from '../lib/phone.svelte.js';
 
   let {text = $bindable(''), draft = null, unrecorded = null, sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
     onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
     conversation, agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject, jump = null,
-    acp = false, mini = false, sendDisabled = false} = $props();
+    acp = false, mini = false, slim = false, costNote = '', sendDisabled = false} = $props();
   let injecting = $state(false);
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
@@ -119,7 +121,6 @@
   // M7.27: only the skills this message names ($name) show as chips; removing one removes its tokens from the text.
   const usedSkills = $derived(acp ? [] : activeSkills(text, skills ?? []));
   function removeSkill(n) { const next = dropSkill(text, n); put(next, Math.min(area?.selectionStart ?? next.length, next.length)); }
-  const sp = $derived(outputSpeed(usage));
   const dir = $derived(projectRows().rows.find(r => r.id === project)?.directory ?? '');
 
   async function loadRecords() {
@@ -293,6 +294,9 @@
     closeMenu(false); refKind = kind; refQ = ''; refList = null; refErr = '';
     if (kind === 'file') { try { refList = await api(`/fs/project?project=${enc(project)}&path=`); } catch (e) { refErr = e.message; refList = []; } }
   }
+  // Zen on a phone moves a saved draft to Chat options; a draft that is not saved is still said here. An empty upload list takes no row on a phone.
+  const draftRow = $derived(!!sid && !!draft && !locked && ((!slim && !!text && draft.present) || draftState === 'local' || draftState === 'loading'));
+  const uploadsRow = $derived(!!sid && !acp && (!phone.narrow || !!records?.length || !!recErr));
   const refOptions = $derived(refKind === 'file' ? (refList ?? []).map(e => ({value: e.path, label: e.name, sub: `${e.kind === 'directory' ? 'directory' : humanSize(e.size ?? 0)} | ${joinAbs(dir, e.path)}`})) : cardOptions(cardChoices()));
   const refShown = $derived(filterOptions(refOptions, refQ).slice(0, 40));
   function refKey(e) { if (e.key === 'ArrowDown') { e.preventDefault(); e.currentTarget.closest('.dialog-body').querySelector('.pk-row')?.focus(); } }
@@ -300,34 +304,25 @@
     let t = ''; if (refKind === 'file') { const e = (refList ?? []).find(x => x.path === value); if (e && isAbs(joinAbs(dir, e.path))) t = joinAbs(dir, e.path); } else { const c = cardChoices().find(x => x.id === value); if (c) t = cardRef(c); }
     refKind = ''; if (!t) return; const r = insertToken(text, t, area?.selectionStart ?? text.length); put(r.text, r.caret);
   }
-  const usageNote = $derived(usageScope === 'session' ? 'this session' : 'all sessions');
+  // On a phone the text area starts with one line and grows with the text (field-sizing in style.css). A browser without field-sizing gets
+  // the same from here, up to six lines.
+  const grows = typeof CSS === 'undefined' || CSS.supports('field-sizing', 'content');
+  $effect(() => {
+    text;
+    if (grows || !area || !phone.narrow) return;
+    area.style.height = '';
+    const cs = getComputedStyle(area);
+    area.style.height = `${Math.min(area.scrollHeight, 6 * parseFloat(cs.lineHeight) + parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom))}px`;
+  });
 </script>
 
-<form class="composer" class:run={streaming && !mini} class:drag={dragOver} onsubmit={e => { e.preventDefault(); send(); }} aria-label="Message composer" ondragover={dragover} ondragleave={() => (dragOver = false)} ondrop={drop}>
-  <div class="composer-head" class:has-jump={!!jump}>
-    <ChatInputDivider {area} {conversation} controls="message-{uid}" />
+<form class="composer" class:run={streaming && !mini} class:slim class:drag={dragOver} onsubmit={e => { e.preventDefault(); send(); }} aria-label="Message composer" ondragover={dragover} ondragleave={() => (dragOver = false)} ondrop={drop}>
+  <!-- slim (Zen on a phone): the text area grows by itself and the usage is in Chat options, so this row holds only Jump to latest. -->
+  {#if !slim || jump}<div class="composer-head">
+    {#if !slim}<ChatInputDivider {area} {conversation} controls="message-{uid}" />{/if}
     {#if jump}<span class="head-jump">{@render jump()}</span>{/if}
-    <details class="chat-usage">
-      <summary data-speed data-state={sp.state} data-source={sp.source} title={usageErr ? usageErr : `${sp.why} Scope: ${usageNote}.`}>
-        <span class="think-chev" aria-hidden="true"></span>
-        <span class="sf-k">Usage</span>
-        {#if usageErr}<span class="sf-v unk">unavailable</span>
-        {:else if sp.state === 'known'}<span class="sf-v">{sp.text}</span><span>tok/s</span>
-        {:else if sp.state === 'loading'}<span class="sf-v unk">loading</span>
-        {:else}<span class="sf-v unk">unknown</span><span>tok/s</span>{/if}
-        <span>{usageNote}</span>
-      </summary>
-      <div class="usage-breakdown">
-        <p class="hint xs" class:bad-t={!!usageErr}>{usageErr || sp.why}</p>
-        {#if usage && !usageErr}
-          <dl>{#each usageTiles(usage).slice(1) as item (item.key)}
-            <div><dt>{item.label}</dt><dd>{item.value} {item.unit}</dd></div>
-          {/each}</dl>
-        {/if}
-        <button type="button" class="link small" onclick={() => { ui.view = 'settings'; ui.cc = 'usage'; }} aria-label="Open the detailed usage breakdown in Control Center">Open usage in Control Center</button>
-      </div>
-    </details>
-  </div>
+    {#if !slim}<ChatUsage {usage} {usageErr} {usageScope} />{/if}
+  </div>{/if}
 
   {#if live.length || undo}
     <ul class="att-chips plain" aria-label="Attachments in this message">
@@ -374,7 +369,7 @@
       </ul>
     {/if}
     <label class="field"><span class="sr">Message to the orchestrator</span>
-      <textarea id="message-{uid}" bind:this={area} bind:value={() => text, setText} rows="2" role="combobox" aria-label={acp ? 'ACP prompt' : 'Message to the orchestrator'} aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
+      <textarea id="message-{uid}" bind:this={area} bind:value={() => text, setText} rows={phone.narrow ? 1 : 2} role="combobox" aria-label={acp ? 'ACP prompt' : 'Message to the orchestrator'} aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
         aria-describedby={hint ? `command-hint-${uid}` : undefined}
         aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
         disabled={!!locked} placeholder={locked || (acp ? 'Message the ACP agent' : specialist ? `Message ${specialist}` : 'Message the orchestrator or type /')} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
@@ -417,7 +412,7 @@
       <div class="c-bar-r">
         {#if !acp}
         {@render meter?.()}
-        <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends, or queues while the agent runs. Ctrl+Enter or Cmd+Enter interrupts the run with your message. Shift+Enter adds a line. Up and Down recall earlier messages. Type $ for skills and @ for {specialist ? 'profiles' : 'agents and tools'}. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
+        <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends, or queues while the agent runs. Ctrl+Enter or Cmd+Enter interrupts the run with your message. Shift+Enter adds a line. Up and Down recall earlier messages. Type $ for skills and @ for {specialist ? 'profiles' : 'agents and tools'}. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if costNote}{' '}{costNote}{/if}{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
         {/if}
         {#if streaming}
           <button type="button" class="btn small" data-steer disabled={injecting || stopping || !!opNeed || !guidanceSession || !text.trim()} onclick={() => send('steer')}>Steer</button>
@@ -433,15 +428,15 @@
   {#if skillErr}<p class="hint err">Skills could not be loaded, so only the built-in skill is suggested: {skillErr}</p>{/if}
   {#if toolErr}<p class="hint err">Tools could not be loaded, so they are not suggested: {toolErr}</p>{/if}
 
-  {#if sid}
+  {#if draftRow || uploadsRow}
     <div class="session-tools">
-      {#if draft && !locked && ((text && draft.present) || draftState === 'local' || draftState === 'loading')}
+      {#if draftRow}
         <div class="cluster">
           <span class="hint xs" role="status" data-draft-status>{draftState === 'loading' ? 'Loading draft…' : draftState === 'local' ? 'Draft storage unavailable. Edits stay in this tab.' : need('PUT', '/sessions/id/draft') ? 'Read-only draft.' : draftState === 'saving' ? 'Saving draft…' : 'Draft saved.'}</span>
           {#if text && !need('DELETE', '/sessions/id/draft')}<ConfirmButton label="Discard draft" confirmLabel="Confirm discard" small disabled={sending || injecting} onconfirm={discardDraft} />{/if}
         </div>
       {/if}
-      {#if !acp}<details class="up-list">
+      {#if uploadsRow}<details class="up-list">
         <summary>Uploads<span class="sr"> in this session</span> {#if records}<span class="count">{records.length}</span>{/if}</summary>
         {#if recErr}<p class="note bad" role="alert">The attachment list could not be read: {recErr}</p>
         {:else if !records}<p class="hint xs">Loading...</p>
@@ -482,24 +477,16 @@
   .session-tools summary { padding-block: var(--s-1); }
   .command-hint { margin: 0 var(--s-3); }
   /* 2.10: Jump to latest shares the divider row, so it takes no transcript space and covers nothing. */
-  .composer-head.has-jump { grid-template-columns: minmax(var(--ctl), 1fr) auto auto; }
-  .head-jump { grid-row: 1; grid-column: 2; display: inline-flex; min-width: 0; }
+  .head-jump { grid-area: 1 / 2; display: inline-flex; min-width: 0; }
+  @media (max-width: 760px) { .head-jump { grid-column: 1; justify-self: start; } }
   .held { margin: 0; }
   .held-names { margin: 0; max-height: 6.5em; overflow: auto; }
-  /* While a turn streams, the right group holds the meter, Steer, Queue and Stop. On a narrow composer it may shrink and wrap, so Stop stays
-     inside the surface. */
+  /* While a turn streams, the right group holds the meter, Steer, Queue and Stop. It may shrink and wrap, so Stop stays inside the surface.
+     On a phone the toolbar has two rows instead (style.css). */
   .c-bar-r { flex-shrink: 1; max-width: 100%; justify-content: flex-end; }
-  /* A short phone during a run: the toolbar stays in one row and the composer stays above the footer, so Steer, Queue and Stop are always
-     in view. The model picker gets shorter first. */
+  /* A short phone during a run: the composer stays above the footer, so Steer, Queue and Stop are always in view. */
   @media (max-width: 760px) and (max-height: 600px) {
-    .composer.run { position: sticky; bottom: var(--foot-h); padding-bottom: var(--s-1); }
-    .composer.run textarea { padding-block: var(--s-1); }
-    /* One line beside Jump to latest. The tooltip still names the scope. */
-    .composer.run .chat-usage > summary > span:last-child { display: none; }
-    .composer.run .c-bar { flex-wrap: nowrap; align-items: flex-end; gap: var(--s-1); }
-    .composer.run .c-bar-l { flex: 1 1 0; min-width: calc(2 * var(--ctl) + var(--s-1)); gap: var(--s-1); }
-    .composer.run .c-bar-l:not(:has(.skill-chips)) { flex-wrap: nowrap; }
-    .composer.run .c-bar-r { flex: 0 1 auto; gap: var(--s-1); }
+    .composer.run { position: sticky; bottom: var(--foot-h); padding-bottom: 0; }
   }
   .command-template { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

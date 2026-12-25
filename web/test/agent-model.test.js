@@ -15,9 +15,9 @@ const R = [
 test('a model name with a slash is saved with its provider ID', () => {
   const o = agentModelOptions(P, []);
   assert.deepEqual(o.map(x => [x.value, x.label]), [
-    ['openrouter/anthropic/claude-x', 'OpenRouter / anthropic/claude-x'],
-    ['openrouter/openai/gpt-y', 'OpenRouter / openai/gpt-y'],
-    ['local/tiny', 'Local / tiny']
+    ['openrouter/anthropic/claude-x', 'anthropic/claude-x \u00b7 OpenRouter'],
+    ['openrouter/openai/gpt-y', 'openai/gpt-y \u00b7 OpenRouter'],
+    ['local/tiny', 'tiny \u00b7 Local']
   ]);
 });
 
@@ -40,7 +40,7 @@ test('an old bare value is marked, also when the model name has a slash', () => 
 });
 
 test('a saved value is shown with the provider and model name', () => {
-  assert.equal(agentModelLabel(P, 'openrouter/anthropic/claude-x'), 'OpenRouter / anthropic/claude-x');
+  assert.equal(agentModelLabel(P, 'openrouter/anthropic/claude-x'), 'anthropic/claude-x \u00b7 OpenRouter');
   assert.equal(agentModelLabel(P, 'route:reviewer'), 'Route reviewer');
   assert.equal(agentModelLabel(P, 'anthropic/claude-x'), 'anthropic/claude-x');
   assert.equal(agentModelLabel(null, ''), '');

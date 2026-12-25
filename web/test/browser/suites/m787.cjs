@@ -66,7 +66,7 @@ module.exports = suite('m787', [
       await dialog().getByRole('option', {name:option}).click();
     };
     await choose('Agent profile for attempt 1', 'buil', /Builder/);
-    await choose('Model or route for attempt 1', 'model-a', /Mock \/ model-a/);
+    await choose('Model or route for attempt 1', 'model-a', /model-a \u00b7 Mock/);
     await choose('Model or route for attempt 2', 'alternate', /Route alternate/);
     await dialog().getByRole('button', {name:'Start 2 attempts'}).click();
     await t.page.getByRole('dialog', {name:'Compare attempts'}).waitFor();

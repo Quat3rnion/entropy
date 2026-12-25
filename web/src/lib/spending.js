@@ -4,6 +4,7 @@ const currency = new Intl.NumberFormat('en-US', {
 const lowerBoundCurrency = new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 8, roundingMode: 'trunc'
 });
+const ZERO = lowerBoundCurrency.format(0);
 export const usd = n => currency.format(n);
 export function meterSpendingPath(project, session) {
   if (session) return `/sessions/${encodeURIComponent(session)}/spending`;
@@ -32,8 +33,21 @@ export function spendLabel(spend) {
   const known = spend.known_usd > 0 && spend.known_usd < 0.00000001
     ? 'less than $0.00000001' : usd(spend.known_usd);
   const n = spend.unpriced_calls;
-  if (n > 0) return `at least ${lowerBoundCurrency.format(spend.known_usd)}, ${n} ${n === 1 ? 'call' : 'calls'} unpriced`;
+  if (n > 0) {
+    const missing = `${n} ${n === 1 ? 'call' : 'calls'} unpriced`, floor = lowerBoundCurrency.format(spend.known_usd);
+    // A lower bound of zero says nothing about the cost, so only the count of calls without a price is shown.
+    return floor === ZERO ? missing : `at least ${floor}, ${missing}`;
+  }
   return spend.priced_calls > 0 ? known : '';
+}
+
+/** One sentence about the recorded cost, for the detail behind a short label. */
+export function spendDetail(spend) {
+  const label = spendLabel(spend), n = spend?.unpriced_calls;
+  if (!label) return '';
+  if (!(n > 0)) return `The recorded cost is ${label}.`;
+  const missing = `${n} ${n === 1 ? 'call has' : 'calls have'} no price.`;
+  return label.startsWith('at least') ? `The recorded cost is at least ${lowerBoundCurrency.format(spend.known_usd)}: ${missing}` : `The cost is unknown: ${missing}`;
 }
 
 export function limitProblem(text, cap = null) {

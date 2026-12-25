@@ -167,11 +167,11 @@ module.exports = suite('routing', [
     await conv(t).getByText('Earlier input', {exact: true}).waitFor();
     const combo = await openCombo(t, 'Model for this chat');
     await t.shot(`codex-options-${t.vpName}.png`);
-    assert.deepEqual(await t.page.getByRole('listbox').locator('.o-l').allTextContents(), ['Codex / gpt-a', 'Codex / gpt-b']);
+    assert.deepEqual(await t.page.getByRole('listbox').locator('.o-l').allTextContents(), ['gpt-a \u00b7 Codex', 'gpt-b \u00b7 Codex']);
     for (const [i, model, context] of [[0, 'gpt-a', '128k'], [1, 'gpt-b', '64k']]) {
       if (i) await openCombo(t, 'Model for this chat');
       await combo.fill(model); await combo.press('Enter');
-      assert.equal(await t.page.locator('[data-picker-label]').innerText(), `Codex · ${model}`);
+      assert.equal(await t.page.locator('[data-picker-label]').textContent(), `${model} · Codex`);
       assert.equal(await t.page.locator('[data-model-window]').innerText(), `${context} context`);
       assert.equal(chat.calls.length, i, 'selecting a model must not send input');
       await combo.press('Escape');
@@ -184,7 +184,7 @@ module.exports = suite('routing', [
   }},
   {name: 'chat selector: lists routes and enabled providers from the controller (a disabled provider is not offered), says what it sends, and sends nothing extra when no model is chosen', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const st = await chatSetup(t); await H.reveal(t, 'Model for this chat'); await modelSel(t).waitFor(); assert.match(await t.page.locator('[data-model-note]').innerText(), /Auto: the controller picks the model itself[\s\S]*1 disabled provider is not listed/);
-    const o = await listed(t, 'Model for this chat'); assert.equal(o.length, 3); assert.match(o[0], /Route orchestrator global route \| big-1 \+2 fallbacks/); assert.match(o[1], /Main OpenAI \/ big-1 direct provider \| OpenAI-compatible/); assert.match(o[2], /Claude host \/ claude-x direct provider \| Anthropic Messages/);
+    const o = await listed(t, 'Model for this chat'); assert.equal(o.length, 3); assert.match(o[0], /Route orchestrator global route \| big-1 \+2 fallbacks/); assert.match(o[1], /big-1 \u00b7 Main OpenAI direct provider \| OpenAI-compatible/); assert.match(o[2], /claude-x \u00b7 Claude host direct provider \| Anthropic Messages/);
     await t.shot(`mr-selector-${t.vpName}.png`); await t.page.keyboard.press('Escape'); await send(t, 'plain'); assert.deepEqual(st.calls.at(-1), H.chatBody(t, {input: 'plain'})); await noOverflow(t);
   }},
   {name: 'chat selector: choosing a route sends route_key, a direct provider sends provider_id, clearing sends neither', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {

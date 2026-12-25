@@ -71,8 +71,8 @@ module.exports = suite('m722', [
   {name: 'm722 agents: the orchestrator and agent model fields are searchable selects of provider models, never text inputs; saving sends the provider ID and the model', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await H.agentAuth(t, 'admin'); provs(t, [P1, P2]); fakeRoutes(t, []); const st = H.fakeAgents(t); await H.cc(t, 'Agents');
     const c = t.combo('Orchestrator model'); await c.waitFor(); assert.equal(await t.page.getByRole('textbox', {name: /^Model/}).count(), 0, 'a typed model field remains');
-    await H.openCombo(t, 'Orchestrator model'); assert.deepEqual(await options(t), ['Main / big-1', 'Main / small-2', 'Spare / tiny-3'], 'options are the provider models without capability markers');
-    await t.page.locator('ul[role=listbox]').getByRole('option', {name: /small-2/}).click(); assert.equal(await c.inputValue(), 'Main / small-2');
+    await H.openCombo(t, 'Orchestrator model'); assert.deepEqual(await options(t), ['big-1 \u00b7 Main', 'small-2 \u00b7 Main', 'tiny-3 \u00b7 Spare'], 'options are the provider models without capability markers');
+    await t.page.locator('ul[role=listbox]').getByRole('option', {name: /small-2/}).click(); assert.equal(await c.inputValue(), 'small-2 \u00b7 Main');
     await t.page.getByRole('button', {name: 'Save orchestrator'}).click(); await t.page.waitForTimeout(300);
     assert.equal(st.calls.at(-1).m, 'PUT'); assert.equal(st.calls.at(-1).body.model, 'prv-m1/small-2');
     await t.page.getByRole('button', {name: 'Add global agent'}).click(); const ac = t.combo('Agent model'); await ac.waitFor(); assert.equal(await ac.isDisabled(), false);
@@ -89,12 +89,12 @@ module.exports = suite('m722', [
     const dialog = t.page.getByRole('dialog'), field = dialog.getByRole('combobox', {name: 'Agent model'}), warn = dialog.locator('[data-agent-model-unused]');
     await warn.waitFor(); assert.equal(await warn.innerText(), 'Not used by card runs. Choose again.'); assert.equal(await field.inputValue(), 'anthropic/claude-x');
     await warn.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`agent-model-old-value-${t.vpName}.png`);
-    await H.openCombo(t, 'Agent model'); assert.deepEqual(await options(t), ['Route review', 'Model hub / anthropic/claude-x', 'Model hub / openai/gpt-y', 'Spare / tiny-3', 'anthropic/claude-x']);
+    await H.openCombo(t, 'Agent model'); assert.deepEqual(await options(t), ['Route review', 'anthropic/claude-x \u00b7 Model hub', 'openai/gpt-y \u00b7 Model hub', 'tiny-3 \u00b7 Spare', 'anthropic/claude-x']);
     await t.shot(`agent-model-list-${t.vpName}.png`);
-    await t.page.getByRole('option', {name: /^Model hub \/ openai\/gpt-y/}).click(); assert.equal(await warn.count(), 0); assert.equal(await field.inputValue(), 'Model hub / openai/gpt-y');
+    await t.page.getByRole('option', {name: /^openai\/gpt-y \u00b7 Model hub/}).click(); assert.equal(await warn.count(), 0); assert.equal(await field.inputValue(), 'openai/gpt-y \u00b7 Model hub');
     await field.scrollIntoViewIfNeeded(); await t.shot(`agent-model-chosen-${t.vpName}.png`);
     await dialog.getByRole('button', {name: 'Save changes'}).click(); await dialog.waitFor({state: 'detached'}); assert.equal(st.calls.at(-1).body.model, 'prv-hf/openai/gpt-y');
-    await card.getByText(/model Model hub \/ openai\/gpt-y/).waitFor();
+    await card.getByText(/model openai\/gpt-y \u00b7 Model hub/).waitFor();
     await edit.click(); await H.pick(t, 'Agent model', /^Route review/); await dialog.getByRole('button', {name: 'Save changes'}).click(); await dialog.waitFor({state: 'detached'}); assert.equal(st.calls.at(-1).body.model, 'route:review');
     await light(t); await edit.click(); await field.waitFor(); await field.scrollIntoViewIfNeeded(); await t.shot(`agent-model-chosen-light-${t.vpName}.png`);
   }},
@@ -113,22 +113,22 @@ module.exports = suite('m722', [
     await H.chatOpen(t); await H.modelPop(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-current]').waitFor();
     assert.equal(await box.locator('[data-chat-route-current]').innerText(), 'Main / big-1'); assert.match(await box.locator('[data-chat-route-fallbacks]').innerText(), /Spare \/ tiny-3/);
     assert.match(await box.locator('[data-chat-route-note]').innerText(), /next message uses the new model/); assert.ok(await box.locator('[data-chat-route-save]').isDisabled(), 'Switch is enabled with no change');
-    const list = await openRouteCombo(t); await list.waitFor(); assert.deepEqual(await options(t), ['Main / big-1', 'Main / small-2', 'Spare / tiny-3']);
-    await list.getByRole('option', {name: /Spare \/ tiny-3/}).click(); assert.match(await box.locator('[data-problem]').innerText(), /already a fallback/); assert.ok(await box.locator('[data-chat-route-save]').isDisabled());
-    await pickRoute(t, /Main \/ small-2/); await box.locator('[data-chat-route-save]').click(); await box.locator('[data-chat-route-done]').waitFor();
+    const list = await openRouteCombo(t); await list.waitFor(); assert.deepEqual(await options(t), ['big-1 \u00b7 Main', 'small-2 \u00b7 Main', 'tiny-3 \u00b7 Spare']);
+    await list.getByRole('option', {name: /tiny-3 \u00b7 Spare/}).click(); assert.match(await box.locator('[data-problem]').innerText(), /already a fallback/); assert.ok(await box.locator('[data-chat-route-save]').isDisabled());
+    await pickRoute(t, /small-2 \u00b7 Main/); await box.locator('[data-chat-route-save]').click(); await box.locator('[data-chat-route-done]').waitFor();
     assert.deepEqual(st.calls.at(-1).body, {key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'small-2'}, fallbacks: [{provider_id: P2.id, model: 'tiny-3'}]});
     assert.match(await box.locator('[data-chat-route-done]').innerText(), /now uses Main \/ small-2 \(read back from the controller\)/); assert.equal(await box.locator('[data-chat-route-current]').innerText(), 'Main / small-2');
     await noOverflow(t); await box.scrollIntoViewIfNeeded(); await t.shot(`m722-chat-route-${t.vpName}.png`);
   }},
   {name: 'm722 chat: with no route the switcher creates the global orchestrator route; a refused save and a read-back mismatch are inline alerts', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     provs(t, [P1]); let st = fakeRoutes(t, []); await H.chatOpen(t); await H.modelPop(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-note]').waitFor({state: 'attached'});
-    assert.match(await box.locator('[data-chat-route-note]').innerText(), /No chat route yet/); await pickRoute(t, /Main \/ big-1/);
+    assert.match(await box.locator('[data-chat-route-note]').innerText(), /No chat route yet/); await pickRoute(t, /big-1 \u00b7 Main/);
     await box.getByRole('button', {name: 'Create route'}).click(); await box.locator('[data-chat-route-done]').waitFor(); assert.deepEqual(st.calls.at(-1).body, {key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []});
     await fake(t.page).unroute(['GET /api/model-routes', 'POST /api/model-routes', 'GET /api/model-routes/{key}']); st = fakeRoutes(t, [{key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}], {postError: 'key, provider and model are required'});
-    await H.chatOpen(t); await pickRoute(t, /Main \/ small-2/); await box.locator('[data-chat-route-save]').click();
+    await H.chatOpen(t); await pickRoute(t, /small-2 \u00b7 Main/); await box.locator('[data-chat-route-save]').click();
     const e = box.locator('[data-chat-route-save-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert'); assert.match(await e.innerText(), /key, provider and model are required/); await t.shot('m722-chat-route-error.png');
     await fake(t.page).unroute(['GET /api/model-routes', 'POST /api/model-routes', 'GET /api/model-routes/{key}']); fakeRoutes(t, [{key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}], {readBack: {key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}});
-    await H.chatOpen(t); await pickRoute(t, /Main \/ small-2/); await box.locator('[data-chat-route-save]').click(); await e.waitFor(); assert.match(await e.innerText(), /reading it back shows Main \/ big-1/);
+    await H.chatOpen(t); await pickRoute(t, /small-2 \u00b7 Main/); await box.locator('[data-chat-route-save]').click(); await e.waitFor(); assert.match(await e.innerText(), /reading it back shows Main \/ big-1/);
   }},
   // ---------- 3. queued work ----------
   {name: 'm722 providers: Queued work lists depths with provider names (an unknown id stays an id), says an older controller cannot cancel single items, and Drain shows ran/failed', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

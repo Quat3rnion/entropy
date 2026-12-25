@@ -2,6 +2,7 @@
   import {accounts} from '../lib/experiment.js';
   import {clock, redactDeep} from '../lib/format.js';
   import Combo from './Combo.svelte';
+  import {modelLabel} from '../lib/routing.js';
   import ConfirmButton from './ConfirmButton.svelte';
   let {view, actor, name, status, request, send, busy, launching} = $props();
   const exp = $derived(view.experiment);
@@ -69,7 +70,7 @@
         {#if error}<p class="note bad" role="alert">{error}</p>{/if}
         {#if providers}
           <form class="form" onsubmit={approve}>
-            <Combo label="Agent provider" options={providers.filter(p => p.enabled && p.configured).map(p => ({value:p.provider,label:`${p.name} · ${p.model}`}))}
+            <Combo label="Agent provider" options={providers.filter(p => p.enabled && p.configured).map(p => ({value:p.provider,label:modelLabel(p.name, p.model),model:p.model,provider:p.name}))}
               value={provider} onchange={value => { provider = value; account = policy = ''; }} empty="No enabled providers in this project’s allowlist." />
             <label class="field"><span>Connection</span>
               <select bind:value={protocol} onchange={() => { account = policy = ''; }}>

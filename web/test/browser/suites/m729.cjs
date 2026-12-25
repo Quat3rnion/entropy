@@ -109,8 +109,9 @@ module.exports = suite('m729', [
     await z.focus(); await t.page.keyboard.press('Space'); assert.equal(await z.getAttribute('aria-pressed'), 'true'); assert.equal(await stored(t), true);
     await t.page.reload(); await composer(t).waitFor(); assert.equal(await toggle(t).getAttribute('aria-pressed'), 'true', 'Zen did not survive a reload');
     await noOverflow(t); await t.shot(`m729-header-${t.vpName}.png`);
-    const head = await t.page.locator('.c-head').boundingBox(), zb = await toggle(t).boundingBox(); assert.ok(zb.x + zb.width <= t.vp.width, 'the toggle leaves the viewport'); assert.ok(zb.y >= head.y && zb.y + zb.height <= head.y + head.height + 1, 'the toggle is not in the header row');
-    await toggle(t).focus(); await t.page.keyboard.press('Enter'); assert.equal(await toggle(t).getAttribute('aria-pressed'), 'false'); assert.equal(await stored(t), false);
+    await H.headControl(t, '[data-zen-toggle]');
+    const head = await t.page.locator(t.vpName === 'mobile' ? '[data-more-pop]' : '.c-head').boundingBox(), zb = await toggle(t).boundingBox(); assert.ok(zb.x + zb.width <= t.vp.width, 'the toggle leaves the viewport'); assert.ok(zb.y >= head.y && zb.y + zb.height <= head.y + head.height + 1, 'the toggle is not in the header row');
+    await toggle(t).focus(); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => document.querySelector('.c-head [data-zen-toggle]')?.getAttribute('aria-pressed') === 'false'); assert.equal(await stored(t), false);
     if (t.vpName === 'desktop') {
       await t.page.keyboard.press('Control+k'); await t.page.getByRole('combobox', {name: 'Command'}).fill('zen');
       assert.match(await t.page.locator('#pal-list').innerText(), /Turn Zen mode on/); await t.page.keyboard.press('Enter');
@@ -159,7 +160,7 @@ module.exports = suite('m729', [
     assert.ok(await conv(t).locator('.msg[data-role=user] .m-head .mono').isVisible(), 'the turn number is gone with Zen off');
     await noOverflow(t); await view(t); await t.shot(`m729-zen-off-${t.vpName}.png`);
     const html = () => conv(t).evaluate(e => e.innerHTML.replace(/ (id|aria-controls)="[^"]*"/g, ''));
-    const before = await html(); await toggle(t).click(); assert.equal(await a.locator('[data-zen-work]').count(), 2); await toggle(t).click();
+    const before = await html(); await toggle(t).click(); assert.equal(await a.locator('[data-zen-work]').count(), 2); await (await H.headControl(t, '[data-zen-toggle]')).click();
     assert.equal(await html(), before, 'Zen off does not restore the earlier rendering');
   }},
   {name: 'm729 zen keeps blocking and failure states visible: approval cards, Model busy, stream errors and Stop', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

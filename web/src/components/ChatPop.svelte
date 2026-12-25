@@ -2,13 +2,14 @@
   // A compact button that opens a small panel of controls (M7.27): the chat's session switcher in the header and the model and route picker in
   // the composer toolbar. The panel stays in the DOM while closed (hidden), so its state and messages survive. It opens on click, Enter or Space,
   // moves focus to its first control, and closes on Escape (focus returns to the button), on a press outside, and when focus leaves it.
+  // fieldFirst = false focuses the first button instead, so the panel does not open the keyboard of a phone.
   // Combo lists and InfoNote popups are portaled outside the panel; a press in them counts as inside. No shadow; the z-index is from the scale.
   import {tick} from 'svelte';
-  let {label, title = '', side = 'up', align = 'start', btnLabel = '', children, button, open = $bindable(false), ...rest} = $props();
+  let {label, title = '', side = 'up', align = 'start', btnLabel = '', fieldFirst = true, children, button, open = $bindable(false), ...rest} = $props();
   const uid = 'cp-' + Math.random().toString(36).slice(2, 8);
   let btn = $state(), panel = $state(), wrap = $state();
   const inside = t => wrap?.contains(t) || !!t?.closest?.('.combo-list, .info-pop');
-  async function show() { open = true; await tick(); (panel?.querySelector('input:not([disabled])') ?? panel?.querySelector('button:not([disabled]), [tabindex="0"]'))?.focus(); }
+  async function show() { open = true; await tick(); ((fieldFirst && panel?.querySelector('input:not([disabled])')) || panel?.querySelector('button:not([disabled]), [tabindex="0"]'))?.focus(); }
   function hide(back = true) { if (!open) return; open = false; if (back) btn?.focus(); }
   function key(e) { if (e.key === 'Escape' && open) { e.preventDefault(); e.stopPropagation(); hide(); } }
   $effect(() => {

@@ -19,9 +19,13 @@
   import Readiness from './Readiness.svelte';
   import ChatRouteSwitch from './ChatRouteSwitch.svelte';
   import ChatPop from './ChatPop.svelte';
+  import ChatUsage from './ChatUsage.svelte';
+  import JobStrip from './JobStrip.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import {phone} from '../lib/phone.svelte.js';
   import Dialog from './Dialog.svelte';
   import ContextMeter from './ContextMeter.svelte';
-  import {meterSpendingPath} from '../lib/spending.js';
+  import {meterSpendingPath, spendDetail} from '../lib/spending.js';
   import InfoNote from './InfoNote.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import AnswerText from './AnswerText.svelte';
@@ -136,6 +140,7 @@
   let profiles = $state(null), profileError = $state(null), profileOpen = $state(false), profilePrompt = $state(null);
   let draftProfile = $state(''), sessionProfiles = $state({}), switchError = $state('');
   const profileChoices = $derived(profileOptions(profiles));
+  const hasProfiles = $derived(!reviewerSession && !!(profiles?.length || profileError));
   const profileId = $derived(eff ? (sessionProfiles[eff] ?? sessions?.find(s => s.id === eff)?.profile_id ?? draftProfile) : draftProfile);
   const activeProfile = $derived(profiles?.find(row => row.id === (profileId || 'general')));
   const specialist = $derived(Boolean(activeProfile && activeProfile.id !== 'general'));
@@ -762,6 +767,18 @@
       : [['Summarize work', 'Summarize the current project board and highlight work that needs my attention.']]),
     ...(specialist ? [] : [['Show commands', '/help']])
   ]);
+  // A phone has little height. In Zen, and while its keyboard is open, the header is one row: session, run state and Chat options, which holds
+  // the rest. An open Profile panel keeps the full header, because the keyboard that it opens must not close it.
+  const slim = $derived(phone.narrow && !mini && !!ui.zen);
+  const slimHead = $derived(slim || (phone.low && !mini && !profileOpen));
+  let headEl = $state(), moreOpen = $state(false), chatSpend = $state(null);
+  // The header changes under the focused switch: keep the focus on its equal in the new header.
+  $effect.pre(() => {
+    const now = slimHead;
+    if (!now) moreOpen = false;
+    if (!untrack(() => headEl?.contains(document.activeElement))) return;
+    tick().then(() => { if (!document.activeElement || document.activeElement === document.body) headEl?.querySelector(now ? '[data-more-btn]' : '[data-zen-toggle]')?.closest('button')?.focus(); });
+  });
   const tone = t => (t === 'bad' ? 'bad' : t === 'warn' ? 'warn' : t === 'ok' ? 'ok' : t === 'unknown' ? 'unknown' : 'info');
 </script>
 
@@ -779,16 +796,27 @@
     .console .c-head > .c-proj { order: 1; flex: 1 1 0; min-width: 0; overflow: hidden; }
     .console .c-head > .c-modes { order: 2; }
     .console .c-head > .c-break { order: 3; display: block; flex-basis: 100%; height: 0; }
-    /* The two buttons share the second row: each keeps its content width (shrinking only when both cannot fit) and sits next to the
-       other, never stretched to a half row; the run state wraps below, so a value (the active profile) never shrinks to nothing. */
+    /* The two buttons share the second row with the run state. Each keeps its content width and is never stretched to a half row; the
+       session gives way first, down to a readable part, so the run state does not wrap alone. */
     .console .c-head > :global(.cpop) { order: 4; flex: 0 1 auto; min-width: 0; }
+    .console .c-head > :global(.cpop:has([data-session-pop])) { flex: 1 1 90px; max-width: max-content; }
     .console .c-head > :global(.cpop > .cpop-btn) { width: 100%; }
     .console .c-head :global(.cpop-v) { flex: 1 1 auto; text-align: start; }
     .console .c-head > .badge { order: 5; }
   }
   /* The session value says what it is ("not recorded", "recorded ...", a goal), and the button name keeps "Session", so a phone drops the key. */
-  @media (max-width: 420px) { .c-head :global([data-sess-key]) { display: none; } }
-  /* On a short phone the run badge and the Queue button already say this. The status stays for screen readers. */
+  @media (max-width: 420px) { .console .c-head > :global(.cpop > .cpop-btn > .cpop-k) { display: none; } }
+  /* One row in every phone width: the session takes the free space, then the run state and Chat options. */
+  .console .c-head.slim { flex-wrap: nowrap; }
+  .console .c-head.slim > :global(.cpop:has([data-session-pop])) { flex: 1 1 0; min-width: 0; max-width: none; order: 0; }
+  .console .c-head.slim > :global(.cpop > .cpop-btn) { flex: 1 1 auto; }
+  .console .c-head.slim > :global(.cpop .cpop-v) { flex: 1 1 auto; max-width: none; text-align: start; }
+  .console .c-head.slim > .badge { order: 1; }
+  .console .c-head.slim > :global(.cpop:has([data-more-pop])) { flex: none; order: 2; }
+  .console .c-head.slim > :global(.cpop:has([data-more-pop]) > .cpop-btn) { justify-content: center; min-width: var(--ctl-sm); }
+  .console .c-head.slim > :global(.cpop:has([data-more-pop]) > .cpop-btn > .cpop-chev) { display: none; }
+  /* In Zen and on a short phone the run badge and the Queue button already say this. The status stays for screen readers. */
+  .console.slim .run-note { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   @media (max-width: 760px) and (max-height: 600px) { .run-note { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } }
   .console :global(.m-foot) { display: flex; justify-content: flex-end; margin-top: var(--s-2); }
   /* 2.10: Jump to latest is part of the composer's divider row, never a float over the transcript. On a phone the
@@ -842,7 +870,7 @@
     <span class="badge plain" data-profile-model>{profileModelLabel(activeProfile.model)}</span>
   {:else}
   <ChatPop label="Model and route" bind:open={modelOpen} btnLabel="Model: {targetLabel}. Change model or route" title={targetTitle} data-model-pop>
-    {#snippet button()}<span class="truncate cpop-v" data-picker-label>{targetLabel}</span>{/snippet}
+    {#snippet button()}{#if target.model}<span class="cpop-v pick" style:--cl-model={target.model.length} data-picker-label><span class="pick-m truncate" data-picker-model>{target.model}</span>{' '}<span class="pick-p truncate" data-picker-provider>{`\u00b7 ${target.via === 'default' ? 'Auto' : target.provider}`}</span></span>{:else}<span class="truncate cpop-v" data-picker-label>{targetLabel}</span>{/if}{/snippet}
     <div class="cp-sec">
       <span class="c-lab"><span class="eyebrow">Model</span><InfoNote topic="the chat model" data-model-note>{#if modelSel.startsWith('model:')}The next message uses this provider and model, with no fallback. The saved route and provider default stay unchanged.{:else if modelSel.startsWith('route:')}Sent as route_key: the controller uses the first usable target of this route. When none is usable, it tries the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model.{:else if modelSel}Sent as provider_id: this provider answers directly, with no fallback. If it is disabled or has no credentials, the controller answers with an error.{:else}Auto: the controller picks the model itself (the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model). With none of these it answers with an error.{/if}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</InfoNote>
         {#if target.via !== 'default'}<span class="faint xs" data-model-window>{windowText(target.window)}</span>{/if}</span>
@@ -929,20 +957,33 @@
     {#if unseen}<span class="ju" role="status" data-jump-unseen><span class="ju-dot" aria-hidden="true"></span><span class="ju-t hint xs">New output below</span></span>{/if}
   </span>
 {/snippet}
+{#snippet modes()}
+  <ChatDensityToggle /><ZenToggle />
+  <button type="button" class="btn small icon" aria-label="Minimize chat" title="Minimize chat" onclick={onminimize}>
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12" stroke="currentColor" stroke-width="2" /></svg>
+  </button>
+{/snippet}
+{#snippet profilePicker()}
+  <Combo label="Chat profile" value={profileId || activeProfile?.id || ''} options={profileChoices} disabled={profileDisabled}
+    empty="No active profiles loaded." placeholder="Search profiles"
+    onchange={value => { profileOpen = moreOpen = false; switchProfile(profileChoices.find(row => row.value === value), false); }} />
+  {#if profileError}<p class="note slim {profileError.status === 404 ? 'warn' : 'bad'}" role={profileError.status === 404 ? 'status' : 'alert'}>{profileError.status === 404 ? 'This controller does not have profiles.' : profileError.message} <button class="btn small" onclick={loadProfiles}>Retry</button></p>{/if}
+  <button class="btn small" onclick={() => goTo('settings:profiles')}>Manage profiles</button>
+{/snippet}
 {#snippet meter()}
   {#if ctxErr}<span class="cm cm-err xs" data-context-error title={ctxErr}><span class="truncate">Context: {ctxErr}</span></span>
-  {:else}<ContextMeter snap={ctx} name="Chat context" spendingPath={meterSpendingPath(ui.project, eff)} />{/if}
+  {:else}<ContextMeter snap={ctx} name="Chat context" spendingPath={meterSpendingPath(ui.project, eff)} onspend={row => (chatSpend = row)} />{/if}
 {/snippet}
 
 {#if !ui.project}
   <NoProject text="Chat talks to the orchestrator of one project." />
 {:else}
 <div class="stack chat-page">
-  <section class="panel console" aria-labelledby="ch-h" data-chat-console>
+  <section class="panel console" class:slim aria-labelledby="ch-h" data-chat-console>
     <!-- M7.27: one compact header row: title, project, session switcher, run state. The model and route live in the composer toolbar. -->
-    <header class="c-head">
-      <h2 id="ch-h">Chat</h2>
-      <span class="c-proj" data-context="project"><span class="truncate">{projectLabel(ui.project)}</span> <code class="faint">{shortId(ui.project)}</code></span>
+    <header class="c-head" class:slim={slimHead} bind:this={headEl}>
+      <h2 id="ch-h" class:sr={slimHead}>Chat</h2>
+      {#if !slimHead}<span class="c-proj" data-context="project"><span class="truncate">{projectLabel(ui.project)}</span> <code class="faint">{shortId(ui.project)}</code></span>{/if}
       <ChatPop label="Session" bind:open={sessOpen} side="down" align="end" btnLabel="Session: {sessionName}. Change" title={eff ? `Recorded in session ${eff}` : 'Messages are kept only in this browser tab'} data-session-pop>
         {#snippet button()}<span class="cpop-k" data-sess-key>Session</span><span class="truncate cpop-v" data-session-label data-bound={bound || undefined}>{sessionName}</span>{/snippet}
         <!-- The actions come first: the session list opens under the search field and must not cover them. -->
@@ -952,29 +993,33 @@
         <div class="c-sess"><Combo label="Record in session" value={sid} options={sessionChoices} clearable={!newChatDisabled} loading={sessions === null && !sessErr} error={sessErr}
           empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Search sessions" onchange={id => { if (id) selectSession(id); else newChat(); sessOpen = false; }} /></div>
       </ChatPop>
-      {#if !reviewerSession && (profiles?.length || profileError)}
+      {#if hasProfiles && !slimHead}
         <ChatPop label="Profile" bind:open={profileOpen} side="down" align="end" btnLabel="Profile: {activeProfile?.name ?? 'unavailable'}. Change" data-profile-pop>
           {#snippet button()}<span class="cpop-k">Profile</span><span class="truncate cpop-v" data-active-profile>{activeProfile?.name ?? 'Unavailable'}{activeProfile?.archived ? ' (archived)' : ''}</span>{/snippet}
-          <Combo label="Chat profile" value={profileId || activeProfile?.id || ''} options={profileChoices} disabled={profileDisabled}
-            empty="No active profiles loaded." placeholder="Search profiles"
-            onchange={value => { profileOpen = false; switchProfile(profileChoices.find(row => row.value === value), false); }} />
-          {#if profileError}<p class="note slim {profileError.status === 404 ? 'warn' : 'bad'}" role={profileError.status === 404 ? 'status' : 'alert'}>{profileError.status === 404 ? 'This controller does not have profiles.' : profileError.message} <button class="btn small" onclick={loadProfiles}>Retry</button></p>{/if}
-          <button class="btn small" onclick={() => goTo('settings:profiles')}>Manage profiles</button>
+          {@render profilePicker()}
         </ChatPop>
       {/if}
       {#if runState || eff}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : sid ? `session ${sel?.status ?? 'selected'}` : 'recorded'}</span>{/if}
+      {#if slimHead}
+        <ChatPop label="Chat options" bind:open={moreOpen} side="down" align="end" fieldFirst={false} btnLabel="Chat options{hasProfiles ? `. Profile: ${activeProfile?.name ?? 'unavailable'}` : ''}" title="Chat options" data-more-pop>
+          {#snippet button()}<svg data-more-btn width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3" cy="8" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="13" cy="8" r="1.5"/></svg>{/snippet}
+          <div class="cluster">{@render modes()}</div>
+          {#if slim && promptDraft && text && !need('DELETE', '/sessions/id/draft')}<div><ConfirmButton label="Discard draft" confirmLabel="Confirm discard" small disabled={sending} onconfirm={() => composer?.discardDraft()} /></div>{/if}
+          {#if slim}<ChatUsage {usage} {usageErr} usageScope={sid ? 'session' : 'all'} />{/if}
+          <JobStrip />
+          {#if hasProfiles}{@render profilePicker()}{/if}
+        </ChatPop>
+      {:else}
       <span class="c-break" aria-hidden="true"></span>
       <span class="c-modes">
         {#if mini}
           <button type="button" class="btn small" aria-label="Expand chat" onclick={onexpand}>Expand</button>
           <button type="button" class="btn small" aria-label="Collapse chat" onclick={oncollapse}>Collapse</button>
         {:else}
-          <ChatDensityToggle /><ZenToggle />
-          <button type="button" class="btn small" aria-label="Minimize chat" title="Minimize chat" onclick={onminimize}>
-            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 12h12" stroke="currentColor" stroke-width="2" /></svg>
-          </button>
+          {@render modes()}
         {/if}
       </span>
+      {/if}
     </header>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -1120,7 +1165,7 @@
                     {:else if t.stopped && !t.done}<span class="badge" data-tone="warn" data-stream-state="stopped"><span class="shape" aria-hidden="true"></span>stopped</span>
                     {:else if mi.state === 'echo'}<span class="badge plain" data-echo data-model-state="echo" title={mi.text}>echo</span>{/if}
                     {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
-                  {#if t.recordingStarted}<p class="note info slim" role="status" data-recording-started>{recordingNote(t)}</p>{/if}
+                  {#if t.recordingStarted}<p class="note info slim" role="status" data-recording-started title={typeof t.recordingStarted === 'string' ? `Session ${t.recordingStarted}` : undefined}>{recordingNote(t)}</p>{/if}
                 </div>{#if !t.streaming}{@render restoreButton(t.messageIndex)}{/if}</div>
             {/if}
             {#snippet turnTool(tool)}
@@ -1193,7 +1238,7 @@
     {#if mini && !reviewerSession}<MiniContext bind:this={miniContext} />{/if}
     {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
     {:else}<ChatComposer bind:this={composer} draft={promptDraft} {unrecorded} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (reading && streamKey !== key)} streaming={detached || (reading && streamKey === key)} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} jump={follow ? null : jump} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
-      {acp} {mini} sendDisabled={checking || (acp && (blocked || acpUnavailable))} onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
+      {acp} {mini} {slim} costNote={spendDetail(chatSpend?.spend)} sendDisabled={checking || (acp && (blocked || acpUnavailable))} onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
     {/if}
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>
       <p>The transcript stays. The next turn uses the selected profile’s memory, skills and secret grants.</p>

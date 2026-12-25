@@ -59,7 +59,7 @@ module.exports = suite('m727', [
     assert.equal(await bar.locator('[data-model-pop]').count(), 1); assert.ok(await bar.getByRole('button', {name: /^Model: /}).isVisible(), 'picker button');
     assert.ok(await bar.getByRole('button', {name: 'Attach or reference'}).isVisible()); assert.ok(await bar.getByRole('button', {name: 'Send'}).isVisible());
     await meter(t).waitFor(); assert.equal(await label(t), '4.2k / 262k \u00b7 2%'); assert.deepEqual(st.reads, [`?project=${t.data.projectId}`]);
-    assert.match(await bar.locator('[data-picker-label]').innerText(), /Halogen \u00b7 halogen-v2-abliterated/);
+    assert.match(await bar.locator('[data-picker-label]').textContent(), /^halogen-v2-abliterated \u00b7 Halogen$/);
     const order = await bar.evaluate(b => { const x = s => b.querySelector(s).getBoundingClientRect(); return {picker: x('[data-model-pop]'), plus: x('.plus-wrap'), meter: x('[data-context-meter]'), send: x('.c-bar-r .btn.primary')}; });
     if (t.vpName === 'desktop') { assert.ok(order.picker.left < order.plus.left && order.plus.right < order.meter.left && order.meter.right <= order.send.left, JSON.stringify(order)); }
     assert.equal(await t.page.getByRole('list', {name: 'Built-in tools'}).count(), 0, 'every tool is listed as a chip');
