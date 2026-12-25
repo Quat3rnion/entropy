@@ -1,0 +1,25 @@
+name: Bug report
+description: Something does not work as described.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Do not report a security issue here. Use SECURITY.md. Remove credentials and private data.
+  - type: input
+    id: version
+    attributes:
+      label: Entropy version and distribution format
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected result and actual result
+    validations:
+      required: true

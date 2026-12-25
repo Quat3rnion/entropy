@@ -64,7 +64,7 @@ install -d "$stage/controller/web"
 install -m 0755 "$target/release/entropy-desktop.exe" "$stage/"
 install -m 0755 "$target/release/entropy-server.exe" "$stage/"
 cp -a "$web_dist/." "$stage/controller/web/"
-install -m 0644 LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+install -m 0644 LICENSE NOTICE THIRD_PARTY_NOTICES.md "$stage/"
 install -m 0644 crates/desktop/icons/icon.ico "$stage/"
 
 installer="$output/$name-setup.exe"

@@ -75,7 +75,7 @@ run_lane "v9.9.9" "$out"
 
 # The staged layout is the contract crates/desktop/src/win.rs checks.
 for file in entropy-desktop.exe entropy-server.exe controller/web/index.html \
-            LICENSE THIRD_PARTY_NOTICES.md icon.ico; do
+            LICENSE NOTICE THIRD_PARTY_NOTICES.md icon.ico; do
   [ -s "$stage/$file" ] || {
     echo "Missing staged file: $file" >&2
     exit 1
@@ -88,7 +88,7 @@ grep -q doctype "$stage/controller/web/index.html"
 # output, target/entropy-web, byte for byte.
 default_panel="$scratch/repo/target/entropy-web"
 mkdir -p "$default_panel"
-cp --parents scripts/release-windows.sh LICENSE THIRD_PARTY_NOTICES.md \
+cp --parents scripts/release-windows.sh LICENSE NOTICE THIRD_PARTY_NOTICES.md \
   crates/desktop/icons/icon.ico packaging/windows/entropy.nsi "$scratch/repo/"
 printf '<!doctype html> default panel fixture\n' > "$default_panel/index.html"
 ENTROPY_WINDOWS_SKIP_BUILD=1 \

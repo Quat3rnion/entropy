@@ -85,6 +85,7 @@ Section Install
   File "${STAGE_DIR}\entropy-desktop.exe"
   File "${STAGE_DIR}\entropy-server.exe"
   File "${STAGE_DIR}\LICENSE"
+  File "${STAGE_DIR}\NOTICE"
   File "${STAGE_DIR}\THIRD_PARTY_NOTICES.md"
   SetOutPath "$INSTDIR\controller\web"
   File /r "${STAGE_DIR}\controller\web\*"
@@ -110,6 +111,7 @@ Section Uninstall
   IfFileExists "$INSTDIR\entropy-server.exe" uninstall_failed
   ClearErrors
   Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\NOTICE"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   RMDir /r "$INSTDIR\controller"
   IfErrors uninstall_failed

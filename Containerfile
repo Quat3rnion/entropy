@@ -33,7 +33,7 @@ COPY --from=panel /src/target/entropy-web /opt/entropy/web
 COPY --from=controller /entropy-server /usr/local/bin/entropy-server
 COPY --from=controller /entropy /usr/local/bin/entropy
 COPY --from=controller /entropy-experiment-worker /usr/local/bin/entropy-experiment-worker
-COPY LICENSE /usr/share/doc/entropy/LICENSE
+COPY LICENSE NOTICE /usr/share/doc/entropy/
 COPY THIRD_PARTY_NOTICES.md /usr/share/doc/entropy/THIRD_PARTY_NOTICES.md
 ENV ENTROPY_STATE_DIR=/var/lib/entropy \
     ENTROPY_LISTEN=0.0.0.0:8080 \

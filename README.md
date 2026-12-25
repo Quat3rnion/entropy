@@ -48,6 +48,9 @@ installed candidate.
 - [HTTP API](docs/api-reference.md) and [plugin API](docs/plugin-api.md)
 - [Agent skills for setup, operation, and development](docs/skills-and-mcp.md#entropy-task-skills)
 
-Entropy uses the [Apache License 2.0](LICENSE). Follow the
+Entropy uses the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE):
+Copyright 2026 Quaternion.
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before you send a change. Follow the
 [security reporting instructions](SECURITY.md) to report a vulnerability.
 See [Third-party notices](THIRD_PARTY_NOTICES.md) for the release dependencies.
