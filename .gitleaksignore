@@ -21,3 +21,4 @@ ee799ea12082e4fd8be2ef99c3ce064963a093cc:web/test/browser/suites/orchestrator.cj
 9f995560d0b4d78f5813f743da6f1aafd7ef808f:web/test/forge.test.js:gitlab-pat:19
 ee799ea12082e4fd8be2ef99c3ce064963a093cc:web/test/management.test.js:generic-api-key:24
 69f808c2ca18a9df40345acc06635d4a5b9e1217:web/test/management.test.js:generic-api-key:9
+29964af8e21492396ba8623c9d7fa4f483b771a1:web/test/openui.test.js:generic-api-key:145
