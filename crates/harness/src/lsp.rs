@@ -1831,6 +1831,11 @@ mod tests {
     /// The limit of a wait for something that must come.
     const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+    /// `stop_idle_servers` ends every idle server of the process, also the
+    /// server of another test. Tests that call it take turns.
+    #[cfg(target_os = "linux")]
+    static STOP_IDLE: Mutex<()> = Mutex::new(());
+
     /// P1a: a cache hit must re-run the admission decision `Sandbox::spawn`
     /// would make. Importing an SSH key after an unconfined server started
     /// makes a fresh spawn refuse the run; the cached server must not be
@@ -2012,6 +2017,7 @@ mod tests {
     #[test]
     fn stopping_idle_servers_ends_the_processes_they_started() {
         use std::os::unix::fs::PermissionsExt;
+        let _turn = STOP_IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let repo = DisposableRepo::new("lsp-stop-idle");
         let root = repo.path("workspace");
         std::fs::create_dir_all(&root).unwrap();
@@ -2047,7 +2053,7 @@ mod tests {
         while size() == 0 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the fake server wrote no log within 5 seconds"
+                "the fake server wrote no log"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -2067,6 +2073,7 @@ mod tests {
     #[test]
     fn stopping_does_not_wait_for_a_server_that_reads_nothing() {
         use std::os::unix::fs::PermissionsExt;
+        let _turn = STOP_IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let repo = DisposableRepo::new("lsp-stop-stuck");
         let root = repo.path("workspace");
         std::fs::create_dir_all(&root).unwrap();
