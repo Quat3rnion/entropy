@@ -1989,6 +1989,12 @@ impl Controller {
             .workspace_root(&project)?
             .filter(|path| path.is_dir())
             .ok_or_else(|| "the project has no enrolled directory".to_string())?;
+        if !self.on_phone() && !crate::folder_mode::has_git_base(&project_dir) {
+            return Err(crate::folder_mode::needs_git(
+                "A card worktree",
+                &project_dir,
+            ));
+        }
         let override_ = self.overrides.get(card_id).map_err(|err| err.to_string())?;
         let base = override_
             .as_ref()
@@ -2037,6 +2043,37 @@ impl Controller {
             "card_id": card_id, "path": path, "branch": branch,
             "base_branch": base, "existing": false
         }))
+    }
+
+    /// Record that a card run waits for an action of the operator. The caller
+    /// parks the card as for a `question` call.
+    pub(crate) fn ask_operator_to_act(
+        &self,
+        project: &str,
+        card: &str,
+        session: &str,
+        agent: &str,
+        profile: Option<&str>,
+        action: &str,
+    ) -> Result<String, String> {
+        let kind = crate::interactions::Kind::Question;
+        let action = crate::traces::TraceStore::redact(action);
+        let mut payload = crate::interactions::action_request(&action);
+        // A specialist gets only the answers to its own questions.
+        if let Some(profile) = profile {
+            payload["profile_id"] = serde_json::json!(profile);
+        }
+        let item =
+            self.interactions
+                .create(kind, project, Some(card), Some(session), agent, payload)?;
+        let entry = serde_json::json!({"id":item.id,"kind":kind,"title":item.title()});
+        self.sessions
+            .append(session, "interaction", &entry.to_string())
+            .map_err(|error| error.to_string())?;
+        // No run waits for this answer: defer it to the next run of the card.
+        self.interactions
+            .wait(&item.id, std::time::Duration::ZERO)?;
+        Ok(item.id)
     }
 
     /// The local base of a card worktree: main, then master, then HEAD.

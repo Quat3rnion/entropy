@@ -174,7 +174,8 @@ impl ReviewInput {
         if checks["command"]
             .as_str()
             .is_none_or(|command| command.trim().is_empty())
-            || !matches!(checks["base"].as_str(), Some("passed" | "failed"))
+            || !(matches!(checks["base"].as_str(), Some("passed" | "failed"))
+                || checks["base"] == "not_run" && checks["base_manifest_missing"] == true)
         {
             return Err(MissingChecks);
         }
@@ -405,6 +406,10 @@ mod tests {
             ReviewInput::prepare(evidence(&patch, &checks)).unwrap_err(),
             ReviewDecline::MissingChecks
         );
+        // The candidate added the manifest, so the base had nothing to run.
+        checks["base_manifest_missing"] = json!(true);
+        ReviewInput::prepare(evidence(&patch, &checks)).unwrap();
+        checks["base_manifest_missing"] = json!(false);
         checks["base"] = json!("failed");
         checks["candidate_revision"] = json!(BASE);
         assert_eq!(

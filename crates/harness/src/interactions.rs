@@ -533,6 +533,22 @@ impl InteractionStore {
     }
 }
 
+/// What a card worker is told about a wait for the operator.
+pub(crate) const WAIT_GUIDANCE: &str = "When you wait for a decision or an action of the operator, ask with the question tool: it holds the card until the answer. notify alone does not hold the card. Do not end with a blocker in prose. If you cannot use question, end with `BLOCKED: <the action the operator must do>`.";
+
+/// A question for one action that the operator must do. The card waits for
+/// the answer on the same path as a `question` call.
+pub(crate) fn action_request(action: &str) -> Value {
+    let header: String = action
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(80)
+        .collect();
+    serde_json::json!({"questions":[{"question":action,"header":header,"options":[]}]})
+}
+
 pub(crate) fn operator_answers(items: &[Interaction]) -> String {
     let mut text = String::from("Operator answers:");
     for item in items {

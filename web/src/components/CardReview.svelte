@@ -21,6 +21,8 @@
   const phone = $derived(!!card.phone_workspace_notice);
   const revision = $derived(secondaryCandidate(card, review));
   const local = $derived(localCompletion(card, review));
+  // The project folder has no Git commit: the review holds the files before and after, not a commit.
+  const folder = $derived(review?.checks?.workspace === 'folder');
   const threads = $derived(reviewThreads(review?.attempt_id, review?.comments));
   let history = $derived((review?.attempts ?? []).map(attempt => ({
     ...attempt,
@@ -219,12 +221,17 @@
   {#if review.attempt_id}
     <p class="hint">Candidate checks: {candidateChecks(review.checks).map(c => `${c.label.toLowerCase()} ${c.state}`).join(', ')}.</p>
     {#if sharedTreeHint(review.checks)}<p class="hint" data-shared-tree-hint>{sharedTreeHint(review.checks)}</p>{/if}
+    {#if folder}<p class="note info wrap-any" data-folder-notice>{review.checks.notice}</p>
+    {:else if review.checks?.notice}<p class="note info wrap-any" data-check-notice>{review.checks.notice}</p>{/if}
     {#if phone && review.checks?.candidate_revision}<a class="btn small" href={apiUrl(`${base}/patch`)} download="entropy-card.patch">Download patch</a>{/if}
     {#key review.attempt_id}
       <details class="disclosure">
-        <summary><h4>Candidate diff</h4></summary>
+        <summary><h4>{folder ? 'Changes in the project folder (before and after)' : 'Candidate diff'}</h4></summary>
         <div class="dbody">
           {#if canDecide}<p class="hint">Select a line number to add a comment.</p>{/if}
+          {#if folder && !patch}<p class="hint" data-folder-unchanged>{review.checks.changes === 'incomplete'
+            ? 'The changes could not be compared completely, so files can have changed. Read the note above and the run transcript.'
+            : 'No file changes were recorded. Read the handoff in the card comments and the run transcript.'}</p>{/if}
           <GitDiff {patch} truncated={review.truncated} reviewThread={inlineThread} onanchor={canDecide && !stale ? chooseAnchor : undefined} threadsFor={threads.at} />
         </div>
       </details>
@@ -258,8 +265,8 @@
       <label class="field">Approval note (optional)<textarea rows="2" maxlength="2048" bind:value={note}></textarea></label>
       {@render staleHint()}
       {#if local}
-        <p class="note info wrap-any" data-local-completion>Local completion: approval moves the card to Done and keeps the candidate as a local patch.
-          {review.publish_policy === 'patch_only' ? 'The project policy is Local patch only.' : 'This is a delegated child card; its parent card publishes the work.'}
+        <p class="note info wrap-any" data-local-completion>Local completion: approval moves the card to Done {folder ? 'and leaves the files in the project folder as they are.' : 'and keeps the candidate as a local patch.'}
+          {folder ? 'A folder without a Git commit has nothing to publish.' : review.publish_policy === 'patch_only' ? 'The project policy is Local patch only.' : 'This is a delegated child card; its parent card publishes the work.'}
           No branch is pushed and no forge is contacted.</p>
         <!-- t_f72b10cd: an armed confirmation never carries over to another card, attempt, policy or revision. -->
         {#key localApprovalKey(card, review)}
@@ -267,6 +274,8 @@
           <div><ConfirmButton danger={false} label="Approve" confirmLabel="Confirm local completion" disabled={locked}
             onconfirm={() => { if (armedFor === localApprovalKey(card, review)) decide('approve'); }} /></div>
         {/key}
+      {:else if review.checks?.unchecked}
+        <p class="note warn wrap-any" data-publish-unchecked>No check ran, so this candidate cannot be published. Set a check command in the project settings and run the card again, or set the publication mode to Local patch only.</p>
       {:else if PUBLISH_POLICIES[review.publish_policy]}
         {#key JSON.stringify([card.project_id, cardId, review.attempt_id, review.publish_policy, revision])}
           <ReviewPublication project={card.project_id} {revision} policy={review.publish_policy} busy={locked}

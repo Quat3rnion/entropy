@@ -155,7 +155,7 @@
       {#if card}
         <h2 id="insp-title" tabindex="-1" use:focusLinkedTitle>{card.title}</h2>
         <div class="cluster">
-          <StatusMark status={card.status} /><StalledMark id={cardId} />
+          <StatusMark status={card.status} /><StalledMark id={cardId} />{#if card.checking}<span class="badge plain wrap-any" data-checking>Checking: <code>{card.checking.command}</code></span>{/if}
           {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}
           {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={cardBusy} onclick={() => cardAction(a)}>{quickLabel(a)}</button>{/each}
           {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={workflow}>Workflow actions</button>{/if}

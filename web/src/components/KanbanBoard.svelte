@@ -110,6 +110,7 @@
                 <ForgeBadges id={card.id} /><ForgeUnreadBadge count={card.forge_unread} /><StalledMark id={card.id} plain /><ContextMeter compact snap={cardContextOf(card.id)} name="Card context" /><CompactionMark id={card.id} /><SpendMark row={cardSpendingOf(card.id)} badge />
                 {#if card.auto_dispatch_hold && card.status === 'ready'}<span class="badge warn xs" data-hold-badge title="Automatic dispatch skips this card until you run it.">On hold</span>{/if}
                 {#if openDeps(card)}<span class="badge warn xs" data-blockers title="Waits on: {blockers(card).join(', ')}">Waits on {openDeps(card)}</span>{/if}
+                {#if card.checking}<span class="badge plain xs" data-checking title={card.checking.command}>Checking</span>{/if}
                 {#if owner(card) && owner(card) !== 'unclaimed'}<span class="faint xs">{owner(card)}</span>{/if}
                 {#if ui.moving[card.id]}<span class="faint xs">moving...</span>{/if}</span>
             </button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}

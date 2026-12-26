@@ -914,6 +914,8 @@ mod tests {
     fn cancellation_kills_descendants_that_escaped_with_setsid() {
         let _serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
         let ws = Workspace::new("shell-cancel");
+        // Its own duration: another program can run `sleep 45`.
+        let mark = format!("45.{:010}", std::process::id());
         let start = Instant::now();
         let cancel_after = Instant::now() + Duration::from_millis(500);
         let mut cancelled = || Instant::now() >= cancel_after;
@@ -922,7 +924,7 @@ mod tests {
         // chain finds it.
         let result = run(
             &ws,
-            "setsid sleep 45 & sleep 600",
+            &format!("setsid sleep {mark} & sleep 600"),
             60,
             false,
             &mut cancelled,
@@ -954,7 +956,7 @@ mod tests {
                     if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
                         let parts: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
                         if parts.first().map(|p| *p == b"sleep") == Some(true)
-                            && parts.get(1).map(|p| *p == b"45") == Some(true)
+                            && parts.get(1).map(|p| *p == mark.as_bytes()) == Some(true)
                         {
                             alive = true;
                             break;

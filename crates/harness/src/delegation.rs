@@ -210,6 +210,14 @@ pub(crate) fn split(
             .map_err(error)?
             .directory;
         let project_root = enrolled.as_deref().map(Path::new);
+        if let Some(path) =
+            project_root.filter(|path| path.is_dir() && !crate::folder_mode::has_git_base(path))
+        {
+            return Err(crate::folder_mode::needs_git(
+                "Delegation to child cards",
+                path,
+            ));
+        }
         let assignment_root = root.or(project_root);
         let mut assignments = Vec::new();
         for spec in request.children {

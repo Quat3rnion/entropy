@@ -44,6 +44,7 @@
   import {sessionOptions, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
   import {PUBLISH_POLICIES} from '../lib/review.js';
+  import {gitWayOut} from '../lib/checks.js';
   import {fireworkAudio} from '../lib/fireworkAudio.js';
   import SettingsDraftStatus from './SettingsDraftStatus.svelte';
   import {track, rebase, accept, isDirty, conflictOf} from '../lib/settingsDraft.js';
@@ -288,7 +289,7 @@
             <p class="hint">A path on the controller host.<InfoNote topic="the project location">The directory is on the controller host. Git remote names and URLs come from that checkout. They do not set the project's publication policy.</InfoNote></p>
             {#if ui.health?.platform !== 'android_local'}
             <form class="form narrow" onsubmit={e => { e.preventDefault(); enrollment?.review(); }}>
-              <PathField projectImport disabled={!!need('GET', '/fs/project-roots')} label={current?.directory ? 'Replace the project directory on the controller host' : 'Import a directory on the controller host'} bind:value={relocate} hint="Choose a Git checkout or a plain folder. A plain folder needs your confirmation before Git is initialized." />
+              <PathField projectImport disabled={!!need('GET', '/fs/project-roots')} label={current?.directory ? 'Replace the project directory on the controller host' : 'Import a directory on the controller host'} bind:value={relocate} hint="Choose a Git checkout or a plain folder. A folder needs no Git." />
               {#key JSON.stringify([ui.project, relocate, current?.directory])}
                 <EnrollDirectoryAction bind:this={enrollment} directory={relocate} replaces={current?.directory} label="Import directory" ready={!!relocate} requiredRole={need('GET', '/fs/project-roots') || need('POST', '/projects/id/location')}
                   onenroll={async options => { if (await locateProject(ui.project, relocate, projectLabel(ui.project), options)) relocate = ''; }} />
@@ -313,6 +314,7 @@
           {:else if currentPolicy}
             <dl class="kv"><dt>Policy</dt><dd><code>{currentPolicy}</code></dd><dt>Meaning</dt><dd>{PUBLISH_POLICIES[currentPolicy]?.detail ?? 'Unknown policy'}</dd>
               <dt>Enforced by</dt><dd>{ui.settings.enforced_by ?? 'Unavailable'}</dd><dt>Project ID</dt><dd><code>{ui.project}</code></dd></dl>
+            {#if ui.settings.git_base === false}<p class="note info" role="status" data-publish-nogit>Publication needs a Git repository with a commit. Approval keeps the changes in the project folder. To publish, {gitWayOut(ui.settings)}.</p>{/if}
             {#if policyNeed}<p class="hint">Only admins can change this policy.<RoleNeed need={policyNeed} what="changing publication policy" /></p>
             {:else}
               <form class="form cc-divider" onsubmit={e => { e.preventDefault(); savePolicy(); }}>

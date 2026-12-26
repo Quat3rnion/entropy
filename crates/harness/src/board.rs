@@ -952,6 +952,31 @@ impl Board {
         Self::event(&*self.lock()?, card_id, "sandbox.unconfined", detail)
     }
 
+    /// A card comment that says one thing about its runs one time.
+    pub(crate) fn record_notice_once(&self, card_id: &str, text: &str) -> Result<(), BoardError> {
+        if self
+            .events(card_id)?
+            .iter()
+            .any(|event| event.detail == text)
+        {
+            return Ok(());
+        }
+        Self::event(&*self.lock()?, card_id, "card.commented", text)
+    }
+
+    /// True while the open attempt of a card runs its check.
+    pub(crate) fn checking(&self, card: &str) -> Result<bool, BoardError> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM card_run_states s JOIN attempts a ON a.id=s.attempt_id
+                 WHERE a.card_id=?1 AND json_extract(a.payload,'$.finished_at') IS NULL
+                   AND json_extract(s.state,'$.stage')='verify')",
+                [card],
+                |row| row.get(0),
+            )
+            .map_err(board_io)
+    }
+
     pub(crate) fn record_schedule_failure(
         &self,
         card_id: &str,

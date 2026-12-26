@@ -10,7 +10,7 @@ Open the **Projects** page and choose **New** or **Import**.
 Import rules:
 
 - The picker lists the allowed roots on the controller host. You can select a root itself only when it is already a Git checkout. Otherwise, select a subfolder.
-- A plain subfolder is not a checkout. Entropy initializes Git in it only after you select **Initialize Git and import**. Git uses its configured default branch. Entropy does not stage files, create a commit, or add a remote.
+- A project folder needs no Git. Entropy imports a plain folder as it is. To add Git, select **Also initialize Git** before you confirm. Git then uses its configured default branch. Entropy does not stage files, create a commit, or add a remote.
 - Importing an existing folder needs a Linux controller host. The controller built into the Android app cannot import existing folders. On the phone, **New** creates a private workspace, and **Import** clones an HTTPS remote.
 
 Steps:
@@ -51,6 +51,19 @@ In **Forge > Secondary upstreams**, add a GitHub or GitLab repository and select
 When you approve a verified card, leave **Secondary destination** empty to use the primary upstream. Or select one secondary, choose a branch push or a draft pull or merge request, and check the repository and commit before you confirm. This replaces publication to the primary for this approval. Entropy does not merge on the secondary. Create and sign releases outside Entropy.
 
 Secondary publication is not available for patch-only projects or phone workspaces.
+
+### Cards in a folder without a Git commit
+
+This applies to a plain folder, a repository with no commit, and a subfolder of a repository. Entropy never initializes or commits in such a folder.
+
+- A card runs in the folder itself. Two cards in one folder do not run at the same time.
+- A folder without Git must be inside a project root that the folder picker offers. It cannot be a home folder or a mount root, or hold one of them or the controller data.
+- Review shows the files that the card's tools changed, before and after. It does not show changes outside the folder, in ignored files, in folders that tools fill (for example package, build and Python environment folders), or in files over 2 MiB. A snapshot holds 64 MiB. When files do not fit, or an older step is gone, the review says that the comparison is incomplete.
+- The verification command of the project runs in the folder, not in a clean copy. Without a command and without a `Cargo.toml` in the root, the check is `not_run`.
+- In any project, Entropy runs `cargo test` as the default check only when the project root has a `Cargo.toml`. Without a check command and without that file, the check is `not_run`.
+- A card can finish without file changes, for example server administration. Read the handoff and the commands in the run transcript, then approve.
+- Worktrees, best-of, delegation, automatic review and publication need a Git repository with a commit. Commit the folder first to use them. For a subfolder of a repository, import the repository root.
+- A candidate without a check cannot be published. A best-of attempt without a check is not verified.
 
 If the controller cannot write to the folder before Git initialization starts, correct access and confirm the import again. If initialization starts but the import fails, check the folder before you try again. If it is now a checkout, import it as is. Create the first Git commit before you use features that require a commit or a worktree.
 

@@ -13,6 +13,11 @@ export const candidateChecks = checks => Object.entries(CANDIDATE_CHECKS).map(([
 export const sharedTreeHint = checks => checks?.regression === 'passed' && checks.shared_tree === 'failed'
   ? 'The shared tree check runs the verification command in the worker directory, which can contain files that are not in the candidate. Read its build log in Checks before approval.' : '';
 
+/** The way out for a project folder without a Git base. */
+export const gitWayOut = settings => settings?.git_subfolder
+  ? 'this folder is a subfolder of a repository, so import the repository root'
+  : 'commit the project folder first';
+
 // The check names that Entropy records for a verified candidate. A published pull request adds the names of the forge checks that passed.
 export const RECORDED_CHECKS = ['regression', 'base'];
 /** The check names that the contract editor offers: the names that Entropy records come first, also before a card has a check. */

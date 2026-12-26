@@ -4409,7 +4409,11 @@ impl ModelAdapter for ProviderAdapter {
                         ChatModelError::Quota { .. } => AgentError::ProviderQuota(format!(
                             "{target}: usage or billing limit reached; add credit, check your plan, or choose another model."
                         )),
-                        ChatModelError::Transient { .. } | ChatModelError::NotSent => {
+                        ChatModelError::NotSent => AgentError::Tool(format!(
+                            "{target}: the server is not reachable ({} connection attempts). Start the server or correct the provider address, then unblock the card or send the message again.",
+                            retries.saturating_add(1)
+                        )),
+                        ChatModelError::Transient { .. } => {
                             AgentError::Tool(format!(
                                 "{target}: temporary failure after {} attempts ({error}).",
                                 retries.saturating_add(1)

@@ -337,6 +337,9 @@ impl Api {
                         Err(err) => bad(&err),
                     };
                 }
+                if let Err(err) = self.controller.check_import(directory) {
+                    return bad(&err);
+                }
                 match crate::git_projects::locate(&self.controller.board, project_id, directory) {
                     Ok(project) => ok(json!(project)),
                     Err(err) => bad(&err.to_string()),
@@ -491,6 +494,8 @@ impl Api {
                 ok(json!({
                     "effective_sandbox": effective_sandbox,
                     "project_id": project_id,
+                    "git_base": !self.controller.folder_project(project_id),
+                    "git_subfolder": self.controller.subfolder_project(project_id),
                     "policy": policy,
                     "publish_policy": policy,
                     "enforced_by": "controller",

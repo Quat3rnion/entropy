@@ -17,6 +17,7 @@
   import {api, put, del, enc, outcomeUnknown} from '../lib/api.js';
   import {gitQuery, groupBranches, branchOptions, worktreeBranch, saveExecution, executionRows, dirtyRefusal, isNoDirectory, enrolledDirectory, NO_DIRECTORY} from '../lib/git.js';
   import {modeChoice, modeValue} from '../lib/planMode.js';
+  import {gitWayOut} from '../lib/checks.js';
   import {provisionChoice} from '../lib/cardDetail.js';
   let {card} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
@@ -88,6 +89,7 @@
 <section class="stack tight" aria-labelledby="cw-h-{uid}" data-card-worktree>
   <div class="cluster"><h3 id="cw-h-{uid}">Worktree</h3><InfoNote topic="card worktrees" data-worktree-note>A separate checkout of this card on its own branch, <code>{worktreeBranch(card.id)}</code>, so its changes stay apart from the project checkout. The board does not show worktrees: the board data has no worktree field, so it is shown only here.</InfoNote></div>
   {#if brErr && isNoDirectory(brErr)}<p class="note warn" role="status" data-worktree-nodir>This project has no directory, so it cannot have worktrees. Import one in Control Center, Project location.</p>
+  {:else if ui.settings?.git_base === false}<p class="note info" role="status" data-worktree-nogit>A worktree needs a Git repository with a commit. This card runs in the project folder. To use a worktree, {gitWayOut(ui.settings)}.</p>
   {:else}
     {#if brErr}<p class="note bad" role="alert">The branch list could not be read, so an existing worktree is not detected: {brErr} <button type="button" class="btn small" onclick={loadBranches}>Retry</button></p>{/if}
     {#if known}

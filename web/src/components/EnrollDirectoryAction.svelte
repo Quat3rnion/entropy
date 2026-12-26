@@ -9,7 +9,7 @@
   // `replaces` is the directory the destination project has now. When it is set, the step always asks for confirmation.
   let {directory, label, ready, requiredRole, onenroll, replaces = ''} = $props();
   let checking = $state(false), preview = $state(null), error = $state('');
-  let createGuidance = $state(true);
+  let createGuidance = $state(true), initGit = $state(false);
   let reviewButton = $state(), cancelButton = $state(), active = true;
   onDestroy(() => { active = false; });
 
@@ -26,7 +26,7 @@
     } finally { checking = false; }
     if (!active || !ready || requiredRole || ui.busy) return;
     if (!replaces && kind !== 'plain' && !['missing', 'existing'].includes(agents_md)) { await onenroll({}); return; }
-    preview = {kind, agents_md}; await tick(); cancelButton?.focus();
+    initGit = false; preview = {kind, agents_md}; await tick(); cancelButton?.focus();
   }
   async function cancel() {
     preview = null; await tick(); reviewButton?.focus();
@@ -34,7 +34,7 @@
   async function confirm() {
     if (!preview || !ready || requiredRole || ui.busy) return;
     const options = {
-      ...(preview.kind === 'plain' && {initialize_git: true}),
+      ...(preview.kind === 'plain' && initGit && {initialize_git: true}),
       ...(preview.agents_md === 'missing' && createGuidance && {create_agents_md: true}),
     };
     preview = null; await onenroll(options);
@@ -42,14 +42,16 @@
 </script>
 
 {#if preview}
-  <div class="note info preview" role="group" aria-label={preview.kind === 'plain' ? 'Confirm Git initialization' : replaces ? 'Confirm directory replacement' : 'Confirm checkout import'}>
-    <strong>{preview.kind === 'plain' ? 'Initialize Git in this folder?' : replaces ? 'Replace the project directory?' : 'Import this checkout?'}</strong>
+  <div class="note info preview" role="group" aria-label={replaces ? 'Confirm directory replacement' : preview.kind === 'plain' ? 'Confirm folder import' : 'Confirm checkout import'}>
+    <strong>{replaces ? 'Replace the project directory?' : preview.kind === 'plain' ? 'Import this folder?' : 'Import this checkout?'}</strong>
     <p><code>{directory}</code></p>
     {#if replaces}
       <p data-enroll-replaces>This project already uses <code>{replaces}</code>. After import, the project, its agents and the Git and Files views use the new directory. Entropy does not delete or change the files in the old directory. If the project has a clone source, the controller clears it.</p>
     {/if}
     {#if preview.kind === 'plain'}
-      <p>The controller will add Git metadata (<code>.git</code>) and use the default branch from its Git configuration. Existing files stay in place. Nothing is staged, committed, or pushed. No remote is added.</p>
+      <p data-enroll-plain>Cards run in this folder without Git. Existing files stay in place. Worktrees, best-of and publication need a Git repository with a commit.</p>
+      <label class="check"><input type="checkbox" bind:checked={initGit} disabled={!ready || !!requiredRole || ui.busy}> Also initialize Git</label>
+      {#if initGit}<p>The controller will add Git metadata (<code>.git</code>) and use the default branch from its Git configuration. Nothing is staged, committed, or pushed. No remote is added.</p>{/if}
     {/if}
     {#if preview.agents_md === 'missing'}
       <label class="check"><input type="checkbox" bind:checked={createGuidance} disabled={!ready || !!requiredRole || ui.busy}> Create AGENTS.md if missing</label>
@@ -61,7 +63,7 @@
     {/if}
     <div class="actions">
       <button type="button" class="btn small" bind:this={cancelButton} onclick={cancel}>Cancel</button>
-      <button type="button" class="btn small primary" disabled={!ready || !!requiredRole || ui.busy} onclick={confirm} data-enroll-confirm>{preview.kind === 'plain' ? 'Initialize Git and import' : replaces ? 'Replace and import' : label}</button>
+      <button type="button" class="btn small primary" disabled={!ready || !!requiredRole || ui.busy} onclick={confirm} data-enroll-confirm>{preview.kind === 'plain' && initGit ? 'Initialize Git and import' : replaces ? 'Replace and import' : label}</button>
     </div>
   </div>
 {:else}

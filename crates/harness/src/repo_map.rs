@@ -171,6 +171,8 @@ impl View {
                 None,
                 Some("No repository map entries fit the token budget.".into()),
             ),
+            // A folder without a commit is normal, not a fault of the run.
+            Self::Unavailable { reason } if reason == NO_BASE => (None, None),
             Self::Building { reason } => (None, Some((*reason).into())),
             Self::Unavailable { reason } => (None, Some(reason.clone())),
         }
@@ -349,6 +351,9 @@ fn git(root: &Path) -> Command {
     command
 }
 
+const NO_BASE: &str =
+    "There is no repository map: this folder has no Git commit. Use glob and grep.";
+
 fn head(root: &Path) -> Result<String, String> {
     let output = git(root)
         .args(["rev-parse", "--show-prefix", "--verify", "HEAD"])
@@ -358,7 +363,7 @@ fn head(root: &Path) -> Result<String, String> {
     let Some(revision) = text.strip_prefix('\n').map(str::trim).filter(|id| {
         matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
     }) else {
-        return Err("The enrolled folder must be the root of a Git checkout with a commit.".into());
+        return Err(NO_BASE.into());
     };
     if !output.status.success() {
         return Err("Could not resolve the checkout revision.".into());

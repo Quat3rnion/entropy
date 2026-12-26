@@ -1976,6 +1976,14 @@ impl Api {
         self.serve_bound(server)
     }
 
+    /// The check that runs for a project, when one runs at all.
+    fn check_command(&self, project_id: &str) -> Option<String> {
+        let settings = self.controller.board.project_settings(project_id).ok()?;
+        let project = self.controller.board.project(project_id).ok()?;
+        let root = self.controller.workspace_root(&project).ok().flatten()?;
+        crate::verifier::running_check(&settings, &root).map(str::to_owned)
+    }
+
     fn card_with_forge_wait(&self, card: &crate::board::Card) -> Value {
         let forge_unread = self.controller.forge.feed_unread(&card.id).ok();
         let mut view = self.card_payload(card);
@@ -2006,6 +2014,20 @@ impl Api {
                 }
                 Ok(Some((_, reason))) => view["forge_block_reason"] = json!(reason),
                 _ => {}
+            }
+        }
+        let checking = card.status == crate::board::CardStatus::Running
+            && self
+                .controller
+                .board
+                .checking(&card.id)
+                .unwrap_or_else(|error| {
+                    eprintln!("Could not read the run stage of card {}: {error}", card.id);
+                    false
+                });
+        if checking {
+            if let Some(command) = self.check_command(&card.project_id) {
+                view["checking"] = json!({"command": command});
             }
         }
         if let Some(count) = forge_unread.filter(|count| *count > 0) {

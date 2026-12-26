@@ -115,7 +115,7 @@ impl Controller {
         self.notify_once(project, "Automatic dispatch needs attention", message, None);
     }
 
-    fn notify_once(&self, key: &str, title: &str, message: &str, card: Option<&str>) {
+    pub(crate) fn notify_once(&self, key: &str, title: &str, message: &str, card: Option<&str>) {
         static SEEN: std::sync::OnceLock<
             std::sync::Mutex<std::collections::HashMap<String, String>>,
         > = std::sync::OnceLock::new();

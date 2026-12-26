@@ -187,11 +187,12 @@ module.exports = suite('enrollment', [
       await fake.route('POST /api/projects', r => { writes.push(r.request().postDataJSON()); return json(r, {...project, name: 'Notes'}, 201); });
       await fake.route('POST /api/projects/{project}/location', r => { writes.push(r.request().postDataJSON()); return json(r, {...project, directory}); });
       const {form, submit} = await openFolder(t, surface);
-      await submit.click(); const preview = form.getByRole('group', {name: 'Confirm Git initialization'});
+      await submit.click(); const preview = form.getByRole('group', {name: 'Confirm folder import'});
       await preview.waitFor(); assert.equal(await preview.locator('code').first().innerText(), directory);
       const guidance = preview.getByRole('checkbox', {name: /Create AGENTS\.md if missing/});
       assert.ok(await guidance.isChecked({timeout: 2000}));
-      assert.match(await preview.innerText(), /default branch.*Git configuration[\s\S]*files stay in place[\s\S]*staged, committed, or pushed[\s\S]*No remote/i);
+      assert.match(await preview.innerText(), /without Git[\s\S]*files stay in place/i);
+      assert.equal(await preview.getByRole('checkbox', {name: 'Also initialize Git'}).isChecked(), false);
       assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       await t.shot(`enroll-confirm-${surface.replace(' ', '-')}-${t.vpName}.png`);
       assert.equal(await t.page.evaluate(() => document.activeElement.textContent.trim()), 'Cancel');
@@ -199,14 +200,14 @@ module.exports = suite('enrollment', [
       await t.page.keyboard.press('Enter'); await preview.waitFor(); await t.page.keyboard.press('Tab'); await t.page.keyboard.press('Enter');
       await t.page.locator('.note.ok', {hasText: directory}).waitFor();
       assert.deepEqual(checks, [directory, directory]);
-      assert.deepEqual(writes, [...(surface === 'Projects' ? [{name: 'Notes'}] : []), {directory, initialize_git: true, create_agents_md: true}]);
+      assert.deepEqual(writes, [...(surface === 'Projects' ? [{name: 'Notes'}] : []), {directory, create_agents_md: true}]);
     }
   })),
   ...[
     {kind: 'checkout', status: 'missing', selection: 'default', flags: {create_agents_md: true}},
     {kind: 'checkout', status: 'missing', selection: 'opt-out', flags: {}},
     {kind: 'checkout', status: 'existing', selection: 'keep', flags: {}},
-    {kind: 'plain', status: 'missing', selection: 'opt-out', flags: {initialize_git: true}},
+    {kind: 'plain', status: 'missing', selection: 'opt-out', flags: {}},
   ].map(({kind, status, selection, flags}) => ({
     name: `Control Center: ${kind} enrollment reviews ${status} root guidance (${selection})`,
     viewports: ['desktop', 'mobile'], needs: ['project', 'fs'], fn: async t => {
@@ -215,7 +216,7 @@ module.exports = suite('enrollment', [
       await fake.route('GET /api/fs/enrollment', r => json(r, {kind, agents_md: status}));
       await fake.route('POST /api/projects/{project}/location', r => { writes.push(r.request().postDataJSON()); return json(r, {...project, directory}); });
       const {form, submit} = await openFolder(t, 'Control Center');
-      await submit.click(); const preview = form.getByRole('group', {name: kind === 'plain' ? 'Confirm Git initialization' : 'Confirm checkout import'});
+      await submit.click(); const preview = form.getByRole('group', {name: kind === 'plain' ? 'Confirm folder import' : 'Confirm checkout import'});
       await preview.waitFor(); assert.deepEqual(writes, []);
       assert.equal(await preview.locator('code').first().innerText(), directory);
       assert.equal(await t.page.evaluate(() => document.activeElement.textContent.trim()), 'Cancel');
@@ -264,9 +265,11 @@ module.exports = suite('enrollment', [
       });
       const {form, submit} = await openFolder(t, 'Projects');
       await submit.click(); await form.getByText(/controller did not offer to create/).waitFor();
+      await form.getByRole('checkbox', {name: 'Also initialize Git'}).check();
       await form.getByRole('button', {name: 'Initialize Git and import'}).click();
       await t.page.getByRole('alert').filter({hasText: /Project Notes was created.*permission denied.*UID and GID/}).waitFor();
       await form.getByRole('button', {name: 'Import directory'}).click();
+      await form.getByRole('checkbox', {name: 'Also initialize Git'}).check();
       await form.getByRole('button', {name: 'Initialize Git and import'}).click();
       await t.page.locator('.note.ok', {hasText: directory}).waitFor();
       assert.deepEqual(calls, ['create', project.id, project.id]);
@@ -298,7 +301,7 @@ module.exports = suite('enrollment', [
       await submit.click(); await checking;
       const checked = t.page.waitForResponse(r => r.url().includes('/fs/enrollment?'));
       await form.getByRole('button', {name: 'Existing project'}).click(); release(); await checked;
-      const confirm = form.getByRole('button', {name: 'Initialize Git and import'});
+      const confirm = form.getByRole('group', {name: 'Confirm folder import'});
       await form.getByRole('button', {name: 'New project'}).click(); assert.equal(await confirm.count(), 0);
       await submit.click(); await confirm.waitFor();
       await form.getByRole('button', {name: 'Clear the chosen directory'}).click();

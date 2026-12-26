@@ -50,7 +50,7 @@
   const stopped = $derived(latest?.kind === 'auto_review.stopped' && ['sensitive_evidence', 'reviewer_unavailable'].includes(latest.detail.reason_code));
   // The controller removed the claim because the request was not sent.
   const unsent = $derived(latest?.kind === 'auto_review.unsent');
-  const eligible = $derived(card.status === 'review' && !card.recipe && !card.phone_workspace_notice &&
+  const eligible = $derived(card.status === 'review' && !card.recipe && !card.phone_workspace_notice && review?.checks?.workspace !== 'folder' &&
     !!events && (!latest || stopped || unsent || !!retry) && !card.parent_id && !publicationOwns && !review?.publish_requested &&
     !!review?.attempt_id && review.checks?.regression === 'passed' &&
     typeof revision === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(revision) &&

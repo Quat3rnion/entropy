@@ -19,6 +19,7 @@ use crate::tools::{authorize, Authorization, ToolContext, ToolEgress, ToolRegist
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord, UsageSample};
 mod completion;
+pub(crate) use completion::blocker;
 mod correction;
 
 /// The short form of the Entropy guide for card workers and subagents. Chat

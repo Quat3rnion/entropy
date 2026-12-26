@@ -274,6 +274,16 @@ pub(crate) struct ToolRun<'a> {
 
 pub(crate) type DeferredCheckpoint<'a> = (crate::checkpoints::RunScope<'a>, usize);
 
+/// The Cargo default of a tool applies only to a project root with a manifest.
+fn default_cargo<'a>(root: &Path, command: &'a str) -> Result<&'a str, ToolError> {
+    if root.join("Cargo.toml").is_file() {
+        return Ok(command);
+    }
+    Err(ToolError::BadArguments(
+        "The project root has no Cargo.toml, so there is no default command. Pass `command` with the check that this project uses.".into(),
+    ))
+}
+
 fn capture_tool<T>(
     checkpoint: Option<DeferredCheckpoint<'_>>,
     root: &Path,
@@ -1223,6 +1233,7 @@ impl Builtin {
                         revision: None,
                     });
                 }
+                default_cargo(&ctx.root, "cargo check --quiet")?;
                 let out = sandbox
                     .output(&ctx.root, "cargo", ["check", "--quiet"])
                     .map_err(ToolError::Workspace)?;
@@ -1684,7 +1695,10 @@ impl Builtin {
                 Err(ToolError::Workspace("terminal state requires Linux".into()))
             }
             Self::Tests => {
-                let command = Self::arg_str(args, "command").unwrap_or("cargo test --quiet");
+                let command = match Self::arg_str(args, "command") {
+                    Ok(command) => command,
+                    Err(_) => default_cargo(&ctx.root, "cargo test --quiet")?,
+                };
                 let out = sandbox
                     .run_interruptible(
                         &ctx.root,
@@ -4310,13 +4324,13 @@ impl ToolRegistry {
         let sandbox = if checkpoint.is_some() {
             let command = match builtin {
                 Builtin::Shell | Builtin::ResourceRun => Some(Builtin::arg_str(args, "command")?),
-                Builtin::Tests => {
-                    Some(Builtin::arg_str(args, "command").unwrap_or("cargo test --quiet"))
-                }
+                Builtin::Tests => Builtin::arg_str(args, "command")
+                    .ok()
+                    .or_else(|| default_cargo(&ctx.root, "cargo test --quiet").ok()),
                 Builtin::Diagnostics
                     if args["path"].as_str().is_none_or(|p| p.trim().is_empty()) =>
                 {
-                    Some("cargo check --quiet")
+                    default_cargo(&ctx.root, "cargo check --quiet").ok()
                 }
                 _ => None,
             };

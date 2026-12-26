@@ -147,7 +147,8 @@ pub(crate) fn run(
     let Some(mut checkout) = crate::card_run_lifecycle::CheckoutGuard::claim(&directory)? else {
         return checkout_wait(crate::card_run_lifecycle::CHECKOUT_BUSY.into());
     };
-    if let Some(reason) = checkout.check_owner(&c.dir, id)? {
+    let record = crate::folder_mode::has_git_base(&directory);
+    if let Some(reason) = checkout.check_owner(&c.dir, id, record)? {
         return checkout_wait(reason);
     }
     let settings = c.board.project_settings(&card.project_id).map_err(error)?;

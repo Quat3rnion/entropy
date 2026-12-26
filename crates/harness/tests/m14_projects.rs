@@ -353,8 +353,6 @@ fn plain_folder_requires_separate_init_authority_and_can_retry_without_guidance(
     let new_project = controller.board.create_project("new checkout").unwrap();
     let retry_project = controller.board.create_project("retry").unwrap();
     let api = Api::new(controller.clone());
-    let (status, body) = enroll(&api, &new_project.id, &fresh, false);
-    assert_eq!(status, 400, "{body}");
     assert_eq!(std::fs::read_dir(&fresh).unwrap().count(), 0);
     let (status, body) = enroll(&api, &new_project.id, &fresh, true);
     assert_eq!(status, 200, "{body}");
@@ -424,13 +422,14 @@ fn folder_probe_is_read_only_and_initialization_requires_opt_in() {
     };
     probe("plain");
     let route = format!("/api/projects/{}/location", project.id);
-    for payload in [
-        json!({"directory":path}),
-        json!({"directory":path,"initialize_git":false}),
-        json!({"directory":path,"initialize_git":"true"}),
+    // A plain folder imports as it is. Git comes only with an explicit request.
+    for (payload, expected) in [
+        (json!({"directory":path}), 200),
+        (json!({"directory":path,"initialize_git":false}), 200),
+        (json!({"directory":path,"initialize_git":"true"}), 400),
     ] {
         let (status, body) = api.handle("POST", &route, &payload.to_string());
-        assert_eq!(status, 400, "{body}");
+        assert_eq!(status, expected, "{body}");
         assert!(!folder.join(".git").exists());
     }
     let (status, body) = api.handle(

@@ -86,6 +86,7 @@ names.push('prov-settings');
 names.push('terminal-reconnect');
 names.push('safe-actions');
 names.push('kept-drafts');
+names.push('folder-mode');
 names.push('newer-versions', 'record-conflicts');
 names.push('unknown-results');
 names.push('phone-chat', 'model-picker');

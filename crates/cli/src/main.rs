@@ -596,6 +596,10 @@ fn main() {
         }
         Cmd::ProjectLocate { dir, id, directory } => {
             let controller = open(&dir, 1);
+            if let Err(error) = controller.check_import(&directory) {
+                eprintln!("error: {error}");
+                std::process::exit(1);
+            }
             match harness::git_projects::locate(&controller.board, &id, &directory) {
                 Ok(project) => println!("{}", serde_json::to_string(&project).unwrap_or_default()),
                 Err(err) => {

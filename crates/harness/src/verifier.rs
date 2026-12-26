@@ -197,6 +197,28 @@ impl Drop for CheckTmp {
     }
 }
 
+/// No check is configured and the default does not fit the project.
+pub(crate) const NO_DEFAULT_CHECK: &str =
+    "No check is set for this project, and the project root has no Cargo.toml. Nothing was run.";
+
+/// Cargo without a manifest in the root searches the parent folders and can
+/// build a foreign workspace.
+const NO_MANIFEST: &str = "The project root has no Cargo.toml, so the Cargo check was not run. Set a check command that fits the project.";
+
+fn cargo_without_manifest(command: &str, dir: &Path) -> bool {
+    command.trim_start().starts_with("cargo ")
+        && !command.contains("--manifest-path")
+        && !dir.join("Cargo.toml").is_file()
+}
+
+/// The command that a check of this root runs, or none when it runs nothing.
+pub(crate) fn running_check<'a>(
+    settings: &'a crate::sandbox::ProjectSettings,
+    root: &Path,
+) -> Option<&'a str> {
+    Some(settings.verification_command()).filter(|command| !cargo_without_manifest(command, root))
+}
+
 fn run(
     dir: &std::path::Path,
     command: &str,
@@ -204,6 +226,15 @@ fn run(
     notices: &mut Vec<String>,
     cancel: Option<&crate::subagents::Cancellation>,
 ) -> (CheckOutcome, String, String) {
+    if cargo_without_manifest(command, dir) {
+        let reason = if sandbox.settings.verification_command.is_none() {
+            NO_DEFAULT_CHECK
+        } else {
+            NO_MANIFEST
+        };
+        notices.push(reason.into());
+        return (CheckOutcome::NotRun, reason.into(), reason.into());
+    }
     if notices
         .iter()
         .any(|n| n == crate::resource_guard::HOLD_TIMEOUT)
@@ -321,6 +352,19 @@ fn redacted_log(text: &str) -> String {
     crate::traces::TraceStore::redact(text)
         .trim_end()
         .to_owned()
+}
+
+/// Run the check in the project folder itself. This is not clean
+/// verification: the folder has no committed base.
+pub(crate) fn check_folder(
+    directory: &Path,
+    command: &str,
+    sandbox: &Sandbox,
+    cancel: Option<&crate::subagents::Cancellation>,
+) -> (CheckOutcome, String, String, Vec<String>) {
+    let mut notices = Vec::new();
+    let (outcome, excerpt, log) = run(directory, command, sandbox, &mut notices, cancel);
+    (outcome, excerpt, log, notices)
 }
 
 fn output_tail(text: &str) -> String {

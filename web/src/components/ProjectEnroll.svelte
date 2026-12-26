@@ -108,7 +108,7 @@
       {#if folder.problem}<p id="name-h-{uid}" class="hint bad-t" role="alert">{folder.problem}</p>{/if}
     {/if}
     {#if mode === 'enroll'}
-      <PathField projectImport disabled={!!enrollmentNeed} label="Directory on the controller host" bind:value={dir} hint="Choose a Git checkout or a plain folder. A plain folder needs your confirmation before Git is initialized." />
+      <PathField projectImport disabled={!!enrollmentNeed} label="Directory on the controller host" bind:value={dir} hint="Choose a Git checkout or a plain folder. A folder needs no Git." />
     {/if}
     {#if mode === 'clone'}
       <label class="field"><span>{phone ? 'HTTPS remote' : 'SSH remote'}</span>

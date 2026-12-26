@@ -2134,7 +2134,15 @@ fn run_card_inner(
     {
         return waiting_for_children(&controller.board, card_id, Vec::new());
     }
-    let prerequisites = if autonomous_settings.is_some() && rework.is_none() {
+    let workspace = controller.workspace_root(&project);
+    // A folder without a Git base runs the card in the folder itself.
+    let folder = !controller.on_phone()
+        && workspace
+            .as_ref()
+            .ok()
+            .and_then(|path| path.as_deref())
+            .is_some_and(|path| path.is_dir() && !crate::folder_mode::has_git_base(path));
+    let prerequisites = if autonomous_settings.is_some() && rework.is_none() && !folder {
         controller
             .board
             .split_prerequisites(card_id)
@@ -2142,7 +2150,6 @@ fn run_card_inner(
     } else {
         Vec::new()
     };
-    let workspace = controller.workspace_root(&project);
     let split_base = if prerequisites.is_empty()
         && resumed
             .as_ref()
@@ -2188,10 +2195,17 @@ fn run_card_inner(
     if rework.is_some() && (planning || assignment.is_some() || assembling) {
         return Err("Automatic rework cannot bypass a plan or delegation gate.".into());
     }
-    let wants_worktree = rework.is_none()
+    let asks_worktree = rework.is_none()
         && !opens_child_checkout
         && !planning
         && (autonomous_settings.is_some() || override_.as_ref().is_some_and(|o| o.worktree));
+    let wants_worktree = asks_worktree && !folder;
+    if asks_worktree && folder {
+        controller
+            .board
+            .record_notice_once(card_id, crate::folder_mode::WORKTREE_FALLBACK)
+            .map_err(|error| error.to_string())?;
+    }
     let directory = if let Some(rework) = rework {
         rework.checkout.root.clone()
     } else if let Some(run) = &sibling {
@@ -2218,7 +2232,7 @@ fn run_card_inner(
             return Ok(waiting(CHECKOUT_BUSY.into()));
         };
         if !wants_worktree && !comparing && rework.is_none() {
-            if let Some(reason) = checkout.check_owner(&controller.dir, card_id)? {
+            if let Some(reason) = checkout.check_owner(&controller.dir, card_id, !folder)? {
                 return Ok(waiting(reason));
             }
         }
@@ -3363,6 +3377,10 @@ fn run_card_inner(
             .is_some_and(|child| !child.spec.files.is_empty())
         || intent::requires_edits(&card.title, &card.body, &fields.labels);
     let no_change = Mutex::new(None);
+    if !planning && rework.is_none() {
+        goal.push_str("\n\n");
+        goal.push_str(crate::interactions::WAIT_GUIDANCE);
+    }
     if !fields.acceptance_checks.is_empty() {
         goal.push_str("\n\nCard acceptance checks (requested checks, not verified results):\n");
         goal.push_str(&json!(fields.acceptance_checks).to_string());
@@ -3776,6 +3794,31 @@ fn run_card_inner(
         }
     }
     let steps = match steps {
+        // A final answer that names a blocker is a wait, not a completion.
+        Ok(steps) if !planning && !cancellation.stopped() => {
+            let answer = controller
+                .sessions
+                .last_assistant(&session.id)
+                .map_err(|error| error.to_string())?
+                .unwrap_or_default();
+            match crate::agent::blocker(&answer) {
+                // A best-of attempt cannot wait: it fails with the text.
+                Some(action) if comparing => Err(crate::agent::AgentError::Tool(format!(
+                    "The attempt waits for the operator: {action}"
+                ))),
+                Some(action) => Err(crate::agent::AgentError::InteractionPending(
+                    controller.ask_operator_to_act(
+                        &card.project_id,
+                        card_id,
+                        &session.id,
+                        &agent_name,
+                        specialist.specialist().then_some(specialist.id.as_str()),
+                        action,
+                    )?,
+                )),
+                None => Ok(steps),
+            }
+        }
         Ok(steps) => Ok(steps),
         Err(PhaseError::Agent(error)) => Err(error),
         Err(PhaseError::Park(handoff)) => {
@@ -4062,7 +4105,9 @@ fn run_card_inner(
                     let _ = controller.notifications.append(
                         crate::notifications::NotificationKind::Question,
                         "Waiting for the operator",
-                        &reason,
+                        &item.payload["questions"][0]["question"]
+                            .as_str()
+                            .map_or_else(|| reason.clone(), |action| format!("{reason}\n{action}")),
                         Some(card_id),
                         item.session_id.as_deref(),
                     );
@@ -4132,11 +4177,8 @@ fn run_card_inner(
             });
         }
     };
-    if let Some(reason) = no_change
-        .into_inner()
-        .map_err(|e| e.to_string())?
-        .filter(|_| deltas.is_empty())
-    {
+    let mut no_change = no_change.into_inner().map_err(|e| e.to_string())?;
+    if let Some(reason) = no_change.take_if(|_| deltas.is_empty() && !folder) {
         let _handoff = begin(Stage::Handoff)?;
         let checks = json!({"regression":"not_run","base":"not_run","human_review_required":true});
         controller
@@ -4258,6 +4300,78 @@ fn run_card_inner(
         ..Default::default()
     };
     let sandbox = crate::verifier::card_verifier(sandbox, project_mode);
+    if folder {
+        let claim = no_change.filter(|_| deltas.is_empty()).or_else(|| {
+            controller
+                .sessions
+                .last_assistant(&session.id)
+                .ok()
+                .flatten()
+        });
+        let verify = |_: &str| folder_checks(&repo.root, &sandbox, &cancellation);
+        let checked = if let Some(run) = &lifecycle {
+            run.prepare(Stage::Verify)
+                .map_err(|error| error.to_string())?;
+            run.invoke(Stage::Verify, verify)
+                .map_err(|error| error.to_string())?
+        } else {
+            verify("")
+        };
+        if cancellation.stopped() {
+            let reason = "The operator stopped the card run during verification.";
+            if controller
+                .board
+                .card(card_id)
+                .is_ok_and(|current| current.status == CardStatus::Blocked)
+            {
+                return dispatched_error(
+                    controller,
+                    card_id,
+                    &worker.attempt_id,
+                    Some(&session.id),
+                    reason.into(),
+                );
+            }
+            if matches!(signal, Some(StartSignal::Dispatch { .. })) {
+                return Err(reason.into());
+            }
+        }
+        if docker_handoff {
+            // The same rule as `folder_outcome`: a set check must pass.
+            let passed = folder_command(&sandbox.settings, &repo.root).is_none()
+                || checked.0 == crate::verifier::CheckOutcome::Passed;
+            project_status(
+                (!cancellation.stopped()).then(|| {
+                    (
+                        session.id.clone(),
+                        if passed {
+                            SessionStatus::Completed
+                        } else {
+                            SessionStatus::Failed
+                        },
+                    )
+                }),
+                Some(if passed {
+                    TerminalKind::Review
+                } else {
+                    TerminalKind::Blocked
+                }),
+            )?;
+        }
+        let _handoff = begin(Stage::Handoff)?;
+        return folder_outcome(
+            controller,
+            &card,
+            &session.id,
+            evidence,
+            &steps,
+            &sandbox,
+            checked,
+            &deltas,
+            claim,
+            &repo.root,
+        );
+    }
     if docker_handoff || base.is_some() {
         controller
             .lifecycle
@@ -4350,9 +4464,10 @@ fn run_card_inner(
         }
     }
     if docker_handoff {
-        let passed = verification
-            .as_ref()
-            .is_ok_and(|(result, _, _)| result.candidate == crate::verifier::CheckOutcome::Passed);
+        let passed = unchecked(&verification, &sandbox)
+            || verification.as_ref().is_ok_and(|(result, _, _)| {
+                result.candidate == crate::verifier::CheckOutcome::Passed
+            });
         project_status(
             (!cancellation.stopped()).then(|| {
                 (
@@ -4384,6 +4499,173 @@ fn run_card_inner(
     )
 }
 
+/// The check of a folder without a Git base: the command of the project, only
+/// when one is set, in the folder itself.
+type FolderCheck = (crate::verifier::CheckOutcome, String, String, Vec<String>);
+
+fn folder_checks(
+    directory: &std::path::Path,
+    sandbox: &crate::sandbox::Sandbox,
+    cancellation: &crate::subagents::Cancellation,
+) -> FolderCheck {
+    match folder_command(&sandbox.settings, directory) {
+        Some(command) => {
+            crate::verifier::check_folder(directory, command, sandbox, Some(cancellation))
+        }
+        None => (
+            crate::verifier::CheckOutcome::NotRun,
+            String::new(),
+            String::new(),
+            Vec::new(),
+        ),
+    }
+}
+
+/// The configured check, else the Cargo default for a root with a manifest.
+fn folder_command<'a>(
+    settings: &'a crate::sandbox::ProjectSettings,
+    directory: &std::path::Path,
+) -> Option<&'a str> {
+    settings.verification_command.as_deref().or_else(|| {
+        directory
+            .join("Cargo.toml")
+            .is_file()
+            .then(|| settings.verification_command())
+    })
+}
+
+/// Hand a card of a folder without a Git base to review: the files before and
+/// after from the checkpoints, and the check that ran in the folder.
+#[allow(clippy::too_many_arguments)]
+fn folder_outcome(
+    controller: &crate::controller::Controller,
+    card: &Card,
+    session_id: &str,
+    mut evidence: RunEvidence,
+    steps: &[crate::agent::Step],
+    sandbox: &crate::sandbox::Sandbox,
+    (check, excerpt, log, sandbox_notices): FolderCheck,
+    deltas: &[crate::attribution::Delta],
+    claim: Option<String>,
+    directory: &std::path::Path,
+) -> Result<CardRunOutcome, String> {
+    use crate::verifier::CheckOutcome;
+    let command = folder_command(&sandbox.settings, directory);
+    let mut secrets = controller.secrets.redaction_values()?;
+    secrets.retain(|secret| !secret.is_empty());
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let scrub = |mut text: String| {
+        for secret in &secrets {
+            text = text.replace(secret.as_str(), "[REDACTED]");
+        }
+        text
+    };
+    let mut notices = Vec::new();
+    if command.is_some() {
+        notices.push(crate::folder_mode::CHECKS_NOTICE.to_string());
+    }
+    let changes = controller
+        .checkpoints
+        .card_changes(&card.id)
+        .unwrap_or_else(|error| crate::checkpoints::CardChanges {
+            gaps: vec![format!("The changed files could not be compared: {error}.")],
+            ..Default::default()
+        });
+    notices.extend(changes.gaps.iter().cloned());
+    let hidden: BTreeSet<_> = deltas
+        .iter()
+        .filter(|delta| delta.base_revision != delta.result_revision)
+        .map(|delta| delta.path.as_str())
+        .filter(|path| !changes.paths.iter().any(|seen| seen == path))
+        .collect();
+    let hidden_count = hidden.len();
+    if !hidden.is_empty() {
+        notices.push(format!(
+            "Changed, but not shown here (ignored, generated or over a size limit): {}.",
+            hidden.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if changes.interrupted {
+        notices.push("A file changed between two steps of this card. The difference can include changes that are not from this card.".into());
+    }
+    notices.push(crate::folder_mode::LIMITS_NOTICE.to_string());
+    let complete = changes.gaps.is_empty() && hidden_count == 0;
+    let patch = crate::verifier::CandidatePatch {
+        text: scrub(changes.diff),
+        truncated: changes.truncated,
+    };
+    if command.is_some() {
+        let logs = [("candidate", outcome_name(Some(&check)), scrub(log))];
+        if controller
+            .board
+            .save_build_logs(&evidence.attempt_id, &logs)
+            .is_err()
+        {
+            notices.push("Build logs could not be saved safely.".into());
+        }
+    }
+    let revision = format!(
+        "folder-{}",
+        crate::types::revision_of(format!("{}\n{}", evidence.attempt_id, patch.text).as_bytes())
+    );
+    let checks = json!({
+        "regression": outcome_name(Some(&check)),
+        "base": "not_run",
+        "shared_tree": "not_run",
+        "workspace": "folder",
+        "changes": if complete { "complete" } else { "incomplete" },
+        "candidate_revision": revision,
+        "command": command,
+        "environment": sandbox.environment.as_ref().map(|env| env.identity()),
+        "sandbox_notices": sandbox_notices,
+        "notice": notices.join(" "),
+    });
+    if let Err(err) = controller.sessions.record_verification(session_id, &checks) {
+        eprintln!("Could not record verification for card {}: {err}", card.id);
+    }
+    if command.is_some() && check != CheckOutcome::Passed {
+        evidence.retry_class =
+            crate::board::auto_retry::verification_class(check, &sandbox_notices);
+        evidence.error = Some(format!(
+            "verification did not pass (regression {}); the changes stay in the project folder",
+            outcome_name(Some(&check)),
+        ));
+        evidence.failed_checks.push((
+            format!("regression {}", outcome_name(Some(&check))),
+            scrub(excerpt),
+        ));
+    } else if command.is_none() && complete && patch.text.is_empty() {
+        evidence.no_change = claim.map(|text| bounded(&text));
+    }
+    let card_state = finish_run_with_candidate(
+        &controller.board,
+        &evidence,
+        Some(crate::board::review::Candidate {
+            patch: &patch,
+            revision: &revision,
+            checks: &checks,
+        }),
+    )?;
+    Ok(CardRunOutcome {
+        card_id: card.id.clone(),
+        status: if evidence.error.is_some() {
+            "blocked"
+        } else {
+            "review"
+        }
+        .into(),
+        card_state,
+        steps: steps.len(),
+        checks,
+        error: evidence.error,
+        steps_summary: steps
+            .iter()
+            .map(|step| json!({"tool": step.tool, "output_bytes": step.result.output.len()}))
+            .collect(),
+        instructions: evidence.instructions,
+    })
+}
+
 fn spending_paused(card_id: &str, reason: String, instructions: Vec<String>) -> CardRunOutcome {
     CardRunOutcome {
         card_id: card_id.into(),
@@ -4405,6 +4687,26 @@ fn outcome_name(outcome: Option<&crate::verifier::CheckOutcome>) -> &'static str
     }
 }
 
+/// True when the project has no check: nothing was run, and the card goes to
+/// review with `not_run`.
+fn unchecked(
+    verification: &Result<
+        (
+            crate::verifier::Verification,
+            crate::verifier::FailedExcerpts,
+            Option<crate::verifier::CandidatePatch>,
+        ),
+        String,
+    >,
+    sandbox: &crate::sandbox::Sandbox,
+) -> bool {
+    sandbox.settings.verification_command.is_none()
+        && verification.as_ref().is_ok_and(|(result, output, _)| {
+            result.candidate == crate::verifier::CheckOutcome::NotRun
+                && output.candidate == crate::verifier::NO_DEFAULT_CHECK
+        })
+}
+
 /// The check record that is stored, shown and sent to the reviewer.
 fn verification_checks(
     verification: &Result<
@@ -4423,10 +4725,21 @@ fn verification_checks(
         "shared_tree": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.shared_tree)),
         "candidate_revision": verification.as_ref().ok().map(|(v, _, _)| v.candidate_revision.clone()).unwrap_or_default(),
         "base_revision": verification.as_ref().ok().map(|(v, _, _)| &v.base_revision),
-        "command": sandbox.settings.verification_command(),
+        "command": (!unchecked(verification, sandbox)).then(|| sandbox.settings.verification_command()),
         "environment": sandbox.environment.as_ref().map(|env| env.identity()),
         "sandbox_notices": verification.as_ref().ok().map(|(v, _, _)| &v.sandbox_notices),
     });
+    if unchecked(verification, sandbox) {
+        checks["unchecked"] = json!(true);
+    }
+    if let Ok((result, output, _)) = verification {
+        // The candidate added the manifest, so the base had nothing to run.
+        if output.base == crate::verifier::NO_DEFAULT_CHECK
+            && result.candidate != crate::verifier::CheckOutcome::NotRun
+        {
+            checks["base_manifest_missing"] = json!(true);
+        }
+    }
     if let Ok((_, output, _)) = &verification {
         if let Some((web, rust)) = output.web_checks {
             checks["base_command"] = json!(crate::verifier::WEB_CHECK);
@@ -4466,6 +4779,10 @@ fn verified_outcome(
     let mut checks = verification_checks(&verification, sandbox);
     if controller.on_phone() {
         checks["notice"] = json!(crate::platform::PHONE_WORKSPACE_NOTICE);
+    }
+    let unchecked = unchecked(&verification, sandbox);
+    if unchecked {
+        checks["notice"] = json!(crate::verifier::NO_DEFAULT_CHECK);
     }
     if let Ok((result, output, _)) = &mut verification {
         let saved = controller
@@ -4515,6 +4832,7 @@ fn verified_outcome(
     let patch = match verification {
         Ok((result, output, patch))
             if !controller.on_phone()
+                && !unchecked
                 && result.candidate != crate::verifier::CheckOutcome::Passed =>
         {
             // A test can print arbitrary text. Preserve its failure even
@@ -4567,16 +4885,23 @@ fn verified_outcome(
             None
         }
     };
-    let outcome_status = if evidence.error.is_some() {
-        "blocked"
-    } else {
-        "review"
-    };
     let candidate = patch.as_ref().map(|patch| crate::board::review::Candidate {
         patch,
         revision: checks["candidate_revision"].as_str().unwrap_or_default(),
         checks: &checks,
     });
+    // Best-of compares checked results only.
+    if comparing && unchecked && evidence.error.is_none() {
+        evidence.error = Some(
+            "Not verified: no check is set for this project. Set a check command to compare attempts."
+                .into(),
+        );
+    }
+    let outcome_status = if evidence.error.is_some() {
+        "blocked"
+    } else {
+        "review"
+    };
     let card_state = if comparing {
         let status = if evidence.error.is_some() {
             "failed"

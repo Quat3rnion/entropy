@@ -3,7 +3,7 @@
   import {api, enc, post} from '../lib/api.js';
   import {need, refreshBoard, refreshDetail, submit, ui} from '../lib/store.svelte.js';
   import {attemptChoices, attemptCost, bindingOptions, newBatchId, sharedBudget} from '../lib/best-of.js';
-  import {candidateChecks, sharedTreeHint} from '../lib/checks.js';
+  import {candidateChecks, gitWayOut, sharedTreeHint} from '../lib/checks.js';
   import {redactText} from '../lib/format.js';
   import Combo from './Combo.svelte';
   import Dialog from './Dialog.svelte';
@@ -109,7 +109,9 @@
   <div class="note bad" role="alert">Best-of could not be read. {readError} <button type="button" class="btn small" onclick={() => load()}>Retry</button></div>
 {:else if canStart || group}
   <div class="cluster" data-best-of>
-    {#if canStart && !active}
+    {#if canStart && !active && ui.settings?.git_base === false}
+      <p class="hint" data-best-of-nogit>Best-of needs a Git repository with a commit: {gitWayOut(ui.settings)}, or run the card normally.</p>
+    {:else if canStart && !active}
       <button type="button" class="btn small" disabled={!!required || ui.busy} onclick={startDialog}>Start best-of</button>
       <RoleNeed need={required} what="Start best-of" />
     {/if}

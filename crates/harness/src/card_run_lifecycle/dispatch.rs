@@ -567,6 +567,20 @@ impl Controller {
         if !autonomous && !settings.auto_dispatch {
             return Ok(AutoSweepProjectReport::default());
         }
+        // A reviewer checks a commit, and a folder without a Git base has none.
+        let autonomous = autonomous && {
+            let folder = self.folder_project(project_id);
+            if folder {
+                // Its own key: another skip message must not repeat with it.
+                self.notify_once(
+                    &format!("review-git:{project_id}"),
+                    "Automatic review needs a Git commit",
+                    &self.review_needs_git(project_id),
+                    None,
+                );
+            }
+            !folder
+        };
         // A Todo card whose dependencies are done becomes Ready, as on the
         // board page, so this works with no browser open.
         if settings.auto_dispatch {

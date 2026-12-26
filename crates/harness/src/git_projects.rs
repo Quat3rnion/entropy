@@ -91,6 +91,8 @@ impl std::error::Error for CreateProjectFolderError {}
 
 /// A plain collection root holds many project folders; it never becomes one
 /// project's directory. Subfolders and Git checkouts keep their own flows.
+const TOO_WIDE: &str =
+    "This folder is a home folder, a mount root, or holds one. Select a project folder below it.";
 const COLLECTION_ROOT_REFUSAL: &str = "This folder is a project collection root. A collection root stays a root for browsing and for creating new project folders; it never becomes one project's directory. Choose a subfolder or a Git checkout root.";
 
 impl std::fmt::Display for GitProjectError {
@@ -214,6 +216,43 @@ impl crate::controller::Controller {
         })
     }
 
+    /// What the import of a folder must pass before it becomes a project.
+    pub fn check_import(&self, path: &str) -> Result<(), String> {
+        let Ok(folder) = Path::new(path).canonicalize() else {
+            return Ok(());
+        };
+        if crate::folder_mode::has_git_base(&folder) {
+            return Ok(());
+        }
+        if self
+            .dir
+            .canonicalize()
+            .is_ok_and(|state| state.starts_with(&folder))
+        {
+            return Err(
+                "This folder holds the data of the controller. Select another folder.".into(),
+            );
+        }
+        // A subfolder of a checkout is not a plain folder.
+        if folder.ancestors().any(|dir| dir.join(".git").exists()) {
+            return Ok(());
+        }
+        if self.is_collection_root(&folder) {
+            return Err(COLLECTION_ROOT_REFUSAL.to_string());
+        }
+        if self
+            .explorer
+            .browse_path(&folder.to_string_lossy())
+            .is_err()
+        {
+            return Err(
+                "A folder without Git must be inside a project root that the folder picker offers."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn locate_with_guidance(&self, _: &str, _: &str) -> Result<Project, String> {
         Err("Creating AGENTS.md during enrollment requires a Linux controller.".into())
@@ -232,12 +271,16 @@ impl crate::controller::Controller {
         let pinned = PinnedFolder::open(path, &folder)
             .map_err(|err| format!("{err} Enroll without creating guidance."))?;
         pinned.verify_guidance_ancestors()?;
-        if !folder_kind_at(&folder, &pinned.proc_path())?.1 {
+        let (kind, is_root) = folder_kind_at(&folder, &pinned.proc_path())?;
+        if !is_root && kind != FolderKind::Plain {
             return Err(
-                "Select the root of a Git checkout to create AGENTS.md. A plain folder also requires Git initialization."
-                    .into(),
+                "Select the root of a Git checkout or a plain folder to create AGENTS.md.".into(),
             );
         }
+        if kind == FolderKind::Plain && crate::folder_mode::too_wide(&folder) {
+            return Err(TOO_WIDE.to_string());
+        }
+        self.check_import(&folder.to_string_lossy())?;
         let branch = enrollment_git(&pinned.proc_path())
             .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
             .output()
@@ -1715,7 +1758,8 @@ fn default_branch(root: &Path) -> Option<String> {
         .filter(|branch| !branch.is_empty())
 }
 
-/// Enroll an existing local checkout as the project's working directory.
+/// Enroll an existing local folder as the project's working directory. The
+/// folder needs no Git, and nothing in it changes.
 pub fn locate(board: &Board, id: &str, directory: &str) -> Result<Project, GitProjectError> {
     let path = PathBuf::from(directory);
     if !path.is_dir() {
@@ -1723,15 +1767,18 @@ pub fn locate(board: &Board, id: &str, directory: &str) -> Result<Project, GitPr
             "directory does not exist".to_string(),
         ));
     }
-    let head = run_git(&["rev-parse", "--git-dir"], Some(&path))?;
-    if head.is_empty() {
-        return Err(GitProjectError::InvalidDirectory(
-            "not a Git checkout".to_string(),
-        ));
-    }
     let canonical = path
         .canonicalize()
         .map_err(|e| GitProjectError::InvalidDirectory(e.to_string()))?;
+    // A folder with broken or unreadable Git data is still refused.
+    if let Err(error) = run_git(&["rev-parse", "--git-dir"], Some(&canonical)) {
+        if canonical.ancestors().any(|dir| dir.join(".git").exists()) {
+            return Err(error);
+        }
+    }
+    if !crate::folder_mode::has_git_base(&canonical) && crate::folder_mode::too_wide(&canonical) {
+        return Err(GitProjectError::InvalidDirectory(TOO_WIDE.to_string()));
+    }
     board
         .set_project_location(
             id,

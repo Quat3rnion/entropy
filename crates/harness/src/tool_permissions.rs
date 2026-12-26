@@ -483,6 +483,20 @@ impl ToolCheck {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         };
+        let diagnostics_path = args["path"].as_str().filter(|s| !s.trim().is_empty());
+        // The tool refuses without a manifest and runs nothing: ask nothing.
+        let no_default = match name {
+            "tests" => arg("command").is_none(),
+            "diagnostics" => diagnostics_path.is_none(),
+            _ => false,
+        } && !ctx.root.join("Cargo.toml").is_file();
+        if no_default {
+            return Ok(Self {
+                resources: vec![PermissionResource::default()],
+                denied: false,
+                ask: vec![],
+            });
+        }
         let mut resource = PermissionResource::default();
         if name == "resource_run" {
             resource.name = args["resource"]
@@ -499,7 +513,6 @@ impl ToolCheck {
                     )
                 });
         }
-        let diagnostics_path = args["path"].as_str().filter(|s| !s.trim().is_empty());
         let commands = match name {
             "managed_shell" | "resource_run" => arg("command"),
             "tests" => arg("command").or_else(|| Some("cargo test --quiet".into())),

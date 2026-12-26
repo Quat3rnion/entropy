@@ -255,6 +255,12 @@ pub(crate) fn experiment_candidate(
     Ok(current_snapshot(db, card)?.map(|snapshot| (snapshot.revision, snapshot.checks)))
 }
 
+/// The changes of a folder without a Git base are already in the folder.
+/// There is no commit to publish.
+fn in_folder(snapshot: &Snapshot) -> bool {
+    snapshot.checks["workspace"] == "folder"
+}
+
 fn snapshot_for_attempt(
     db: &Connection,
     attempt: Option<&str>,
@@ -681,7 +687,11 @@ impl Board {
             "truncated": latest.as_ref().is_some_and(|row| row.patch.truncated),
             "checks": latest.as_ref().map(|row| &row.checks),
             "comments": rows, "attempts": attempts, "history": history,
-            "publish_policy": publication_mode(&db, &card.project_id)?.key(),
+            "publish_policy": if latest.as_ref().is_some_and(in_folder) {
+                Policy::PatchOnly
+            } else {
+                publication_mode(&db, &card.project_id)?
+            }.key(),
             "publish_requested": if card.status == CardStatus::Review { pending_publish(&db, id)? } else { None },
             "manual_rework": held_for_manual_rework(&db, id)?,
         }))
@@ -883,7 +893,11 @@ impl Board {
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
         let snapshot = require_review(&tx, &card, expected_attempt)?;
-        let policy = publication_mode(&tx, &card.project_id)?;
+        let policy = if in_folder(&snapshot) {
+            Policy::PatchOnly
+        } else {
+            publication_mode(&tx, &card.project_id)?
+        };
         if secondary.as_ref().is_some_and(|target| {
             expected_attempt != Some(snapshot.attempt.as_str())
                 || expected_policy != Some(policy)
@@ -894,6 +908,15 @@ impl Board {
                 || !crate::publish_worker::valid_sha(&snapshot.revision)
         }) {
             return Err(BoardError::ReviewConflict("Secondary approval requires this verified commit, attempt and a network publication policy.".into()));
+        }
+        // A publication without a check fails: do not queue it.
+        if policy != Policy::PatchOnly
+            && !crate::delegation::is_delegated(&card)
+            && snapshot.checks["unchecked"] == true
+        {
+            return Err(BoardError::ReviewConflict(
+                "Set a check command in the project settings and run the card again before you approve for publication, or set the publication mode to Local patch only.".into(),
+            ));
         }
         if expected_policy.is_some_and(|value| value != policy) {
             return Err(BoardError::ReviewConflict(

@@ -10,6 +10,7 @@ pub(super) struct Gate {
     last_edit_count: usize,
     checks: Vec<String>,
     handoff_edits: Option<usize>,
+    ran_commands: bool,
 }
 
 impl Gate {
@@ -37,6 +38,7 @@ impl Gate {
             last_edit_count: 0,
             checks: run.wiring().acceptance_checks.to_vec(),
             handoff_edits: None,
+            ran_commands: false,
         })
     }
 
@@ -55,10 +57,14 @@ impl Gate {
             );
         }
         text.push_str(" Complete the entire request in this attempt, including integration, tests and required build output. A first slice or a board comment is not completion. Continue using tools for unfinished work; do not defer requested work to a follow-up.");
+        text.push_str(" If you cannot continue without the operator, ask with question, or end with `BLOCKED: <the action the operator must do>`.");
         if self.checks.len() > 1 {
             text.push_str(" Before finishing, compare the actual changes with the original request and each acceptance check. Include one plain line per check in order: `IMPLEMENTED 1: <concrete file or test evidence>`, `IMPLEMENTED 2: <evidence>`, etc. Only report what you implemented or confirmed. State which tests ran separately. If blocked, report the blocker instead of claiming completion.");
         }
         text.push_str(" Only if the requested behavior already exists, read the relevant source and reply `NO_CHANGE: path:line - explanation` for human review. Cite a line you read and explain how it meets the request.");
+        if self.editors.iter().any(|s| s == "managed_shell") {
+            text.push_str(" If the request was work that commands did and that needs no file change (for example system administration), reply `NO_CHANGE: commands - what you ran and what the results show`.");
+        }
         text
     }
 
@@ -116,7 +122,11 @@ impl Gate {
     }
 
     pub(super) fn observe(&mut self, call: &ToolCall, output: &str) {
-        if call.name != "read" || output.starts_with("error:") {
+        if output.starts_with("error:") {
+            return;
+        }
+        self.ran_commands |= call.name == "managed_shell";
+        if call.name != "read" {
             return;
         }
         let Some(path) = call.arguments["path"].as_str() else {
@@ -162,6 +172,10 @@ impl Gate {
     ) -> Result<bool, AgentError> {
         let mut evidence = claim.lock().map_err(|e| AgentError::Tool(e.to_string()))?;
         *evidence = None;
+        // A wait for the operator is not a claim of completion.
+        if blocker(text).is_some() {
+            return Ok(true);
+        }
         let deltas = ctx.workspace.deltas_for(&ctx.card_id);
         let mut seen = BTreeSet::new();
         if deltas
@@ -202,10 +216,32 @@ impl Gate {
             *evidence = Some(crate::traces::TraceStore::redact(text));
             return Ok(true);
         }
+        // Command work counts only after the reminder, so that a card that
+        // promises changes is asked for them first.
+        if self.reminded && deltas.is_empty() && self.ran_commands && command_claim(text) {
+            *evidence = Some(crate::traces::TraceStore::redact(text));
+            return Ok(true);
+        }
         if self.reminded {
             return Err(AgentError::NoEdits);
         }
         self.reminded = true;
         Ok(false)
     }
+}
+
+/// The action a worker waits for when it ends with `BLOCKED: <action>`.
+pub(crate) fn blocker(answer: &str) -> Option<&str> {
+    let action = answer
+        .trim()
+        .trim_start_matches('*')
+        .strip_prefix("BLOCKED:")?;
+    let action = action.trim_start_matches('*').trim();
+    (!action.is_empty()).then_some(action)
+}
+
+fn command_claim(text: &str) -> bool {
+    text.trim()
+        .strip_prefix("NO_CHANGE: commands - ")
+        .is_some_and(|reason| reason.split_whitespace().count() >= 3)
 }

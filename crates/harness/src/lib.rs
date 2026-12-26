@@ -52,6 +52,7 @@ pub mod dispatch;
 pub mod docs_cache;
 #[cfg(windows)]
 mod dpapi;
+mod folder_mode;
 /// Narrow seam for the Windows-only integration test
 /// `tests/windows_dpapi.rs`; not part of the public API.
 #[cfg(windows)]

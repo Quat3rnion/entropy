@@ -88,19 +88,22 @@ impl CheckoutGuard {
 
     /// Keep the original baseline across a retry by the same card. Do not
     /// mistake unrelated edits already present at admission for its output.
+    /// A card that runs in a folder without its own Git base does not
+    /// `record` a fence, but it waits for the fence of another card.
     pub(crate) fn check_owner(
         &mut self,
         state: &Path,
         card: &str,
+        record: bool,
     ) -> Result<Option<String>, String> {
         let path = state
             .join("checkout-intents")
             .join(revision_of(self.path.as_os_str().as_encoded_bytes()));
-        // Non-Git projects have no HEAD-to-worktree candidate to contaminate.
-        if !self.path.join(".git").exists() {
+        // Without a commit there is no HEAD-to-worktree candidate to contaminate.
+        if !crate::folder_mode::has_git_base(&self.path) {
             return Ok(None);
         }
-        self.intent_path = Some(path.clone());
+        self.intent_path = record.then(|| path.clone());
         let (clean, baseline) = fingerprint(&self.path)?;
         let mut ignored = Vec::new();
         if let Some(contents) = read_optional(&path)? {
@@ -118,22 +121,24 @@ impl CheckoutGuard {
                 }
                 // This card owns the changes, but cannot replace its fence
                 // with a baseline that includes its own unpublished edits.
-                self.intent = Some((path, prior));
+                self.intent = record.then_some((path, prior));
                 return Ok(None);
             }
             if prior.card == card {
                 ignored = prior.ignored;
             }
         }
-        self.intent = Some((
-            path,
-            Intent {
-                card: card.into(),
-                baseline,
-                retry: None,
-                ignored,
-            },
-        ));
+        self.intent = record.then(|| {
+            (
+                path,
+                Intent {
+                    card: card.into(),
+                    baseline,
+                    retry: None,
+                    ignored,
+                },
+            )
+        });
         Ok(None)
     }
 

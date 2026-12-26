@@ -5,6 +5,7 @@
   import SettingsDraftStatus from './SettingsDraftStatus.svelte';
   import {api, enc} from '../lib/api.js';
   import {profilesPath} from '../lib/profiles.js';
+  import {gitWayOut} from '../lib/checks.js';
   import {ui, need, refreshBoard} from '../lib/store.svelte.js';
   import {track, rebase, isDirty, conflictOf, accept} from '../lib/settingsDraft.js';
 
@@ -63,6 +64,7 @@
       <p class="note warn" role="status">Reviewer settings are unavailable. The controller did not report a reviewer setting.</p>
     {:else}
       <p class="hint">Automatic workers wait for a reviewer whose agent differs from their own. A fresh reviewer checks each candidate. Required forge checks still apply before a card moves to Done.</p>
+      {#if ui.settings?.git_base === false}<p class="note info" role="status" data-reviewer-nogit>Automatic review needs a Git repository with a commit. Cards wait for your review. To use a reviewer, {gitWayOut(ui.settings)}.</p>{/if}
       {#await choices}
         <p class="hint" role="status">Loading reviewer profiles…</p>
       {:then options}

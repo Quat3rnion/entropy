@@ -32,6 +32,20 @@ it read and explain why no change is necessary. The card goes to **Review**
 for a person to check. Entropy does not mark tests as passed or create a
 patch for automatic approval.
 
+A worker that did the request with commands and changed no file, for example
+server administration, can report what it ran after that one request. The
+card goes to **Review** in the same way.
+
+## When the worker waits for you
+
+The worker asks a question, or ends with `BLOCKED:` and the action that you
+must do. The card moves to **Blocked** with that text, and you get one
+notification. No check runs. Do the action, then answer the question. The
+card returns to **Ready**, and the next run gets your answer.
+
+While a card runs its check, the board and the card show **Checking** and the
+command.
+
 ## Turn auto-dispatch off
 
 Auto-dispatch is on by default for every project, also for projects that existed before it. The controller checks Ready cards in the background. It starts each card that can run, manual or triaged, while capacity allows. It starts cards with a higher priority first, and then older cards first. A card still waits for its dependencies, a free checkout, spending limits, provider policy, and a free model slot. The controller does not start a card that has an open question, a recipe, an active best-of run, or a review that is not finished. It stops at the retry limit of the card (3 failed runs by default).

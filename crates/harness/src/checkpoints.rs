@@ -88,6 +88,19 @@ pub struct Checkpoint {
     after: Option<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct CardChanges {
+    pub(crate) diff: String,
+    pub(crate) truncated: bool,
+    pub(crate) paths: Vec<String>,
+    pub(crate) interrupted: bool,
+    /// Why the comparison is not complete.
+    pub(crate) gaps: Vec<String>,
+}
+
+const CAPPED: &str = "The folder is larger than the 64 MiB snapshot limit. Changes to files over the limit are not shown.";
+const EXPIRED: &str = "Older steps of this card expired. Their changes are not shown.";
+
 #[derive(Debug, Default, Serialize)]
 pub struct RestoreReport {
     pub restored: Vec<String>,
@@ -151,6 +164,8 @@ impl Plan {
 struct Capture {
     tree: String,
     skipped: BTreeSet<String>,
+    /// The size limit of a snapshot left files out.
+    capped: bool,
 }
 
 impl Capture {
@@ -203,6 +218,7 @@ impl Checkpoints {
              );
              CREATE INDEX IF NOT EXISTS checkpoints_session ON checkpoints (session_id, seq);
              CREATE INDEX IF NOT EXISTS checkpoints_card ON checkpoints (card_id, seq);
+             CREATE TABLE IF NOT EXISTS checkpoint_card_notes (card_id TEXT NOT NULL, note TEXT NOT NULL, PRIMARY KEY (card_id, note));
              CREATE TABLE IF NOT EXISTS checkpoint_terminal_states (id TEXT PRIMARY KEY, state TEXT NOT NULL);",
         )
         .map_err(error)?;
@@ -261,6 +277,9 @@ impl Checkpoints {
             let id = format!("cp-{}", Uuid::new_v4());
             repo.pin(&id, "before", &before.tree)?;
             let (card, attempt) = scope.card.unzip();
+            if let Some(card) = card.filter(|_| before.capped) {
+                Self::note(&tx, card, CAPPED)?;
+            }
             let step = if let Some(index) = scope.message_index {
                 tx.query_row(
                     "SELECT coalesce(max(step) + 1, 0) FROM checkpoints WHERE session_id=?1 AND message_index=?2",
@@ -304,6 +323,9 @@ impl Checkpoints {
         let finished = (|| {
             let conn = self.lock()?;
             let after = repo.capture()?;
+            if let Some((card, _)) = scope.card.filter(|_| after.capped) {
+                Self::note(&conn, card, CAPPED)?;
+            }
             let changed = repo.changes(&pending.before, &after)?;
             repo.pin(&pending.id, "after", &after.tree)?;
             conn.execute(
@@ -440,6 +462,69 @@ impl Checkpoints {
             changes,
             ..Plan::default()
         })
+    }
+
+    /// The files that the tool calls of a card changed. Each file is compared
+    /// from before the first call that changed it to after the last one, so
+    /// that other writes are not shown as work of the card.
+    pub(crate) fn card_changes(&self, card: &str) -> Result<CardChanges> {
+        let rows = self.list(None, Some(card))?;
+        let mut gaps: BTreeSet<String> = {
+            let conn = self.lock()?;
+            let mut query = conn
+                .prepare("SELECT note FROM checkpoint_card_notes WHERE card_id=?1")
+                .map_err(error)?;
+            let notes = query.query_map([card], |row| row.get(0)).map_err(error)?;
+            notes.collect::<rusqlite::Result<_>>().map_err(error)?
+        };
+        let mut changes = CardChanges::default();
+        if let Some(first) = rows.last() {
+            let repo = self.repo(&first.root);
+            let _lease = self.workspace_lease(&first.root)?;
+            let _conn = self.lock()?;
+            let mut before = BTreeMap::new();
+            let mut after = BTreeMap::new();
+            // The rows are newest first.
+            for row in rows.iter().rev() {
+                if row.root != first.root {
+                    gaps.insert("The project folder moved between two steps. Only the changes in the first folder are shown.".into());
+                    continue;
+                }
+                let Some(end) = &row.after else {
+                    gaps.insert("A step did not finish its snapshot, for example at a restart. Its changes are not shown.".into());
+                    continue;
+                };
+                if row.changed.is_empty() {
+                    continue;
+                }
+                let (start, end) = (repo.tree(&row.tree)?, repo.tree(end)?);
+                for path in &row.changed {
+                    let was = start.get(path).cloned();
+                    match after.get(path) {
+                        Some(left) => changes.interrupted |= *left != was,
+                        None => {
+                            before.insert(path.clone(), was);
+                        }
+                    }
+                    after.insert(path.clone(), end.get(path).cloned());
+                }
+            }
+            let (diff, truncated) = repo.diff(&repo.tree_of(&before)?, &repo.tree_of(&after)?)?;
+            changes.diff = diff;
+            changes.truncated = truncated;
+            changes.paths = after.into_keys().collect();
+        }
+        changes.gaps = gaps.into_iter().collect();
+        Ok(changes)
+    }
+
+    fn note(conn: &Connection, card: &str, note: &str) -> Result<()> {
+        conn.execute(
+            "INSERT OR IGNORE INTO checkpoint_card_notes VALUES (?1, ?2)",
+            [card, note],
+        )
+        .map(|_| ())
+        .map_err(error)
     }
 
     pub(crate) fn card_rows(&self, selected: &Checkpoint) -> Result<Vec<Checkpoint>> {
@@ -635,6 +720,9 @@ impl Checkpoints {
             };
             repo.unpin(&row.id, "before")?;
             repo.unpin(&row.id, "after")?;
+            if let Some(card) = &row.card_id {
+                Self::note(&conn, card, EXPIRED)?;
+            }
             n += conn
                 .execute("DELETE FROM checkpoints WHERE id=?1", [&row.id])
                 .map_err(error)?;
@@ -721,7 +809,19 @@ impl Repo {
     }
 
     fn run<const N: usize>(&self, args: [&str; N], input: Option<&[u8]>) -> Result<Vec<u8>> {
+        self.run_in(None, args, input)
+    }
+
+    fn run_in<const N: usize>(
+        &self,
+        index: Option<&Path>,
+        args: [&str; N],
+        input: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
         let mut cmd = self.git();
+        if let Some(index) = index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
         cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -808,12 +908,20 @@ impl Repo {
             .collect::<BTreeSet<_>>();
         let mut size = 0;
         let mut candidates = Vec::new();
+        let mut capped = false;
+        // A project with a Git base has its own ignore rules.
+        let folder = !crate::folder_mode::has_git_base(&self.root);
         for name in names.split(|b| *b == 0).filter(|name| !name.is_empty()) {
             let Ok(name) = std::str::from_utf8(name) else {
                 continue;
             };
             // Nested repositories appear with a trailing slash; never add a gitlink.
-            if name.ends_with('/') {
+            if name.ends_with('/')
+                || folder
+                    && name
+                        .split('/')
+                        .any(|part| crate::folder_mode::GENERATED.contains(&part))
+            {
                 skipped.insert(name.to_owned());
                 continue;
             }
@@ -828,8 +936,12 @@ impl Repo {
                 FileType::from_raw_mode(info.st_mode),
                 FileType::RegularFile | FileType::Symlink
             ) || len > FILE_LIMIT
-                || size + len > TREE_LIMIT
             {
+                skipped.insert(name.to_owned());
+                continue;
+            }
+            if size + len > TREE_LIMIT {
+                capped = true;
                 skipped.insert(name.to_owned());
                 continue;
             }
@@ -848,7 +960,11 @@ impl Repo {
             .trim()
             .to_owned();
         fs::remove_file(index).map_err(error)?;
-        Ok(Capture { tree, skipped })
+        Ok(Capture {
+            tree,
+            skipped,
+            capped,
+        })
     }
 
     #[cfg(windows)]
@@ -878,12 +994,20 @@ impl Repo {
             .collect::<BTreeSet<_>>();
         let mut size = 0;
         let mut candidates = Vec::new();
+        let mut capped = false;
+        // A project with a Git base has its own ignore rules.
+        let folder = !crate::folder_mode::has_git_base(&self.root);
         for name in names.split(|b| *b == 0).filter(|name| !name.is_empty()) {
             let Ok(name) = std::str::from_utf8(name) else {
                 continue;
             };
             // Nested repositories appear with a trailing slash; never add a gitlink.
-            if name.ends_with('/') {
+            if name.ends_with('/')
+                || folder
+                    && name
+                        .split('/')
+                        .any(|part| crate::folder_mode::GENERATED.contains(&part))
+            {
                 skipped.insert(name.to_owned());
                 continue;
             }
@@ -898,8 +1022,12 @@ impl Repo {
                 continue;
             };
             let len = info.len();
-            if !(info.is_file() || info.is_symlink()) || len > FILE_LIMIT || size + len > TREE_LIMIT
-            {
+            if !(info.is_file() || info.is_symlink()) || len > FILE_LIMIT {
+                skipped.insert(name.to_owned());
+                continue;
+            }
+            if size + len > TREE_LIMIT {
+                capped = true;
                 skipped.insert(name.to_owned());
                 continue;
             }
@@ -918,7 +1046,11 @@ impl Repo {
             .trim()
             .to_owned();
         fs::remove_file(index).map_err(error)?;
-        Ok(Capture { tree, skipped })
+        Ok(Capture {
+            tree,
+            skipped,
+            capped,
+        })
     }
 
     fn pin(&self, id: &str, point: &str, tree: &str) -> Result<()> {
@@ -976,6 +1108,32 @@ impl Repo {
             })
             .cloned()
             .collect())
+    }
+
+    /// A tree that holds exactly these files, built in an index of its own.
+    fn tree_of(&self, files: &BTreeMap<String, Option<Blob>>) -> Result<String> {
+        let index = self.dir.join("card-index");
+        match fs::remove_file(&index) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(error(err)),
+        }
+        let mut input = Vec::new();
+        for (path, blob) in files {
+            if let Some(blob) = blob {
+                write!(input, "{:o} {}\t{path}\0", blob.mode, blob.oid).map_err(error)?;
+            }
+        }
+        if !input.is_empty() {
+            self.run_in(
+                Some(&index),
+                ["update-index", "-z", "--index-info"],
+                Some(&input),
+            )?;
+        }
+        let tree = self.run_in(Some(&index), ["write-tree"], None)?;
+        let _ = fs::remove_file(index);
+        Ok(String::from_utf8(tree).map_err(error)?.trim().to_owned())
     }
 
     fn diff(&self, current: &str, target: &str) -> Result<(String, bool)> {

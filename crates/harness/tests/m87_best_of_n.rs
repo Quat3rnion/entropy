@@ -20,6 +20,7 @@ struct Fixture {
     arrivals: Mutex<mpsc::Receiver<String>>,
     hold: Arc<(Mutex<bool>, Condvar)>,
     run_plan: Arc<std::sync::atomic::AtomicBool>,
+    blocked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Fixture {
@@ -68,6 +69,8 @@ impl Fixture {
         let run_plan = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let planning = run_plan.clone();
         let release = hold.clone();
+        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waits = blocked.clone();
         let (send, arrivals) = mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(Some(mut req)) = server.recv_timeout(TEST_WAIT) {
@@ -87,6 +90,8 @@ impl Fixture {
                     .push(json!({"input":input, "worktrees":worktrees}));
                 let reply = if planning.load(std::sync::atomic::Ordering::SeqCst) {
                     json!({"content":json!({"steps":["Apply the approved m87 change"],"files":["choice.txt"],"checks":["Verify choice"]}).to_string()})
+                } else if waits.load(std::sync::atomic::Ordering::SeqCst) {
+                    json!({"content":"BLOCKED: give the worker the signing key"})
                 } else if tool_turn {
                     json!({"tool_calls":[{"id":"edit","type":"function","function":{
                         "name":"attributed_edit","arguments":json!({
@@ -124,6 +129,7 @@ impl Fixture {
             arrivals: Mutex::new(arrivals),
             hold,
             run_plan,
+            blocked,
         }
     }
 
@@ -523,4 +529,32 @@ fn attempts_roll_up_spend_pause_at_limit_and_feed_the_approved_plan() {
     assert!(calls[2]["input"]["messages"]
         .to_string()
         .contains("Apply the approved m87 change"));
+}
+
+#[test]
+fn an_attempt_that_waits_or_has_no_check_is_never_verified() {
+    for (waits, expected) in [(true, "signing key"), (false, "Not verified")] {
+        let f = Fixture::new();
+        f.configure_route();
+        f.blocked.store(waits, std::sync::atomic::Ordering::SeqCst);
+        if !waits {
+            let mut settings = f.api.controller.board.project_settings(&f.project).unwrap();
+            settings.verification_command = None;
+            f.api
+                .controller
+                .board
+                .set_project_settings(&f.project, &settings)
+                .unwrap();
+        }
+        f.request("POST", "best-of", f.input(), 202);
+        f.pump();
+        let group = f.request("GET", "best-of", Value::Null, 200);
+        for attempt in group["attempts"].as_array().unwrap() {
+            assert_eq!(attempt["status"], "failed", "{attempt}");
+            assert!(
+                attempt["error"].as_str().unwrap().contains(expected),
+                "{attempt}"
+            );
+        }
+    }
 }

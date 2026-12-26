@@ -297,11 +297,12 @@ module.exports = suite('explorer', [
     await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}).click();
     const form = t.page.locator('form.narrow'); await choose(plain, form);
     await form.getByRole('button', {name: 'Import directory'}).click();
-    await form.getByRole('button', {name: 'Initialize Git and import'}).click();
+    const folder = form.getByRole('group', {name: 'Confirm folder import'});
+    await folder.getByRole('button', {name: 'Import directory'}).click();
     await t.page.locator('.note.ok', {hasText: plain}).waitFor();
     const saved = (await api('GET', '/projects')).find(p => p.id === dest.id);
-    assert.equal(saved.directory, plain); assert.ok(saved.default_branch); assert.equal(saved.git_url, null);
-    assert.equal((await api('GET', '/fs/enrollment?path=' + encodeURIComponent(plain))).kind, 'checkout');
+    assert.equal(saved.directory, plain); assert.equal(saved.default_branch, null); assert.equal(saved.git_url, null);
+    assert.equal((await api('GET', '/fs/enrollment?path=' + encodeURIComponent(plain))).kind, 'plain');
     assert.equal((await api('GET', `/fs/read?project=${dest.id}&path=notes.txt`)).text, 'Keep these notes.\n');
   }},
   // ================= Kanban =================

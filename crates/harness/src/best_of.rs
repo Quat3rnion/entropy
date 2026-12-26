@@ -157,6 +157,12 @@ pub(crate) fn start(c: &Controller, card: &str, input: Start) -> Result<Value, B
         .ok_or_else(|| {
             BoardError::Io("Enroll a project checkout before starting best-of.".into())
         })?;
+    if !crate::folder_mode::has_git_base(Path::new(&directory)) {
+        return Err(BoardError::Io(crate::folder_mode::needs_git(
+            "Best-of",
+            Path::new(&directory),
+        )));
+    }
     let head = controller_git()
         .current_dir(&directory)
         .args(["rev-parse", "--verify", "HEAD^{commit}"])
