@@ -19,7 +19,7 @@ This file lists changes since [v0.5.3](v0.5.3.md). Copy it into the release note
 
 ## Chat on a phone and the model picker
 
-- **Chat on a phone:** Zen shows one header row, and the messages get most of the screen. **Chat options** holds the view switches, usage, active jobs and the profile. The message field starts with one line and grows with the text. **Stop** keeps its place.
+- **Chat on a phone:** Zen shows one header row, and the messages get most of the screen. **Chat options** holds the view switches, active jobs and the profile. The message field starts with one line and grows with the text. **Stop** keeps its place.
 - **Model picker:** the model name comes first and in full. The provider follows and shortens first when there is not much room. The pickers for agents, phases, best-of and experiments use the same order.
 - **Cost:** calls without a price show as "3 calls unpriced" in place of "at least $0.00".
 
@@ -40,3 +40,11 @@ This file lists changes since [v0.5.3](v0.5.3.md). Copy it into the release note
 - Gemini thought signatures and call IDs now go back within a turn.
 - A later chat turn now shows the model its earlier tool calls and results, shortened. This makes requests larger in long chats. After a profile change in a session, only the text of earlier turns goes to the model. If you change the provider in a session, the new provider receives the earlier tool results, within the local-only and offline rules.
 - The orchestrator and worker prompts now tell the agent to carry on until the goal is reached. A custom system prompt of an agent does not change.
+
+## Message box and compactions
+
+- **Chat:** The message box is now one row with one small line below it. It leaves more room for the messages on a phone and on the desktop. The box shows only the actions that apply: **Send**, or **Stop** during a run, and **Queue** when you type during a run. **Steer** is in the menu next to **Queue**. The keys are the same.
+- **Chat:** The text area starts with one line and grows with the text to six lines. The resize handle is gone. The panel did not save a height, so there is nothing to change.
+- **Chat:** Usage, output speed, calls without a price and the help for the keys are now in **Chat details**. Select the context at the end of the line to open it. **Discard draft** is in the **+** menu. The choice of an ACP agent is in the model picker.
+- **Compactions:** Chat shows how often the controller compacted the history of the session, with the time and the token counts of each compaction. A card shows **Compacted N×** on the board, and its overview shows the total and the number for each run.
+- **API:** `GET /api/sessions/:id` includes `compactions` for the whole session. `GET /api/projects/:id/context` includes `compactions` for the cards.

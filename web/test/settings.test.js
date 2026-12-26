@@ -54,7 +54,7 @@ test('.chat has one mobile height and .composer one base and one mobile padding,
   const comp = decls('.composer').filter(d => /padding/.test(d)); assert.equal(comp.length, 2, 'composer padding declarations: ' + comp.length);
   assert.doesNotMatch(css, /--float-clear|\.speed-float/);
   assert.match(decls('.composer-head').join(' '), /display: grid/);
-  assert.doesNotMatch(decls('.chat-usage').concat(decls('.chat-usage > summary')).join(' '), /position:\s*(absolute|fixed)/);
+  assert.doesNotMatch(decls('.chat-usage').concat(decls('.cu-head')).join(' '), /position:\s*(absolute|fixed)/);
   assert.equal((css.match(/\.composer \{ padding-top/g) ?? []).length, 0);
 });
 test('flexible tracks use minmax(0, ...) or a container query, not fixed minimums', () => {

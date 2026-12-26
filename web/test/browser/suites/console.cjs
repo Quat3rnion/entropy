@@ -23,14 +23,14 @@ const RESP = {
 };
 
 module.exports = suite('console', [
-  {name: 'composer divider resizes the draft without losing the conversation or toolbar', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+  {name: 'composer: the text area grows with the draft without losing the conversation or the controls, and needs no resize handle', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     const s = SESS('ses-divider', 'Divider review');
     // The last input has an answer: the panel follows a running session whose last input has none, and then shows the run controls.
     const rows = [...Array.from({length: 36}, (_, i) => ({at: s.created_at, role: 'user', text: `Review note ${i}`})), {at: s.created_at, role: 'assistant', text: 'Notes received.'}];
     const st = fakeChat(t, {sessions: [s], transcript: {[s.id]: rows}});
     await chatOpen(t); await H.pick(t, 'Record in session', /Divider review/);
-    const chat = conv(t), box = composer(t), handle = t.page.getByRole('separator', {name: 'Message input height'});
-    await chat.getByText('Review note 35').waitFor(); await box.fill('Keep this draft\nand its second line.');
+    const chat = conv(t), box = composer(t);
+    await chat.getByText('Review note 35').waitFor();
     const height = async el => Math.round((await el.boundingBox()).height);
     const contained = () => t.page.waitForFunction(() => {
       const list = document.querySelector('.chat'), toolbar = document.querySelector('[data-composer-toolbar]').getBoundingClientRect();
@@ -39,42 +39,29 @@ module.exports = suite('console', [
         document.querySelector('.composer').getBoundingClientRect().bottom <= foot.top + 1 && foot.bottom <= innerHeight + 1;
     }, null, {timeout: 3000});
     await contained();
-    const natural = await height(box), transcript = await height(chat);
-    await t.shot(`divider-default-${t.vpName}.png`);
-    assert.equal(await handle.count(), 1, 'the composer needs a named resize handle');
-    assert.equal(await handle.getAttribute('aria-controls'), await box.getAttribute('id'));
-    await box.press('Shift+Tab'); await t.page.keyboard.press('Shift+Tab');
-    assert.ok(await handle.evaluate(e => e === document.activeElement && e.matches(':focus-visible')), 'Tab order must include the divider');
-    const drag = async dy => {
-      const r = await handle.boundingBox(), x = r.x + r.width / 2, y = r.y + r.height / 2;
-      if (t.vpName === 'mobile') {
-        const cdp = await t.ctx.newCDPSession(t.page);
-        try { for (const [type, touchPoints] of [['touchStart', [{x, y}]], ['touchMove', [{x, y: y + dy}]], ['touchEnd', []]]) await cdp.send('Input.dispatchTouchEvent', {type, touchPoints}); }
-        finally { await cdp.detach(); }
-      } else {
-        await t.page.mouse.move(x, y); await t.page.mouse.down(); await t.page.mouse.move(x, y + dy, {steps: 4}); await t.page.mouse.up();
-      }
-    };
-    await drag(-64);
-    assert.equal(await height(box), natural + 64);
-    assert.equal(await height(chat), transcript - 64);
+    const one = await height(box), transcript = await height(chat);
+    assert.equal(await t.page.locator('.composer [role=separator]').count(), 0, 'the handle has no use when the text area grows by itself');
+    await box.fill('Keep this draft\nand its second line.'); await t.page.waitForTimeout(150);
+    const two = await height(box); assert.ok(two > one, 'two lines are not higher than one');
+    assert.ok(Math.abs(await height(chat) - (transcript - (two - one))) <= 1, 'the conversation did not give the room');
     assert.ok(await chat.evaluate(e => e.scrollHeight - e.clientHeight - e.scrollTop < 2), 'latest output stays visible');
+    await contained(); await t.shot(`composer-two-lines-${t.vpName}.png`);
     await chat.evaluate(e => { e.scrollTop = 120; });
     await t.page.locator('[data-jump-latest]').waitFor();
-    await drag(32); assert.equal(await height(box), natural + 32);
-    await handle.focus(); await handle.press('ArrowUp'); const grown = await height(box);
-    assert.ok(grown > natural + 32); await handle.press('ArrowDown'); assert.equal(await height(box), natural + 32);
-    await handle.press('End'); await handle.press('ArrowUp');
-    assert.equal(Number(await handle.getAttribute('aria-valuenow')), await height(box));
-    assert.equal(Number(await handle.getAttribute('aria-valuemax')), await height(box));
-    assert.equal(await chat.evaluate(e => Math.round(e.scrollTop)), 120);
+    await box.fill(Array.from({length: 40}, (_, i) => `line ${i}`).join('\n')); await t.page.waitForTimeout(150);
+    const lh = await box.evaluate(e => parseFloat(getComputedStyle(e).lineHeight)), most = await height(box);
+    assert.ok(most <= one + 5 * lh + 2 && most >= one + 3 * lh, `forty lines are ${most}px high, one line is ${one}px`);
+    assert.ok(await box.evaluate(e => e.scrollHeight > e.clientHeight), 'the rest of a long text is not in reach');
+    assert.equal(await chat.evaluate(e => Math.round(e.scrollTop)), 120, 'the reading position moved');
+    // The controls stay at the bottom edge of the box.
+    const edge = await t.page.evaluate(() => { const b = document.querySelector('[data-composer-surface]').getBoundingClientRect().bottom; return [...document.querySelectorAll('[data-composer-surface] .c-act')].map(e => Math.round(b - e.getBoundingClientRect().bottom)); });
+    assert.ok(edge.length >= 2 && edge.every(x => x >= 0 && x <= 2), 'a control is not at the bottom edge: ' + edge);
     await contained();
-    await t.shot(`divider-expanded-${t.vpName}.png`);
+    await t.shot(`composer-long-${t.vpName}.png`);
     await t.page.setViewportSize({width: t.vp.width, height: 570});
     await contained();
     assert.ok(await height(chat) >= 80, 'a short viewport must keep readable output');
-    await handle.press('Home'); await handle.press('ArrowDown'); assert.equal(Number(await handle.getAttribute('aria-valuemin')), await height(box));
-    await handle.press('Enter'); assert.equal(await height(box), natural);
+    await box.fill('Keep this draft\nand its second line.');
     assert.equal(await box.inputValue(), 'Keep this draft\nand its second line.');
     await t.page.getByRole('button', {name: 'Attach or reference'}).click(); await t.page.getByRole('menu', {name: 'Attach or reference'}).waitFor();
     await t.page.keyboard.press('Escape');
@@ -158,34 +145,33 @@ module.exports = suite('console', [
     assert.deepEqual(await list.locator('[role=option][data-sug-kind=tool]').evaluateAll(es => es.map(e => e.querySelector('b').textContent.slice(1))), [...real].sort().slice(0, 8)); await composer(t).fill('@re'); assert.ok((await list.getByRole('option').allInnerTexts()).some(x => x.startsWith('@read')));
   }},
   // ================= Token generation speed =================
-  {name: 'speed: usage expands above the editor without covering it or losing a draft; the detailed tiles stay in Control Center', viewports: ['desktop', 'laptop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    fakeChat(t, {usage: U({output_tokens_per_second: 60})}); await chatOpen(t); const f = t.page.locator('[data-speed]'); await f.waitFor(); await t.page.waitForFunction(() => document.querySelector('[data-speed]')?.dataset.state === 'known');
-    assert.equal((await f.innerText()).replace(/\s+/g, ' ').toLowerCase(), 'usage 60.0 tok/s all sessions'); assert.equal(await f.getAttribute('data-source'), 'controller'); assert.equal(await t.page.locator('.topbar [data-speed], .topbar .u-tile, .c-head [data-speed], .c-head .u-tile').count(), 0, 'speed is in a header');
-    const g = await t.page.evaluate(() => { const a = document.querySelector('[data-speed]').getBoundingClientRect(), c = document.querySelector('.composer-box').getBoundingClientRect(), comp = document.querySelector('.composer').getBoundingClientRect(); return {gap: c.top - a.bottom, inComposer: a.top >= comp.top - 20 && a.bottom <= c.top + 6, right: a.right, vw: innerWidth, pos: getComputedStyle(document.querySelector('[data-speed]')).position, z: getComputedStyle(document.querySelector('[data-speed]')).zIndex}; });
-    assert.ok(g.inComposer && g.gap <= 24 && g.gap >= 4, 'the indicator is not immediately above the composer: ' + JSON.stringify(g)); assert.equal(g.pos, 'static'); assert.equal(g.z, 'auto'); assert.ok(g.right <= g.vw + 1);
-    assert.equal(await t.page.locator('.u-tile').count(), 0, 'the large usage tiles are still in the chat'); assert.equal(await t.page.locator('.u-strip').count(), 0); const cov = await t.page.evaluate(coveredShare, '[data-speed]'); assert.ok(cov.ok >= cov.total - 2, 'indicator covered by ' + cov.bad.join(', '));
+  {name: 'speed: usage is one press away in the chat details, without covering the editor or losing a draft; the detailed tiles stay in Control Center', viewports: ['desktop', 'laptop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    fakeChat(t, {usage: U({output_tokens_per_second: 60})}); await chatOpen(t); const f = t.page.locator('[data-speed]'); await t.page.waitForFunction(() => document.querySelector('[data-speed]')?.dataset.state === 'known');
+    assert.ok(await f.isHidden(), 'usage takes room in the composer'); assert.equal(await t.page.locator('.topbar [data-speed], .topbar .u-tile, .c-head [data-speed], .c-head .u-tile').count(), 0, 'speed is in a header');
+    assert.equal(await t.page.locator('.u-tile').count(), 0, 'the large usage tiles are still in the chat'); assert.equal(await t.page.locator('.u-strip').count(), 0);
     await composer(t).fill('Keep this draft');
-    await f.press('Enter');
+    const btn = t.page.locator('[data-composer-line] .cpop-btn').last(); await btn.press('Enter'); const pop = t.page.getByRole('dialog', {name: 'Chat details'}); await pop.waitFor();
+    assert.equal((await f.innerText()).replace(/\s+/g, ' ').toLowerCase(), 'usage 60.0 tok/s all sessions'); assert.equal(await f.getAttribute('data-source'), 'controller');
     const info = t.page.locator('.usage-breakdown');
     assert.match(await info.innerText(), /Output tokens\s*5,400/);
     assert.match(await info.innerText(), /Input tokens\s*1,200/);
-    const pos = await info.boundingBox();
-    assert.ok(pos.y + pos.height < (await composer(t).boundingBox()).y);
+    const pos = await pop.boundingBox();
+    assert.ok(pos.y >= 0 && pos.y + pos.height <= (await composer(t).boundingBox()).y + 1, 'the details cover the text');
     await noOverflow(t); await t.shot(`co-speed-${t.vpName}.png`);
-    await f.press('Space'); assert.ok(await info.isHidden());
+    await t.page.keyboard.press('Escape'); assert.ok(await pop.isHidden()); assert.ok(await btn.evaluate(e => e === document.activeElement), 'focus did not return');
     assert.equal(await composer(t).inputValue(), 'Keep this draft');
-    await f.click(); await info.getByRole('button', {name: /detailed usage/}).click(); await t.page.getByRole('heading', {name: 'Usage, all sessions'}).waitFor(); assert.match(await t.page.locator('[data-tile=speed]').first().innerText(), /60\.0\s*tok\/s/);
+    await btn.click(); await info.getByRole('button', {name: /detailed usage/}).click(); await t.page.getByRole('heading', {name: 'Usage, all sessions'}).waitFor(); assert.match(await t.page.locator('[data-tile=speed]').first().innerText(), /60\.0\s*tok\/s/);
   }},
   {name: 'speed: a null speed shows "unknown"; unavailable usage says so; a controller without the field gets a derived value marked in the tooltip; nothing else is invented', needs: ['project'], allowResourceErrors: true, fn: async t => {
     let mode = 'null'; fakeChat(t, {usage: () => mode === 'null' ? U({output_tokens_per_second: null, records: 3}) : mode === 'none' ? U({input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost: null, latency_ms: 0, records: 0, output_tokens_per_second: null}) : (({output_tokens_per_second, ...u}) => u)(U({output_tokens: 500, latency_ms: 10000}))});
-    await chatOpen(t); const f = t.page.locator('[data-speed]'); await t.page.waitForFunction(() => document.querySelector('[data-speed]')?.dataset.state === 'unknown'); assert.equal((await f.innerText()).replace(/\s+/g, ' ').toLowerCase(), 'usage unknown tok/s all sessions'); assert.match(await f.getAttribute('title'), /reports no timing for these records/); assert.equal(await f.locator('.sf-v').evaluate(e => e.classList.contains('unk')), true);
-    mode = 'none'; await composer(t).fill('hi'); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => /No usage has been recorded yet/.test(document.querySelector('[data-speed]')?.title ?? ''), null, {timeout: 5000}); assert.match(await f.innerText(), /unknown/);
-    mode = 'derived'; await composer(t).fill('again'); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => document.querySelector('[data-speed]')?.dataset.source === 'derived', null, {timeout: 5000}); assert.match(await f.innerText(), /50\.0\s*tok\/s/); assert.match(await f.getAttribute('title'), /Derived in this page/);
+    await chatOpen(t); const f = t.page.locator('[data-speed]'); await t.page.waitForFunction(() => document.querySelector('[data-speed]')?.dataset.state === 'unknown'); await H.details(t); assert.equal((await f.innerText()).replace(/\s+/g, ' ').toLowerCase(), 'usage unknown tok/s all sessions'); assert.match(await f.getAttribute('title'), /reports no timing for these records/); assert.equal(await f.locator('.sf-v').evaluate(e => e.classList.contains('unk')), true);
+    mode = 'none'; await composer(t).fill('hi'); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => /No usage has been recorded yet/.test(document.querySelector('[data-speed]')?.title ?? ''), null, {timeout: 5000}); assert.match(await f.textContent(), /unknown/);
+    mode = 'derived'; await composer(t).fill('again'); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => document.querySelector('[data-speed]')?.dataset.source === 'derived', null, {timeout: 5000}); assert.match(await f.textContent(), /50\.0\s*tok\/s/); assert.match(await f.getAttribute('title'), /Derived in this page/);
     await fake(t.page).unroute(['GET /api/usage']); await fake(t.page).route(['GET /api/usage'], r => json(r, {error: 'usage ledger is locked'}, 500)); await composer(t).fill('x'); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => /unavailable/.test(document.querySelector('[data-speed]')?.textContent ?? '')); assert.match(await f.getAttribute('title'), /usage ledger is locked/); await t.shot('co-speed-unknown.png');
   }},
   {name: 'speed: with a recorded session the indicator reads ?session= and says "this session"; without one it reads all sessions', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const st = fakeChat(t, {sessions: [SESS('ses-s1', 'Session one')], usage: q => (q ? U({output_tokens_per_second: 12.5, output_tokens: 100, records: 1}) : U({output_tokens_per_second: 80}))}); await chatOpen(t); await t.page.waitForFunction(() => /80\.0/.test(document.querySelector('[data-speed]')?.textContent ?? '')); assert.match(await t.page.locator('[data-speed]').innerText(), /all sessions/);
-    await H.pick(t, 'Record in session', /Session one/); await t.page.waitForFunction(() => /12\.5/.test(document.querySelector('[data-speed]')?.textContent ?? '')); assert.ok(st.gets.includes('usage ses-s1')); assert.match(await t.page.locator('[data-speed]').innerText(), /this session/); assert.match(await t.page.locator('[data-speed]').getAttribute('title'), /Scope: this session/);
+    const st = fakeChat(t, {sessions: [SESS('ses-s1', 'Session one')], usage: q => (q ? U({output_tokens_per_second: 12.5, output_tokens: 100, records: 1}) : U({output_tokens_per_second: 80}))}); await chatOpen(t); await t.page.waitForFunction(() => /80\.0/.test(document.querySelector('[data-speed]')?.textContent ?? '')); assert.match(await t.page.locator('[data-speed]').textContent(), /all sessions/);
+    await H.pick(t, 'Record in session', /Session one/); await t.page.waitForFunction(() => /12\.5/.test(document.querySelector('[data-speed]')?.textContent ?? '')); assert.ok(st.gets.includes('usage ses-s1')); await H.details(t); assert.match(await t.page.locator('[data-speed]').innerText(), /this session/); assert.match(await t.page.locator('[data-speed]').getAttribute('title'), /Scope: this session/);
   }},
   {name: 'speed: Control Center Usage shows the speed tile for all sessions and for one session chosen from the loaded sessions; the footer says the speed or that it is unknown', needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeChat(t, {sessions: [SESS('ses-u1', 'Session one')], usage: q => (q ? U({output_tokens_per_second: null, records: 2}) : U({output_tokens_per_second: 33.3}))}); await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: 'Usage', exact: true}).click(); await tile(t, 'speed').first().waitFor();
@@ -194,14 +180,14 @@ module.exports = suite('console', [
     await noOverflow(t); await t.shot(`co-usage-${t.vpName}.png`);
   }},
   {name: 'speed on the real controller: the tile equals what GET /api/usage reports (unknown when there is no usage or no field)', needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const u = await getJson(BASE + 'api/usage'); await chatOpen(t); await t.page.locator('[data-speed]').waitFor(); await t.page.waitForFunction(() => document.querySelector('[data-speed]')?.dataset.state !== 'loading'); const has = 'output_tokens_per_second' in u && typeof u.output_tokens_per_second === 'number'; const derived = !('output_tokens_per_second' in u) && u.records > 0 && u.latency_ms > 0;
+    const u = await getJson(BASE + 'api/usage'); await chatOpen(t); await H.details(t); await t.page.waitForFunction(() => document.querySelector('[data-speed]')?.dataset.state !== 'loading'); const has = 'output_tokens_per_second' in u && typeof u.output_tokens_per_second === 'number'; const derived = !('output_tokens_per_second' in u) && u.records > 0 && u.latency_ms > 0;
     const text = (await t.page.locator('[data-speed]').innerText()).replace(/\s+/g, ' ').toLowerCase(); if (has || derived) assert.match(text, /^usage [\d,.]+ tok\/s/); else assert.match(text, /^usage unknown tok\/s/);
     console.log(`#   real /api/usage: ${JSON.stringify(u)}`);
   }},
   // ================= 360px =================
   {name: 'chat console at 360px: the slim header, actions, tool output, usage summary and suggestions fit', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const wide = 'W'.repeat(300); fakeChat(t, {respond: {go: ok('go', wide + '\n' + wide), 'read nope': fail('read nope')}, usage: U(), skills: [SK('review')]}); await chatOpen(t); await send(t, 'go'); await send(t, 'read nope'); await conv(t).locator('.turn').nth(1).waitFor(); await noOverflow(t);
-    const m = await t.page.evaluate(() => { const q = s => document.querySelector(s), strip = q('[data-composer-toolbar]'); return {stripScroll: strip.scrollWidth > strip.clientWidth, stripRight: strip.getBoundingClientRect().right, chat: q('.chat').scrollWidth - q('.chat').clientWidth, consoleRight: q('.console').getBoundingClientRect().right, speedRight: q('[data-speed]').getBoundingClientRect().right, topbar: q('.topbar').getBoundingClientRect().height}; });
+    const m = await t.page.evaluate(() => { const q = s => document.querySelector(s), strip = q('[data-composer-toolbar]'); return {stripScroll: strip.scrollWidth > strip.clientWidth, stripRight: strip.getBoundingClientRect().right, chat: q('.chat').scrollWidth - q('.chat').clientWidth, consoleRight: q('.console').getBoundingClientRect().right, speedRight: q('[data-composer-line]').getBoundingClientRect().right, topbar: q('.topbar').getBoundingClientRect().height}; });
     assert.ok(m.stripRight <= 361 && m.consoleRight <= 361 && m.speedRight <= 361, JSON.stringify(m)); assert.ok(m.chat <= 1, 'the conversation overflows sideways: ' + m.chat); assert.ok(m.topbar <= 130, 'the header is too tall at 360px: ' + m.topbar);
     await composer(t).fill('@'); await sugg(t, 'Tools').waitFor(); await noOverflow(t); const cov = await t.page.evaluate(coveredShare, '.suggest'); assert.equal(cov.ok, cov.total, 'suggestions covered by ' + cov.bad.join(', ')); await t.page.keyboard.press('Escape');
     await t.page.locator('.composer').scrollIntoViewIfNeeded(); const r = await t.page.evaluate(() => { const c = document.querySelector('.composer').getBoundingClientRect(), f = document.querySelector('.foot').getBoundingClientRect(); return c.bottom <= f.top + 1; }); assert.ok(r, 'the composer sits under the footer'); await t.shot('co-mobile.png');
@@ -216,6 +202,6 @@ module.exports = suite('console', [
     await send(t, '@read {"path":"missing-browser-fixture.md"}'); const bad = conv(t).locator('.msg[data-role=tool]').nth(1); await bad.waitFor(); assert.equal(await bad.getAttribute('data-ok'), 'false'); await bad.locator('.tcall summary').click(); assert.match(await bad.locator('[data-tool-result]').innerText(), /file not found: missing-browser-fixture\.md\. Use glob to locate the file\./);
     assert.deepEqual(await conv(t).locator('.msg[data-role=tool] [data-tool-status]').allInnerTexts().then(x => x.map(s => s.trim())), ['succeeded', 'failed']); await send(t, '@read {"path":"/etc/hostname"} then secret API_TOKEN=hunter2hunter2'); await conv(t).locator('.msg[data-role=tool]').nth(2).waitFor();
     const tr = (await call('GET', `/sessions/${sess.id}/transcript`)).body; assert.ok(tr.some(m => m.role === 'system' && /^controller handled \d+ chat actions$/.test(m.text)), 'no handled-actions entry in the transcript');
-    assert.ok(!(await conv(t).innerText()).includes('hunter2hunter2'), 'a secret is shown'); await t.page.locator('[data-speed]').waitFor(); await t.shot('co-real.png');
+    assert.ok(!(await conv(t).innerText()).includes('hunter2hunter2'), 'a secret is shown'); await H.details(t); await t.page.locator('[data-speed]').waitFor(); await t.shot('co-real.png');
   }}
 ]);

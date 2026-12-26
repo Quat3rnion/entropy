@@ -440,18 +440,21 @@ sanitises with DOMPurify (no script, no `javascript:` links) and redacts
 secrets first. Every remote or agent-written text goes through it, or through
 `redactText` when shown as plain text.
 
-**Composer.** `ChatComposer.svelte` (`.composer`, `.composer-box` with the toolbar inside,
-`.speed-float`, `.att-chips`, `.skill-chips`, `.plus-menu`, `.suggest`). The page passes the `picker` and `meter`
-snippets for the toolbar. Reuse the component; do not copy its CSS.
+**Composer.** `ChatComposer.svelte` (`.composer`, `.c-dock` with `.composer-box` and `.c-line`, `.c-act`, `.att-chips`,
+`.skill-chips`, `.plus-menu`, `.suggest`). The page passes the `picker` and `meter` snippets for the line. Reuse the component; do not
+copy its CSS.
 
 **Chat layout (M7.27).** Transcript first. The console panel is as tall as the viewport allows: one header row (`.c-head`: title,
 project, the session switcher, a run-state badge), the transcript (`.chat`, takes the rest), and the composer. Nothing sits between
-the header and the transcript: no form fields, no strips. The composer is one bordered surface (`.composer-box[data-composer-surface]`)
-with the text and a toolbar inside it (`.c-bar[data-composer-toolbar]`): left, the model and route picker, `+` and the chips of skills
-the message names; right, the context meter, the composer note and Send, or Steer, Queue and Stop during a run. Selects that do not change per message live in a
+the header and the transcript: no form fields, no strips. The composer is one bordered box in one row (`.composer-box[data-composer-surface]`):
+`+`, a text area that grows from one to six lines, and the actions at the bottom edge: Send, or Stop with Queue before it when there is a
+text. Below it is one small line (`.c-line[data-composer-line]`): the model at the start, the context with `compacted N×` at the end. The
+line is 24px high; on a phone its two buttons take a press on 44px, into the free space below. Everything that comes and goes (chips, files,
+queued messages, errors) sits above the box, so Stop keeps its place while the operator types. Usage, cost, compactions and keys are in
+`ChatDetails.svelte`, the panel of the context. Selects that do not change per message live in a
 `ChatPop.svelte` panel: a compact button (`.cpop-btn`) that opens a `role=dialog` panel, moves focus into it, and closes on Escape
 (focus returns), a press outside or Tab out. The panel stays in the DOM while closed (`hidden`). Do not list every tool or skill as a
-chip; counts go in the composer note.
+chip; counts go in the chat details.
 
 **Context meter (M7.27).** `ContextMeter.svelte` shows the latest context snapshot from the controller (`lib/context.js` formats it):
 a 16px ring and `4.2k / 262k · 2%`. Tone: neutral below 75% of the window, `warn` at 75% or more, `bad` at 90% or more; `~` when the

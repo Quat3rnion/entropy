@@ -36,22 +36,36 @@ Following OpenChamber's chat patterns, the composer supports:
   newline. Up and Down recall earlier messages. In pickers, use Ctrl+N/P,
   Enter/Tab and Escape.
 
-Use the model button under the composer to select a specific provider and
+Select the model name under the message box to select a specific provider and
 model, or a saved route. The next message uses that choice in the current
 chat. This does not change the provider default or a saved route, or resend
 an earlier message. A profile with its own model keeps that binding.
 
 Text that you type before a chat session exists stays in the browser tab, and
 goes with the session that you then start. **New chat** keeps the saved draft
-of a session. Only **Discard draft** deletes it.
+of a session. Only **Discard draft** in the `+` menu deletes it. The first
+press asks, and the second press deletes.
 
 Text that the agent writes next to tool calls stays in its history. The
 transcript records it with the role `assistant_progress`, and Chat shows it in
 its place among the tool calls.
 
-Drag the divider above the message box up to make more room for your draft.
-Drag it down to make more room for the conversation. With the divider in
-focus, use the Up and Down arrow keys. Press Enter to reset its height.
+The message box has one row: `+`, the text and the actions. The text area
+starts with one line and grows with the text to six lines. When the agent is
+idle, the action is **Send**. During a run it is **Stop**. When you type
+during a run, **Queue** shows next to it, and the menu arrow of **Queue**
+offers **Steer**.
+
+The small line below the box shows the model name, and at its end the context
+ring with the used share. Select the model name to change the model or the
+route, or to use an external ACP agent. An ACP agent in use shows there in
+place of the model. Select the context to open **Chat details**: the context,
+the compactions, the recorded cost, the usage and the keys.
+
+`compacted N×` next to the context gives the number of compactions in the
+whole session. The details list each one with its time and the token counts
+before and after it. After an undo, the count leaves out the rows that the
+undo took back. An ACP agent does not report its compactions.
 
 ## Create an agent
 
@@ -178,9 +192,8 @@ sent to the configured model provider.
 The chat console uses flat message rows with role accents for user, assistant,
 tool and system. Tool cards show the tool name, success or failure, arguments
 and a bounded output preview. Action cards show a status and expandable JSON.
-The actions of a turn show under its answer. The decode speed indicator is
-a small floating element on the composer, not part of the global header. Before
-any recorded usage it shows `unknown`.
+The actions of a turn show under its answer. The output speed is in **Chat
+details**. Before any recorded usage it shows `unknown`.
 
 ## Subagents
 

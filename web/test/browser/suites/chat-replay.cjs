@@ -48,7 +48,7 @@ module.exports = suite('chat-replay', [
     await F.json('GET /api/board/meta', {project: t.data.projectId, total: 0, cards: {}});
     H.fakeChat(t);
     await chatOpen(t);
-    await t.page.getByRole('button', {name: 'ACP', exact: true}).click();
+    await H.modelPop(t); await t.page.locator('[data-model-pop]').getByText('ACP agent', {exact: true}).first().click();
     await t.page.getByText(/Sign in as an Operator or higher for ACP prompts/).waitFor();
     assert.ok(await t.combo('ACP agent').isDisabled());
   }},
@@ -82,8 +82,10 @@ module.exports = suite('chat-replay', [
     await t.shot(`chat-acp-${t.vpName}.png`);
     const btn = name => page.getByRole('button', {name, exact: true});
     await H.pick(t, 'Chat profile', /Auditor/);
-    await btn('ACP').press('Enter', {timeout: 2000});
+    await page.getByRole('button', {name: /^Model: /}).press('Enter', {timeout: 2000});
+    await page.locator('.c-acp > summary').press('Enter');
     await H.pick(t, 'ACP agent', /external/);
+    assert.match(await page.locator('[data-composer-line]').innerText(), /^ACP: external/, 'the line does not name the agent');
     await btn('Load models').press('Enter');
     const model = page.getByRole('combobox', {name: 'ACP model'});
     await model.fill('Detailed');
@@ -379,14 +381,14 @@ module.exports = suite('chat-replay', [
     await t.shot(`chat-approval-reading-360x${height}.png`);
     // The draft controls stay visible beside the run, and the decision is one tap.
     await composer(t).fill('draft while reading');
-    const saved = t.page.getByText('Draft saved.', {exact: true}); await saved.waitFor({timeout: 3000});
-    // A short phone scrolls the page to the composer (the console keeps a readable transcript); then the toolbar, the
-    // draft status and the Jump control are visible together, clear of the sticky header and the footer.
+    await H.draftSaved(t, 3000);
+    // A short phone scrolls the page to the composer (the console keeps a readable transcript); then the box with its line,
+    // Stop and the Jump control are visible together, clear of the sticky header and the footer.
     await t.page.locator('form.composer').evaluate(f => f.scrollIntoView({block: 'end'}));
     const fit = await t.page.evaluate(() => { const foot = document.querySelector('.foot')?.getBoundingClientRect().top ?? innerHeight, top = document.querySelector('.topbar')?.getBoundingClientRect().bottom ?? 0;
-      return ['[data-composer-toolbar]', '[data-draft-status]', '[data-jump-latest]'].map(s => { const r = document.querySelector(s)?.getBoundingClientRect(); return r ? r.bottom <= foot + 1 && r.top >= top - 1 : false; }); });
+      return ['[data-composer-toolbar]', '[data-stop]', '[data-jump-latest]'].map(s => { const r = document.querySelector(s)?.getBoundingClientRect(); return r ? r.bottom <= foot + 1 && r.top >= top - 1 : false; }); });
     await t.shot(`chat-draft-reading-360x${height}.png`);
-    assert.deepEqual(fit, [true, true, true], 'the composer toolbar, the draft status or Jump to latest is outside the visible page');
+    assert.deepEqual(fit, [true, true, true], 'the composer, Stop or Jump to latest is outside the visible page');
     assert.ok(await conv(t).evaluate(e => e.clientHeight) >= 80, 'the transcript lost its readable minimum');
     await card.locator('[data-deny]').click();
     await card.locator('[data-decision]').waitFor();
@@ -521,8 +523,8 @@ module.exports = suite('chat-replay', [
     await t.shot(`chat-disconnect-approval-${t.vpName}.png`);
     // The run guidance survives the disconnect: Queue and Stop stay reachable, and the follow-up leaves once by injection.
     const queue = t.page.locator('[data-queue]'), stop = t.page.locator('[data-stop]');
-    await queue.waitFor({timeout: 8000}); await stop.waitFor();
-    await composer(t).fill('check the logs after it finishes');
+    await stop.waitFor({timeout: 8000}); assert.equal(await queue.count(), 0, 'Queue shows without a text');
+    await composer(t).fill('check the logs after it finishes'); await queue.waitFor();
     assert.ok(await queue.isEnabled(), 'Queue is disabled while the run is live');
     assert.ok(await stop.isEnabled(), 'Stop is disabled while the run is live');
     await queue.click();

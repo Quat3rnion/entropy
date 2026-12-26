@@ -37,13 +37,13 @@ module.exports = suite('m725', [
     await t.page.mouse.move(5, 5); await pop.waitFor({state: 'hidden'}); assert.equal(await isOpen(b), false);
   }},
   {name: 'm725 click: a click pins the note open, a second click closes it, a press outside closes it', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
-    await t.open({view: 'chat'}); const b = trig(t, 'the composer'); const pop = await popOf(t, b);
+    await chat(t); const b = trig(t, 'the chat model'); const pop = await popOf(t, b);
     await b.click(); await pop.waitFor({state: 'visible'}); assert.equal(await isOpen(b), true);
-    assert.match(await pop.innerText(), /Enter sends/);
+    assert.match(await pop.innerText(), /controller picks (one|the model) itself|route_key|provider_id/);
     await inside(t.page, pop, t.vp); await noOverflow(t); await t.shot(`m725-click-${t.vpName}.png`);
     await b.click(); await pop.waitFor({state: 'hidden'});
     await b.click(); await pop.waitFor({state: 'visible'});
-    await t.page.mouse.click(2, t.vp.height / 2); await pop.waitFor({state: 'hidden'}); assert.equal(await isOpen(b), false);
+    await t.page.locator('[data-chat-route] .eyebrow').click(); await pop.waitFor({state: 'hidden'}); assert.equal(await isOpen(b), false);
   }},
   {name: 'm725 keyboard: Enter and Space open the focused note, Escape closes it and keeps focus on the trigger, Tab away closes it', viewports: ['desktop'], needs: ['project'], fn: async t => {
     await chat(t); const b = trig(t, 'the chat model'); const pop = await popOf(t, b);
@@ -61,7 +61,8 @@ module.exports = suite('m725', [
     try {
       await page.goto(`${BASE}?project=${encodeURIComponent(t.data.projectId)}`); await page.locator('.topbar').waitFor(); await page.waitForLoadState('networkidle').catch(() => {});
       await page.getByRole('navigation', {name: 'Quick navigation'}).getByRole('button', {name: 'More', exact: true}).tap(); await page.waitForTimeout(260); await page.locator('#view-chat').tap(); await page.waitForTimeout(300);
-      const b = page.getByRole('button', {name: 'About the composer', exact: true});
+      await page.getByRole('button', {name: /^Model: /}).tap();
+      const b = page.getByRole('button', {name: 'About the chat model', exact: true});
       await b.waitFor(); await b.scrollIntoViewIfNeeded();
       const pop = page.locator('#' + await b.getAttribute('aria-controls'));
       await b.tap(); await pop.waitFor({state: 'visible'}); await page.waitForTimeout(100);

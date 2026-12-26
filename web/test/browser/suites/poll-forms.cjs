@@ -337,7 +337,7 @@ module.exports = suite('poll-forms', [
     assert.equal(await body.count(), 1, 'the poll closed the message form'); assert.equal(await body.inputValue(), 'A message to the worker');
   }},
   // ---------- composer ----------
-  {...spec, name: 'poll-forms composer: Steer, Queue and Stop stay in view on a short phone during a run', viewports: ['mobile'], fn: async t => {
+  {...spec, name: 'poll-forms composer: Queue, the other ways to send and Stop stay in view on a short phone during a run', viewports: ['mobile'], fn: async t => {
     await t.page.setViewportSize({width: 360, height: 570});
     const s = H.SESS('ses-run', 'Divider review'), rows = Array.from({length: 24}, (_, i) => ({at: s.created_at, role: 'user', text: `Review note ${i}`}));
     const F = fake(t); let queued = [];
@@ -346,11 +346,11 @@ module.exports = suite('poll-forms', [
     await H.chatOpen(t); await H.pick(t, 'Record in session', /Divider review/);
     await t.page.locator('[data-stop]').waitFor({timeout: 5000});
     await H.composer(t).fill('Keep this draft\nand its second line.');
-    await t.page.getByText('Draft saved.', {exact: true}).waitFor(); await t.page.waitForTimeout(200);
+    await H.draftSaved(t); await t.page.waitForTimeout(200);
     const inView = async when => {
       const bad = await t.page.evaluate(() => {
         const foot = document.querySelector('.foot').getBoundingClientRect().top, out = [];
-        for (const name of ['steer', 'queue', 'stop']) {
+        for (const name of ['queue', 'queue-more', 'stop']) {
           const b = document.querySelector(`[data-${name}]`), r = b.getBoundingClientRect(), top = document.elementFromPoint(r.left + r.width / 2, r.bottom - 2);
           if (r.top < 0 || r.bottom > foot + 0.5 || r.left < 0 || r.right > innerWidth || !b.contains(top)) out.push(`${name} ${Math.round(r.top)}..${Math.round(r.bottom)}, footer ${Math.round(foot)}`);
         }
@@ -370,9 +370,10 @@ module.exports = suite('poll-forms', [
     await t.page.locator('[data-queued-id]').waitFor({timeout: 5000}); await t.page.waitForTimeout(200);
     await inView('with a queued message'); await t.shot('poll-composer-360x570-queued.png');
     await H.noOverflow(t);
-    // Tab order: Steer, Queue, Stop.
-    await t.page.locator('[data-steer]').focus(); await t.page.keyboard.press('Tab');
+    // Tab order: the text, Queue, the other ways to send, Stop.
+    await H.composer(t).focus(); await t.page.keyboard.press('Tab');
     assert.ok(await t.page.locator('[data-queue]').evaluate(e => e === document.activeElement)); await t.page.keyboard.press('Tab');
+    assert.ok(await t.page.locator('[data-queue-more]').evaluate(e => e === document.activeElement)); await t.page.keyboard.press('Tab');
     assert.ok(await t.page.locator('[data-stop]').evaluate(e => e === document.activeElement));
     for (const [width, height] of [[360, 800], [1440, 900]]) { await t.page.setViewportSize({width, height}); await t.page.waitForTimeout(200); await inView(`${width}x${height}`); await t.shot(`poll-composer-${width}x${height}.png`); }
   }}

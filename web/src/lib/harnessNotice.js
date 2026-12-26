@@ -14,7 +14,7 @@ export function harnessNotice(value) {
   if (!value || typeof value.id !== 'string' || value.id.length > 128 || !value.id.trim()) return null;
   const {id, kind, before_tokens: before, after_tokens: after, outcome, event} = value;
   if (kind === 'compaction' && tokens(before) && tokens(after)) {
-    return {id, tone: 'info', summary: `Context compacted from ${count.format(before)} to ${count.format(after)} tokens (estimated).`};
+    return {id, kind, before_tokens: before, after_tokens: after, tone: 'info', summary: `Context compacted from ${count.format(before)} to ${count.format(after)} tokens (estimated).`};
   }
   if (kind === 'plugin' && events.has(event) && ['blocked', 'failed'].includes(outcome)) {
     const label = event === 'permission_evaluate' ? 'permission check' : event.replace('_', ' ');

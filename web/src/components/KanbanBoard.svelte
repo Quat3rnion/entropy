@@ -11,6 +11,7 @@
   import PublishBadge from './PublishBadge.svelte';
   import {mergingPublication} from '../lib/publication.js';
   import ContextMeter from './ContextMeter.svelte';
+  import CompactionMark from './CompactionMark.svelte';
   import SpendMark from './SpendMark.svelte';
   import {ui, selectCard, moveCard, cardContextOf, cardSpendingOf} from '../lib/store.svelte.js';
   import {buildColumns, shortId, closesDependency} from '../lib/format.js';
@@ -106,7 +107,7 @@
               ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci, arrow)}>
               <span class="k-title">{card.title} {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}</span>
               <span class="k-meta"><span class="prio" class:hi={card.priority > 0} class:lo={card.priority < 0}>P{card.priority > 0 ? '+' : ''}{card.priority}</span><code class="xs">{shortId(card.id)}</code>
-                <ForgeBadges id={card.id} /><ForgeUnreadBadge count={card.forge_unread} /><StalledMark id={card.id} plain /><ContextMeter compact snap={cardContextOf(card.id)} name="Card context" /><SpendMark row={cardSpendingOf(card.id)} badge />
+                <ForgeBadges id={card.id} /><ForgeUnreadBadge count={card.forge_unread} /><StalledMark id={card.id} plain /><ContextMeter compact snap={cardContextOf(card.id)} name="Card context" /><CompactionMark id={card.id} /><SpendMark row={cardSpendingOf(card.id)} badge />
                 {#if card.auto_dispatch_hold && card.status === 'ready'}<span class="badge warn xs" data-hold-badge title="Automatic dispatch skips this card until you run it.">On hold</span>{/if}
                 {#if openDeps(card)}<span class="badge warn xs" data-blockers title="Waits on: {blockers(card).join(', ')}">Waits on {openDeps(card)}</span>{/if}
                 {#if owner(card) && owner(card) !== 'unclaimed'}<span class="faint xs">{owner(card)}</span>{/if}

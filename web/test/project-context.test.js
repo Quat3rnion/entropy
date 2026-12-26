@@ -19,7 +19,7 @@ const {ui, openProject, closeProject, refreshBoard, refreshInteractions, submit}
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const failure = status => Response.json({error: `failed with ${status}`}, {status});
-const PROJECT_FIELDS = ['board', 'settings', 'cardList', 'forgeLinks', 'sections', 'stalled', 'cardCtx', 'cardSpending', 'interactions'];
+const PROJECT_FIELDS = ['board', 'settings', 'cardList', 'forgeLinks', 'sections', 'stalled', 'cardCtx', 'cardCompactions', 'cardSpending', 'interactions'];
 const ERROR_FIELDS = ['cardsError', 'forgeLinksError', 'sectionsError', 'stalledError', 'cardCtxError', 'interactionsError'];
 
 // Every read for project A waits until the test answers it; reads for other projects answer at once with empty data.

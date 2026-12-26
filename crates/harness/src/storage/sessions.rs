@@ -784,6 +784,82 @@ impl SessionStorage for SurrealStorage {
             .collect())
     }
 
+    fn notices(&self, id: &str) -> Result<Vec<(DateTime<Utc>, String)>, SessionError> {
+        #[derive(Deserialize)]
+        struct Row {
+            at: DateTime<Utc>,
+            text: String,
+        }
+        let rows: Vec<Row> = self
+            .db
+            .read()
+            .value(
+                "SELECT at, text, seq FROM entropy_transcript
+                 WHERE sid=$sid AND role='harness_notice' AND rewind=NULL ORDER BY seq",
+                json!({"sid":id}),
+            )
+            .map_err(SessionError::Io)?;
+        Ok(rows.into_iter().map(|row| (row.at, row.text)).collect())
+    }
+
+    fn card_compactions(
+        &self,
+        project: &str,
+    ) -> Result<BTreeMap<String, CardCompactions>, SessionError> {
+        #[derive(Deserialize)]
+        struct Count {
+            sid: String,
+            n: u64,
+        }
+        let mut rows = self
+            .db
+            .read()
+            .run(
+                "BEGIN;
+                 SELECT sid, count() AS n FROM entropy_transcript
+                 WHERE project=$project AND role='harness_notice' AND rewind=NULL
+                   AND string::contains(text, '\"kind\":\"compaction\"') GROUP BY sid;
+                 SELECT VALUE data FROM entropy_session WHERE data.project=$project;
+                 COMMIT;",
+                json!({"project":project}),
+            )
+            .map_err(SessionError::Io)?;
+        let counts: Vec<Count> = take(&mut rows, 1).map_err(SessionError::Io)?;
+        let sessions: Vec<Session> = take(&mut rows, 2).map_err(SessionError::Io)?;
+        let sessions: HashMap<&str, &Session> = sessions
+            .iter()
+            .map(|session| (session.id.as_str(), session))
+            .collect();
+        let mut runs = HashMap::<(&str, &str), u64>::new();
+        for row in &counts {
+            let Some(mut run) = sessions.get(row.sid.as_str()) else {
+                continue;
+            };
+            let Some(card) = run.card_id.as_deref() else {
+                continue;
+            };
+            while let Some(parent) = run.parent_id.as_deref().and_then(|id| sessions.get(id)) {
+                run = parent;
+            }
+            *runs.entry((card, &run.id)).or_default() += row.n;
+        }
+        let mut out = BTreeMap::<String, CardCompactions>::new();
+        for ((card, run), count) in runs {
+            let entry = out.entry(card.into()).or_default();
+            entry.total += count;
+            entry.runs.push(RunCompactions {
+                session_id: run.into(),
+                started_at: sessions[run].created_at,
+                count,
+            });
+        }
+        for card in out.values_mut() {
+            card.runs
+                .sort_by(|a, b| (a.started_at, &a.session_id).cmp(&(b.started_at, &b.session_id)));
+        }
+        Ok(out)
+    }
+
     #[cfg(target_os = "linux")]
     fn recent_shell_commands(&self, id: &str, terminal: &str) -> Result<Vec<String>, SessionError> {
         let rows: Vec<String> = self.db.read().value(

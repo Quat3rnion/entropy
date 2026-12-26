@@ -70,8 +70,40 @@ export function contextView(raw) {
     pct: Math.round(r * 100), snap: s, aria: `${pre ? 'about ' : ''}${fmtTokens(s.tokens)} of ${fmtTokens(s.window)} tokens, ${pct}`};
 }
 
-/** Detail lines for the popover: [label, value] pairs, text only. */
-export function contextFacts(raw, rel = t => t) {
+/** "3 times", "1 time". */
+export const timesText = n => `${n} ${n === 1 ? 'time' : 'times'}`;
+
+/** "393k to 7k tokens" for one recorded compaction. */
+export const compactionText = c => `${fmtTokens(c.before_tokens)} to ${fmtTokens(c.after_tokens)} tokens`;
+
+const compactionOf = c => c && typeof c.id === 'string' && num(c.before_tokens) !== null && num(c.after_tokens) !== null;
+
+/** The recorded compactions of a session (GET /api/sessions/:id): {total, entries}, or null when the controller did not report them. */
+export function sessionCompactions(session) {
+  const c = session?.compactions;
+  return num(c?.total) === null || !Array.isArray(c.entries) ? null : {total: c.total, entries: c.entries.filter(compactionOf)};
+}
+
+/**
+ * The recorded compactions and those that the open page received since then. A notice keeps its ID in the record, so none counts two times.
+ * Unknown stays null, also when a live notice came: the page does not know how many came before it.
+ */
+export function withLiveCompactions(known, notices) {
+  if (!known) return null;
+  const ids = new Set(known.entries.map(e => e.id)), live = [];
+  for (const n of notices ?? []) if (n?.kind === 'compaction' && compactionOf(n) && !ids.has(n.id)) { ids.add(n.id); live.push({id: n.id, at: null, before_tokens: n.before_tokens, after_tokens: n.after_tokens}); }
+  return live.length ? {total: known.total + live.length, entries: [...known.entries, ...live]} : known;
+}
+
+/** Compactions by card ID (GET /api/projects/:id/context), or null from a controller that does not report them. A card without an entry has none. */
+export function cardCompactions(body) {
+  const map = body?.compactions;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return null;
+  return Object.fromEntries(Object.entries(map).filter(([, c]) => num(c?.total) > 0).map(([id, c]) => [id, {total: c.total, runs: Array.isArray(c.runs) ? c.runs : []}]));
+}
+
+/** Detail lines for the popover: [label, value] pairs, text only. total: the compactions of the whole session (null: unknown); without it the count of the measured run. */
+export function contextFacts(raw, rel = t => t, total) {
   const s = normalize(raw);
   if (!s) return [];
   const r = ratio(s.tokens, s.window);
@@ -80,7 +112,8 @@ export function contextFacts(raw, rel = t => t) {
     ['Tokens', `${s.estimated ? '~' : ''}${s.tokens.toLocaleString('en-US')} (${s.estimated ? 'estimated' : 'reported by the provider'})`],
     ['Window', s.window ? `${s.window.toLocaleString('en-US')} tokens` : "the model's limit is unknown: refresh the models in Control Center, Providers"],
     ['Used', r === null ? 'unknown' : percentText(r)],
-    ['Compaction', s.compactions ? `compacted ${s.compactions} ${s.compactions === 1 ? 'time' : 'times'}` : 'not compacted'],
+    ['Compaction', total === undefined ? (s.compactions ? `compacted ${timesText(s.compactions)} in the latest run` : 'not compacted in the latest run')
+      : total === null ? 'unknown' : total ? `compacted ${timesText(total)}` : 'not compacted'],
     ['Measured', s.live ? 'live, during this answer' : s.recorded_at ? rel(s.recorded_at) : 'time not reported']
   ];
 }

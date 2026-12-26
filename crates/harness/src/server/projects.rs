@@ -130,8 +130,9 @@ impl Api {
                 Ok(projects) => ok(json!(projects)),
                 Err(err) => bad(&err.to_string()),
             },
-            // Latest measured context occupancy for the project chat and cards.
-            // An unmeasured card has no entry.
+            // Latest measured context occupancy for the project chat and cards,
+            // and the recorded compactions of the cards. An unmeasured card
+            // and a card without a compaction have no entry.
             GetProjectsProjectContext => {
                 let project_id = &parts[2];
                 let cards = match self.controller.board.cards(project_id) {
@@ -143,15 +144,17 @@ impl Api {
                 match (
                     usage.context("chat", project_id),
                     usage.contexts("card", &ids),
+                    self.controller.sessions.card_compactions(project_id),
                 ) {
-                    (Ok(chat), Ok(snapshots)) => {
+                    (Ok(chat), Ok(snapshots), Ok(compactions)) => {
                         let cards: serde_json::Map<String, Value> = snapshots
                             .into_iter()
                             .map(|snapshot| (snapshot.scope_id.clone(), json!(snapshot)))
                             .collect();
-                        ok(json!({"chat": chat, "cards": cards}))
+                        ok(json!({"chat": chat, "cards": cards, "compactions": compactions}))
                     }
-                    (Err(err), _) | (_, Err(err)) => bad(&err),
+                    (Err(err), ..) | (_, Err(err), _) => bad(&err),
+                    (.., Err(err)) => bad(&err.to_string()),
                 }
             }
             GetProjectsProjectStalled => {

@@ -7,6 +7,8 @@ Profiles have two optional context features: the turn meter and self-managed con
 3. Select `self_managed` context mode to let the model view, drop, condense, or restore eligible working entries. Expected result: the controller changes the current working projection only.
 4. Review the transcript and run evidence separately. Context edits do not rewrite transcript entries or the event log. Expected result: the saved record remains unchanged.
 
+The panel shows how often the controller compacted a history. Chat shows the number for the session next to the context. A card shows **Compacted N×** on the board when one of its runs was compacted. The overview of the card gives the total and the number for each run. The count of a run includes its subagents. A child card has its own count. The number is unknown if the controller does not report it. An ACP agent keeps its own context and does not report compactions.
+
 The tools `context_view` and `context_edit` operate on one model loop. The controller protects system instructions, inherited history, delegated input, loaded guidance and memory, recent user input, and pending tool exchanges. Self-management does not grant additional tool permissions.
 
 Token counts can be estimates. The controller keeps the latest tool exchange intact and reports an error if protected context cannot fit. Restore uses the original entry from that run; it does not replay a tool or change a checkpoint.

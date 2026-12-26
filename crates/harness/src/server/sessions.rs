@@ -121,7 +121,15 @@ impl Api {
             GetSessionsSession => {
                 let session_id = &parts[2];
                 match self.controller.sessions.get(session_id) {
-                    Ok(Some(session)) => ok(json!(session)),
+                    Ok(Some(session)) => match self.controller.sessions.compactions(session_id) {
+                        Ok(entries) => {
+                            let mut detail = json!(session);
+                            detail["compactions"] =
+                                json!({"total": entries.len(), "entries": entries});
+                            ok(detail)
+                        }
+                        Err(err) => bad(&err.to_string()),
+                    },
                     Ok(None) => not_found(session_id),
                     Err(err) => bad(&err.to_string()),
                 }

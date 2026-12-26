@@ -2,7 +2,8 @@ const {suite, assert} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'm784');
 const {json} = require('./_shared.cjs');
-const {noOverflow, composer} = require('./orchestrator.cjs').helpers;
+const H = require('./orchestrator.cjs').helpers;
+const {noOverflow, composer} = H;
 
 const spend = {known_usd: 8, priced_calls: 1, unpriced_calls: 2};
 const cardRoutes = async (t, extra = {}) => {
@@ -105,7 +106,7 @@ module.exports = suite('m784', [
     await t.open({view: 'chat'});
     const bar = t.page.locator('[data-composer-toolbar]');
     await bar.locator('[data-context-meter]').waitFor();
-    await bar.getByText('at least $8.00, 2 calls unpriced').waitFor();
+    await H.details(t); await bar.getByText('at least $8.00, 2 calls unpriced', {exact: true}).waitFor(); await t.page.keyboard.press('Escape');
     await composer(t).fill('Try to send');
     await bar.getByRole('button', {name: 'Send'}).click();
     await t.page.locator('[data-stream-error]').filter({hasText: 'An operator can raise the limit.'}).waitFor();

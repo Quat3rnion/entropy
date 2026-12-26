@@ -4,7 +4,7 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import EventGroups from './EventGroups.svelte';
   import {untrack} from 'svelte';
-  import {ui, cards, selectCard, cardAction, releaseCard, cardContextOf, cardSpendingOf, isBusy, refreshDetail, refreshDetailFor} from '../lib/store.svelte.js';
+  import {ui, cards, selectCard, cardAction, releaseCard, cardContextOf, cardCompactionsOf, cardSpendingOf, isBusy, refreshDetail, refreshDetailFor} from '../lib/store.svelte.js';
   import {missing} from '../lib/cardDetail.js';
   const cardBusy = $derived(isBusy(`card:${ui.selected}`) || !!ui.moving[ui.selected]);
   import StalledMark from './StalledMark.svelte';
@@ -76,6 +76,9 @@
   const listed = $derived(card ? stallOf(card.id, ui.stalled) : null);
   const stall = $derived(listed?.stopped || card?.status === 'running' ? listed : null);
   const all = $derived(cards());
+  // The compactions of the runs and subagents of this card. Child cards have their own count.
+  const compacted = $derived(cardCompactionsOf(cardId));
+  const childCompactions = $derived(all.reduce((n, c) => n + (c.parent_id === cardId ? cardCompactionsOf(c.id)?.total ?? 0 : 0), 0));
   const checks = $derived(d?.checks ? d.checks.map(c => ({...c, state: checkState(c)})) : null);
   const failed = $derived(checks?.filter(c => c.state === 'failed').length ?? 0);
   // Keep the original destination ids in the store: links from other views select a leaf directly.
@@ -206,6 +209,12 @@
             {#if card.labels?.length}<dt>Labels</dt><dd>{card.labels.join(', ')}</dd>{/if}
             <dt>Created</dt><dd><time datetime={card.created_at} title={clock(card.created_at)}>{relTime(card.created_at)}</time></dd>
             <dt>Context</dt><dd data-card-context><span class="cluster">{#if ui.cardCtxError && !ui.cardCtx}<span class="bad-t" role="alert">Could not be read: {ui.cardCtxError}</span>{:else if ui.cardCtx === null}<span class="faint">loading...</span>{:else}<ContextMeter snap={cardContextOf(card.id)} empty="text" name="Card context" />{/if}<SpendMark row={cardSpendingOf(card.id)} badge /></span></dd>
+            <dt>Compactions</dt><dd data-card-compactions>{#if !compacted && ui.cardCtx === null && !ui.cardCtxError}<span class="faint">loading...</span>
+              {:else if !compacted}<span class="faint">unknown</span>
+              {:else if !compacted.total}<span class="faint">none recorded</span>
+              {:else}{compacted.total} in {compacted.runs.length === 1 ? 'one run' : `${compacted.runs.length} runs`}
+                <ul class="plain small" aria-label="Compactions for each run">{#each compacted.runs as r (r.session_id)}<li data-run-compactions={r.session_id}>Run of <time datetime={r.started_at}>{clock(r.started_at)}</time> <code class="faint" title={r.session_id}>{shortId(r.session_id)}</code>: {r.count}×</li>{/each}</ul>{/if}
+              {#if childCompactions}<span class="block small" data-child-compactions>Child cards: {childCompactions}×</span>{/if}</dd>
           </dl>
           {#key card.id}
             <details class="disclosure">

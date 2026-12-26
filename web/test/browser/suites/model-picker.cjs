@@ -9,7 +9,7 @@ const MAX = 'gpt-5.6-codex-max', LOCAL = 'huggingface-co/unsloth/Qwen3-Coder-Nex
 const row = (id, name, model, models) => ({id, name, kind: 'hosted', enabled: true, protocol: 'openai', endpoint: 'https://c.example/v1', auth: {type: 'none'}, model, models, context_windows: {[model]: 272000}});
 const PROVIDERS = [row('prv-sub', 'Codex (ChatGPT subscription)', MAX, [MAX]), row('prv-api', 'Codex (API key)', MAX, [MAX]), row('prv-local', 'Workstation llama.cpp', LOCAL, [LOCAL])];
 const NAMES = Object.fromEntries(PROVIDERS.map(p => [p.id, p.name]));
-const SIZES = [[1440, 900], [1024, 768], [528, 950], [360, 800]];
+const SIZES = [[1440, 900], [1024, 768], [528, 950], [390, 844], [360, 800]];
 const spec = {viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true};
 
 async function open(t, [width, height], id, running = true) {
@@ -48,7 +48,8 @@ module.exports = suite('model-picker', [
     else if (m.cut) { const q = await seen(t, p.name); assert.ok(!q?.visible, 'the provider takes room while the model name is cut'); }
     for (const v of [await btn.getAttribute('aria-label'), await btn.getAttribute('title')]) { assert.ok(v.includes(p.model) && v.includes(p.name), 'the complete name is missing: ' + v); }
     assert.ok((await btn.getAttribute('aria-label')).includes(`${p.name} \u00b7 ${p.model}`));
-    const g = await t.page.evaluate(() => { const bar = document.querySelector('[data-composer-toolbar]').getBoundingClientRect(); return {over: document.documentElement.scrollWidth - innerWidth, out: [...document.querySelectorAll('[data-composer-toolbar] button')].filter(b => b.offsetParent && (b.getBoundingClientRect().right > bar.right + 0.5 || b.getBoundingClientRect().left < bar.left - 0.5)).map(b => b.textContent)}; });
+    assert.equal(await t.page.locator('[data-composer-line] .cpop-btn').first().evaluate(b => b.getAttribute('aria-label').startsWith('Model: ')), true, 'the model is not at the start of the line');
+    const g = await t.page.evaluate(() => { const bar = document.querySelector('[data-composer-line]').getBoundingClientRect(); return {over: document.documentElement.scrollWidth - innerWidth, out: [...document.querySelectorAll('[data-composer-toolbar] button')].filter(b => b.offsetParent && (b.getBoundingClientRect().right > bar.right + 0.5 || b.getBoundingClientRect().left < bar.left - 0.5)).map(b => b.textContent)}; });
     assert.ok(g.over <= 0, 'the page overflows'); assert.deepEqual(g.out, []);
   }}))),
   {...spec, name: 'model-picker 1440px: two providers with the same model stay apart in the closed picker and in the open list at every width', fn: async t => {

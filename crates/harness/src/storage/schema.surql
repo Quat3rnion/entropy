@@ -45,6 +45,7 @@ DEFINE INDEX IF NOT EXISTS by_card ON entropy_session FIELDS data.card_id;
 DEFINE TABLE IF NOT EXISTS entropy_transcript SCHEMALESS;
 DEFINE INDEX IF NOT EXISTS by_session ON entropy_transcript FIELDS sid, seq;
 DEFINE INDEX IF NOT EXISTS by_project ON entropy_transcript FIELDS project;
+DEFINE INDEX IF NOT EXISTS by_project_role ON entropy_transcript FIELDS project, role;
 DEFINE TABLE IF NOT EXISTS entropy_session_card SCHEMALESS;
 DEFINE INDEX IF NOT EXISTS by_card ON entropy_session_card FIELDS data.card;
 DEFINE TABLE IF NOT EXISTS entropy_session_instructions SCHEMALESS;

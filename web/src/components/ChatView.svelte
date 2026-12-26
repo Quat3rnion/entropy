@@ -19,13 +19,11 @@
   import Readiness from './Readiness.svelte';
   import ChatRouteSwitch from './ChatRouteSwitch.svelte';
   import ChatPop from './ChatPop.svelte';
-  import ChatUsage from './ChatUsage.svelte';
+  import ChatDetails from './ChatDetails.svelte';
   import JobStrip from './JobStrip.svelte';
-  import ConfirmButton from './ConfirmButton.svelte';
   import {phone} from '../lib/phone.svelte.js';
   import Dialog from './Dialog.svelte';
-  import ContextMeter from './ContextMeter.svelte';
-  import {meterSpendingPath, spendDetail} from '../lib/spending.js';
+  import {meterSpendingPath} from '../lib/spending.js';
   import InfoNote from './InfoNote.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import AnswerText from './AnswerText.svelte';
@@ -50,7 +48,7 @@
   import {targetLabel as profileModelLabel} from '../lib/phaseModels.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
   import {chatModelOptions, chatModelFields, modelInfo, chatRouteInEffect} from '../lib/routing.js';
-  import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
+  import {chatContextPath, fromEvent, normalize, sessionCompactions, withLiveCompactions, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
   import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText, streamOutcome, answerText, hasNewerInput, unrecordedReply, withoutLiveTurn, unansweredRows} from '../lib/chatstream.js';
@@ -202,7 +200,7 @@
       : !canChoose || !acpOptions.some(a => a.value === registration)) ||
     !!activeProfile?.archived || (!!profileId && profileId !== 'general' && !activeProfile));
   $effect(() => {
-    if (!acpOpen || sid || registry || acpNeed) return;
+    if (!(acpOpen && modelOpen) || sid || registry || acpNeed) return;
     let current = true;
     registryError = '';
     api('/acp/agents').then(rows => { if (current) registry = rows; })
@@ -269,7 +267,7 @@
     if (session) body.session_id = session;
     else if (draftProfile) body.profile_id = draftProfile;
     if (modelId) body.model_id = modelId;
-    sending = true; acpError = ''; acpOpen = false;
+    sending = true; acpError = ''; acpOpen = modelOpen = false;
     try {
       const reply = await post(acpPath, body);
       const id = reply?.session_id;
@@ -324,6 +322,19 @@
     try { const r = await api(path); if (k === key) ctx = r; } catch (e) { if (k === key) ctxErr = e.message; }
   }
   $effect(() => { key; untrack(loadContext); });
+  // The compactions of the whole session, from its record. The context event counts only the current run, so a notice of a running turn is added
+  // by its ID until the record has it. A rewind takes rows out of the transcript, so the record is read again when its notices change.
+  let recordedCompactions = $state(null);
+  const noticeRows = $derived((history ?? []).filter(e => e.role === 'harness_notice' && !e.reverted).map(e => e.index ?? e.at).join());
+  $effect(() => {
+    const id = eff; noticeRows; streaming;
+    if (!id) { recordedCompactions = {id, total: 0, entries: []}; return; }
+    let current = true;
+    if (untrack(() => recordedCompactions?.id) !== id) recordedCompactions = null;
+    api(`/sessions/${enc(id)}`).then(r => { const c = sessionCompactions(r); if (current) recordedCompactions = c && {id, ...c}; }).catch(() => { if (current) recordedCompactions = null; });
+    return () => { current = false; };
+  });
+  const compactions = $derived(withLiveCompactions(recordedCompactions, turns.flatMap(t => (t.parts ?? []).filter(p => p.kind === 'harness_notice').map(p => p.notice))));
 
   function selectSession(id) {
     if (detached) { recovering = ''; recoveryError = ''; partial = ''; stopping = false; }
@@ -770,7 +781,7 @@
   // the rest. An open Profile panel keeps the full header, because the keyboard that it opens must not close it.
   const slim = $derived(phone.narrow && !mini && !!ui.zen);
   const slimHead = $derived(slim || (phone.low && !mini && !profileOpen));
-  let headEl = $state(), moreOpen = $state(false), chatSpend = $state(null);
+  let headEl = $state(), moreOpen = $state(false);
   // The header changes under the focused switch: keep the focus on its equal in the new header.
   $effect.pre(() => {
     const now = slimHead;
@@ -782,8 +793,6 @@
 </script>
 
 <style>
-  .console :global([data-acp-pop]) { max-height: 58dvh; overflow: auto; }
-  .console :global(.c-bar-l .acp-label) { max-width: 100%; }
   [data-reverted] > .msg { opacity: .65; }
   /* A status badge in a message body keeps its own width (the body is a grid). */
   /* :global keeps the Comfy markup free of scope classes (the m737 snapshot compares it). */
@@ -818,7 +827,7 @@
   .console.slim .run-note { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   @media (max-width: 760px) and (max-height: 600px) { .run-note { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } }
   .console :global(.m-foot) { display: flex; justify-content: flex-end; margin-top: var(--s-2); }
-  /* 2.10: Jump to latest is part of the composer's divider row, never a float over the transcript. On a phone the
+  /* 2.10: Jump to latest has a row of its own over the message box, never a float over the transcript. On a phone the
      button reads "Latest" (its name stays "Jump to latest") and unseen output is an accent dot with a spoken status. */
   .jump-row { display: flex; flex: none; justify-content: center; padding: var(--s-1) var(--s-3); border-top: 1px solid var(--line-soft); background: var(--surface); }
   .jump { display: inline-flex; align-items: center; gap: var(--s-2); min-width: 0; }
@@ -847,29 +856,17 @@
 {/if}
 
 {#snippet picker()}
-  {#if acp || canChoose}
-    <ChatPop label="ACP target" bind:open={acpOpen} data-acp-pop>
-      {#snippet button()}<span class="truncate cpop-v acp-label">{acp ? `ACP: ${acpAgent}${modelId ? ` / ${modelId}` : ''}` : 'ACP'}</span>{/snippet}
-      {#if !sid}
-        <Combo label="ACP agent" options={acpOptions} loading={!registry && !registryError && !acpNeed} error={registryError}
-          empty="No ACP agents registered." placeholder="Search registered agents" value={registration}
-          disabled={!!acpNeed || !canChoose} onchange={value => { registration = value; acpError = ''; }} />
-        {#if acp}<button type="button" class="btn small" disabled={!canChoose} onclick={() => { registration = modelId = acpError = ''; blocked = acpOpen = false; }}>Use regular Chat</button>{/if}
-      {:else}<b class="wrap-any">ACP: {acpAgent}</b>{/if}
-      <RoleNeed need={acpNeed} role="operator" what="ACP prompts" />
-      {#if acp && (!sid || continuation === 'ready')}
-        <AcpModelPicker project={ui.project} agent={acpAgent} profile={profileId} sessionId={sid}
-          disabled={acpUnavailable || sending} bind:modelId bind:blocked />
-      {/if}
-    </ChatPop>
-  {/if}
-  {#if acp}
-    <span class="hint xs">Text only. No attachments.</span>
-  {:else if activeProfile?.model}
-    <span class="badge plain" data-profile-model>{profileModelLabel(activeProfile.model)}</span>
-  {:else}
-  <ChatPop label="Model and route" bind:open={modelOpen} btnLabel="Model: {targetLabel}. Change model or route" title={targetTitle} data-model-pop>
-    {#snippet button()}{#if target.model}<span class="cpop-v pick" style:--cl-model={target.model.length} data-picker-label><span class="pick-m truncate" data-picker-model>{target.model}</span>{' '}<span class="pick-p truncate" data-picker-provider>{`\u00b7 ${target.via === 'default' ? 'Auto' : target.provider}`}</span></span>{:else}<span class="truncate cpop-v" data-picker-label>{targetLabel}</span>{/if}{/snippet}
+  <!-- One picker for what answers: a model, a route, or an external ACP agent. An ACP agent in use shows here in place of the model. -->
+  <ChatPop label={acp ? 'ACP target' : 'Model and route'} bind:open={modelOpen} btnLabel={acp ? `ACP agent: ${acpAgent}${modelId ? ` / ${modelId}` : ''}. Details` : activeProfile?.model ? `Model: ${profileModelLabel(activeProfile.model)}, set by the profile. Details` : `Model: ${targetLabel}. Change model or route`}
+    title={acp ? `ACP: ${acpAgent}${modelId ? ` / ${modelId}` : ''}` : activeProfile?.model ? `Set by the profile ${activeProfile.name}` : targetTitle} data-model-pop data-acp-pop={acp || undefined}>
+    {#snippet button()}
+      {#if acp}<span class="truncate cpop-v acp-label">ACP: {acpAgent}{modelId ? ` / ${modelId}` : ''}</span>
+      {:else if activeProfile?.model}<span class="truncate cpop-v" data-profile-model>{profileModelLabel(activeProfile.model)}</span>
+      {:else if target.model}<span class="cpop-v pick" data-picker-label><span class="pick-m truncate" data-picker-model>{target.model}</span>{' '}<span class="pick-p truncate" data-picker-provider>{`\u00b7 ${target.via === 'default' ? 'Auto' : target.provider}`}</span></span>
+      {:else}<span class="truncate cpop-v" data-picker-label>{targetLabel}</span>{/if}
+    {/snippet}
+    {#if !acp && activeProfile?.model}<p class="hint xs">The profile {activeProfile.name} sets the model of this chat. Change it in Control Center, Profiles.</p>
+    {:else if !acp}
     <div class="cp-sec">
       <span class="c-lab"><span class="eyebrow">Model</span><InfoNote topic="the chat model" data-model-note>{#if modelSel.startsWith('model:')}The next message uses this provider and model, with no fallback. The saved route and provider default stay unchanged.{:else if modelSel.startsWith('route:')}Sent as route_key: the controller uses the first usable target of this route. When none is usable, it tries the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model.{:else if modelSel}Sent as provider_id: this provider answers directly, with no fallback. If it is disabled or has no credentials, the controller answers with an error.{:else}Auto: the controller picks the model itself (the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model). With none of these it answers with an error.{/if}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</InfoNote>
         {#if target.via !== 'default'}<span class="faint xs" data-model-window>{windowText(target.window)}</span>{/if}</span>
@@ -877,8 +874,24 @@
         empty="No route or chat model is available to select. Auto stays on: the controller picks the model." placeholder="Auto: the controller picks the model" /></div>
     </div>
     <ChatRouteSwitch {routes} {providers} error={routesErr} absent={noRoutes} onsaved={reloadRoutes} />
+    {/if}
+    {#if acp || canChoose}
+      <details class="disclosure flat c-acp" bind:open={() => acp || acpOpen, v => (acpOpen = v)}><summary>ACP agent</summary><div class="dbody">
+        {#if !sid}
+          <Combo label="ACP agent" options={acpOptions} loading={!registry && !registryError && !acpNeed} error={registryError}
+            empty="No ACP agents registered." placeholder="Search registered agents" value={registration}
+            disabled={!!acpNeed || !canChoose} onchange={value => { registration = value; acpError = ''; }} />
+          {#if acp}<button type="button" class="btn small" disabled={!canChoose} onclick={() => { registration = modelId = acpError = ''; blocked = acpOpen = modelOpen = false; }}>Use regular Chat</button>{/if}
+        {:else}<b class="wrap-any">ACP: {acpAgent}</b>{/if}
+        <RoleNeed need={acpNeed} role="operator" what="ACP prompts" />
+        {#if acp && (!sid || continuation === 'ready')}
+          <AcpModelPicker project={ui.project} agent={acpAgent} profile={profileId} sessionId={sid}
+            disabled={acpUnavailable || sending} bind:modelId bind:blocked />
+        {/if}
+        <p class="hint xs">{acp ? 'Text only. No attachments.' : 'An external agent answers in place of a model. Text only, no attachments.'}</p>
+      </div></details>
+    {/if}
   </ChatPop>
-  {/if}
 {/snippet}
 {#snippet part(t, p, i, oninspect)}
   {#if p.kind === 'thinking'}
@@ -970,8 +983,8 @@
   <button class="btn small" onclick={() => goTo('settings:profiles')}>Manage profiles</button>
 {/snippet}
 {#snippet meter()}
-  {#if ctxErr}<span class="cm cm-err xs" data-context-error title={ctxErr}><span class="truncate">Context: {ctxErr}</span></span>
-  {:else}<ContextMeter snap={ctx} name="Chat context" spendingPath={meterSpendingPath(ui.project, eff)} onspend={row => (chatSpend = row)} />{/if}
+  <ChatDetails snap={ctx} error={ctxErr} {compactions} spendingPath={acp ? '' : meterSpendingPath(ui.project, eff)} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} {acp}
+    specialist={specialist ? activeProfile.name : ''} {catalogLine} />
 {/snippet}
 
 {#if !ui.project}
@@ -979,7 +992,7 @@
 {:else}
 <div class="stack chat-page">
   <section class="panel console" class:slim aria-labelledby="ch-h" data-chat-console>
-    <!-- M7.27: one compact header row: title, project, session switcher, run state. The model and route live in the composer toolbar. -->
+    <!-- M7.27: one compact header row: title, project, session switcher, run state. The model and route live in the line under the message box. -->
     <header class="c-head" class:slim={slimHead} bind:this={headEl}>
       <h2 id="ch-h" class:sr={slimHead}>Chat</h2>
       {#if !slimHead}<span class="c-proj" data-context="project"><span class="truncate">{projectLabel(ui.project)}</span> <code class="faint">{shortId(ui.project)}</code></span>{/if}
@@ -1003,8 +1016,6 @@
         <ChatPop label="Chat options" bind:open={moreOpen} side="down" align="end" fieldFirst={false} btnLabel="Chat options{hasProfiles ? `. Profile: ${activeProfile?.name ?? 'unavailable'}` : ''}" title="Chat options" data-more-pop>
           {#snippet button()}<svg data-more-btn width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3" cy="8" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="13" cy="8" r="1.5"/></svg>{/snippet}
           <div class="cluster">{@render modes()}</div>
-          {#if slim && promptDraft && text && !need('DELETE', '/sessions/id/draft')}<div><ConfirmButton label="Discard draft" confirmLabel="Confirm discard" small disabled={sending} onconfirm={() => composer?.discardDraft()} /></div>{/if}
-          {#if slim}<ChatUsage {usage} {usageErr} usageScope={sid ? 'session' : 'all'} />{/if}
           <JobStrip />
           {#if hasProfiles}{@render profilePicker()}{/if}
         </ChatPop>
@@ -1111,7 +1122,7 @@
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="warn" data-model-state="busy"><span class="shape" aria-hidden="true"></span>busy</span>
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
                 <div class="m-body"><p class="note warn" role="alert" data-chat-model-error data-chat-busy><b>Model busy.</b> {redactText(t.modelError)}</p>
-                  <p class="hint xs">The provider is at its concurrency cap, so the controller did not start this request. Send the message again when a request finishes, choose another model with the model button under the message box, or change the cap in Control Center, Providers.</p>
+                  <p class="hint xs">The provider is at its concurrency cap, so the controller did not start this request. Send the message again when a request finishes, choose another model with the model name under the message box, or change the cap in Control Center, Providers.</p>
                   <div class="cluster" data-model-help><button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div></div>
               </div>
             {:else if t.modelError && noModelParts}
@@ -1121,7 +1132,7 @@
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="bad" data-model-state="error"><span class="shape" aria-hidden="true"></span>no reply</span>
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
                 <div class="m-body"><p class="note bad" role="alert" data-chat-model-error><b>No model answered.</b> {redactText(t.modelError)}</p>
-                  <p class="hint xs">The controller made no reply, so none is shown. {#if modelOpts.length}Choose another model or route with the model button under the message box, or check Providers and Model routes in Control Center.{:else if noProvider}Add a model provider in Control Center, then send the message again.{:else}No model or route is available to select. Check Providers and Model routes in Control Center.{/if}</p>
+                  <p class="hint xs">The controller made no reply, so none is shown. {#if modelOpts.length}Choose another model or route with the model name under the message box, or check Providers and Model routes in Control Center.{:else if noProvider}Add a model provider in Control Center, then send the message again.{:else}No model or route is available to select. Check Providers and Model routes in Control Center.{/if}</p>
                   <div class="cluster" data-model-help>{#if noProvider}<button class="btn small primary" onclick={() => goTo('settings:providers')}>Add a model provider</button>{:else}<button class="btn small" onclick={() => goTo('settings:agents')}>Open Control Center, Agents</button>
                     <button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button>{/if}</div>
                   {#if t.text.trim() && t.text.trim() !== t.modelError.trim()}<details class="disclosure"><summary>Text the controller sent with the error</summary><div class="dbody"><pre aria-label="Controller text">{redactText(t.text)}</pre></div></details>{/if}</div>
@@ -1219,8 +1230,7 @@
         </li>
       {/each}
     </ol>
-    <!-- 2.10: Jump to latest never floats over the transcript. It sits in the composer's divider row (no extra height on a
-         short phone); a read-only transcript without a composer gives it a row of its own. -->
+    <!-- 2.10: Jump to latest never floats over the transcript. It has a row over the message box, or one under a read-only transcript. -->
     {#if !follow && reviewerSession}<div class="jump-row">{@render jump()}</div>{/if}
     </div>
 
@@ -1238,8 +1248,8 @@
     {#if injectErr}<p class="note bad slim" role="alert" data-inject-error>{injectErr}</p>{/if}
     {#if mini && !reviewerSession}<MiniContext bind:this={miniContext} />{/if}
     {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
-    {:else}<ChatComposer bind:this={composer} draft={promptDraft} {unrecorded} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (reading && streamKey !== key)} streaming={detached || (reading && streamKey === key)} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} jump={follow ? null : jump} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
-      {acp} {mini} {slim} costNote={spendDetail(chatSpend?.spend)} sendDisabled={checking || (acp && (blocked || acpUnavailable))} onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
+    {:else}<ChatComposer bind:this={composer} draft={promptDraft} {unrecorded} bind:text sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (reading && streamKey !== key)} streaming={detached || (reading && streamKey === key)} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} jump={follow ? null : jump} onsend={send} onslash={specialist ? undefined : loadCommands}
+      {acp} {mini} sendDisabled={checking || (acp && (blocked || acpUnavailable))} onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {picker} {meter} />
     {/if}
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>
       <p>The transcript stays. The next turn uses the selected profile’s memory, skills and secret grants.</p>

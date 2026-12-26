@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {chatModelOptions} from '../src/lib/routing.js';
-import {fmtTokens, ratio, percentText, toneOf, contextView, contextFacts, normalize, chatContextPath, fromEvent, cardContexts, windowOf, windowText, pickerTarget, pickerText, activeSkills, dropSkill} from '../src/lib/context.js';
+import {fmtTokens, ratio, percentText, toneOf, contextView, contextFacts, normalize, chatContextPath, fromEvent, cardContexts, sessionCompactions, withLiveCompactions, cardCompactions, compactionText, windowOf, windowText, pickerTarget, pickerText, activeSkills, dropSkill} from '../src/lib/context.js';
+import {harnessNotice} from '../src/lib/harnessNotice.js';
 
 const SNAP = {scope: 'chat', scope_id: 'prj-1', model: 'halogen-v2-abliterated', tokens: 4248, window: 262144, estimated: false, compactions: 0, recorded_at: '2026-12-01T23:49:47Z'};
 
@@ -60,9 +61,9 @@ test('contextView: no snapshot is not measured', () => {
 test('contextFacts lists model, tokens, window, percent, compactions and time', () => {
   const f = Object.fromEntries(contextFacts({...SNAP, compactions: 2}, () => '3m ago'));
   assert.equal(f.Model, 'halogen-v2-abliterated'); assert.equal(f.Tokens, '4,248 (reported by the provider)'); assert.equal(f.Window, '262,144 tokens');
-  assert.equal(f.Used, '2%'); assert.equal(f.Compaction, 'compacted 2 times'); assert.equal(f.Measured, '3m ago');
+  assert.equal(f.Used, '2%'); assert.equal(f.Compaction, 'compacted 2 times in the latest run'); assert.equal(f.Measured, '3m ago');
   const u = Object.fromEntries(contextFacts({...SNAP, window: null, estimated: true, compactions: 1, recorded_at: null}));
-  assert.match(u.Window, /limit is unknown: refresh the models/); assert.equal(u.Used, 'unknown'); assert.equal(u.Tokens, '~4,248 (estimated)'); assert.equal(u.Compaction, 'compacted 1 time'); assert.equal(u.Measured, 'time not reported');
+  assert.match(u.Window, /limit is unknown: refresh the models/); assert.equal(u.Used, 'unknown'); assert.equal(u.Tokens, '~4,248 (estimated)'); assert.equal(u.Compaction, 'compacted 1 time in the latest run'); assert.equal(u.Measured, 'time not reported');
   assert.deepEqual(contextFacts(null), []);
 });
 
@@ -118,4 +119,28 @@ test('the quick picker shows the selected provider, discovered model and its own
   const choice = pickerTarget(value, [], providers, null);
   assert.equal(pickerText(choice), 'Local · owner/small:1');
   assert.equal(choice.window, 8000);
+});
+
+test('contextFacts takes the count of the whole session when the page knows it, and says unknown when it does not', () => {
+  const fact = total => Object.fromEntries(contextFacts({...SNAP, compactions: 2}, t => t, total)).Compaction;
+  assert.equal(fact(5), 'compacted 5 times'); assert.equal(fact(1), 'compacted 1 time'); assert.equal(fact(0), 'not compacted'); assert.equal(fact(null), 'unknown');
+});
+
+test('compactions: the record and the live notices make one total, and a notice in both counts one time', () => {
+  const at = '2026-12-25T10:00:00Z', row = (id, before) => ({id, at, before_tokens: before, after_tokens: 7000});
+  const known = sessionCompactions({id: 'ses-1', compactions: {total: 2, entries: [row('a', 393000), row('b', 120000)]}});
+  assert.equal(known.total, 2); assert.equal(compactionText(known.entries[0]), '393k to 7k tokens');
+  const live = harnessNotice({id: 'c', kind: 'compaction', before_tokens: 80000, after_tokens: 6500}), seen = harnessNotice({id: 'b', kind: 'compaction', before_tokens: 120000, after_tokens: 7000});
+  const plugin = harnessNotice({id: 'p', kind: 'plugin', event: 'tool_call', outcome: 'blocked'});
+  const sum = withLiveCompactions(known, [seen, live, live, plugin, null]);
+  assert.equal(sum.total, 3); assert.deepEqual(sum.entries.map(e => e.id), ['a', 'b', 'c']); assert.equal(sum.entries[2].at, null);
+  assert.equal(withLiveCompactions(sessionCompactions({compactions: {total: 3, entries: [...known.entries, row('c', 80000)]}}), [live]).total, 3, 'the reload counts it again');
+});
+
+test('compactions: a controller that does not report them gives unknown, never 0', () => {
+  for (const s of [null, {}, {compactions: null}, {compactions: {total: '2', entries: []}}, {compactions: {total: 2}}]) assert.equal(sessionCompactions(s), null);
+  assert.equal(withLiveCompactions(null, [harnessNotice({id: 'c', kind: 'compaction', before_tokens: 2, after_tokens: 1})]), null);
+  assert.equal(cardCompactions({chat: null, cards: {}}), null);
+  const runs = [{session_id: 'ses-1', started_at: '2026-12-25T10:00:00Z', count: 2}];
+  assert.deepEqual(cardCompactions({cards: {}, compactions: {a: {total: 2, runs}, b: {total: 0, runs: []}}}), {a: {total: 2, runs}});
 });

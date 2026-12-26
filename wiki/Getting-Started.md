@@ -55,6 +55,18 @@ attempt is also wrong, the panel shows the error and the source for that attempt
 or when a spending limit is reached. If the request for a correction fails, the turn ends with the first reply and the panel shows
 the error and the source.
 
+## Write a message
+
+The message box has one row: **+**, the text and the actions. The text area grows with your text.
+
+1. Select **+** to attach a file, to refer to a file or a card, or to discard the draft.
+2. Select **Send**, or press Enter. During a run, **Stop** shows in its place.
+3. To send during a run, type your message and select **Queue**. The run continues, and the agent gets the message after it. To interrupt the run with your message, open the menu next to **Queue** and select **Steer**.
+4. Select the model name below the box to change the model or the route, or to use an ACP agent.
+5. Select the context at the end of that line to open **Chat details**. The panel shows the context, the compactions, the cost, the usage and the keys.
+
+When the controller compacts the history of a session, the line shows **compacted N×**. The number is for the whole session. The panel lists the time and the token counts of each compaction.
+
 ## Return to a chat
 
 When you return to Chat or reload the panel, it opens the last recorded chat you viewed in that project. This includes completed chats. Opening the transcript does not restart the run.

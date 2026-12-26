@@ -7,7 +7,7 @@ import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard, projectSetupErro
 import {moveRefusalText, moveTarget} from './boardText.js';
 import {attemptsPayload, autoRunView, DEFAULT_ATTEMPTS} from './autorun.js';
 import {readinessTarget} from './catalog.js';
-import {cardContexts} from './context.js';
+import {cardContexts, cardCompactions} from './context.js';
 import * as themes from './themes.js';
 import {doneWatcher} from './celebrate.js';
 import {metaCards} from './boardMeta.js';
@@ -53,7 +53,7 @@ export const ui = $state({
   sections: null, sectionsError: '', moving: {}, workflowTarget: '', chat: {}, chatHistory: {}, chatModel: {},
   cardList: null, cardsError: '', forgeLinks: null, forgeLinksError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
-  stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '', transcriptRev: 0, convoFocus: null,
+  stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '', cardCompactions: null, transcriptRev: 0, convoFocus: null,
   cardSpending: null,
   interactions: null, interactionsError: '', interactionsAbsent: false, interactionsRev: 0, chatOpenSession: '',
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
@@ -235,13 +235,15 @@ export async function refreshStalled() {
 // Context occupancy of the project's cards (M7.27): one read per board refresh, never one per card. Cards never measured are absent.
 export async function refreshCardContext() {
   const project = ui.project, live = liveProject();
-  if (!project) { ui.cardCtx = null; ui.cardCtxError = ''; return; }
+  if (!project) { ui.cardCtx = ui.cardCompactions = null; ui.cardCtxError = ''; return; }
   try {
     const r = await api(`/projects/${enc(project)}/context`);
-    if (live()) { ui.cardCtx = cardContexts(r); ui.cardCtxError = ''; }
+    if (live()) { ui.cardCtx = cardContexts(r); ui.cardCompactions = cardCompactions(r); ui.cardCtxError = ''; }
   } catch (e) { if (live()) ui.cardCtxError = e.message; }
 }
 export const cardContextOf = id => ui.cardCtx?.[id] ?? null;
+/** The recorded compactions of a card: {total, runs}, or null when they are not known. */
+export const cardCompactionsOf = id => (ui.cardCompactions ? ui.cardCompactions[id] ?? {total: 0, runs: []} : null);
 export const cardSpendingOf = id => ui.cardSpending?.[id] ?? null;
 
 async function refreshCardSpending(project, token) {
@@ -410,7 +412,7 @@ function clearProjectContext() {
   boardToken++; interactionsToken++;
   ui.board = null; ui.settings = null; resetMeta(); ui.boardErrors = []; ui.loadedAt = 0;
   ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = '';
-  ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = ''; ui.cardSpending = null;
+  ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = ui.cardCompactions = null; ui.cardCtxError = ''; ui.cardSpending = null;
   ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false; ui.lastTick = null;
   selectCard(''); resetSessions();
   ui.notice = ui.failure = '';

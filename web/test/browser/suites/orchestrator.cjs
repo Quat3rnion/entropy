@@ -168,7 +168,7 @@ const PEND = [
 const HELP = ['/goal: Set a persistent goal: /goal <text>', '/plan: Request a plan: /plan <text>', '/stop: Request a stop', '/status: Show session status', '/skills: List available skills', '/help: List slash commands'].join('\n');
 const SESS = (id, goal, status = 'running') => ({id, agent: 'orchestrator', project: 'P', profile_id: 'general', goal, status, created_at: at, updated_at: at});
 const TOOLS = ['agent_message', 'ask_operator', 'bash_like', 'glob', 'grep', 'read', 'tests'];
-function fakeChat(t, {sessions = [], transcript = {}, skills = [], respond = {}, chatError = '', skillsStatus = 200, tools = TOOLS, toolsStatus = 200, usage = null} = {}) {
+function fakeChat(t, {sessions = [], transcript = {}, skills = [], respond = {}, chatError = '', skillsStatus = 200, tools = TOOLS, toolsStatus = 200, usage = null, compactions = {}} = {}) {
   const st = {calls: [], gets: []};
   const P = t.data.projectId;
   const drafts = new Map();
@@ -205,6 +205,8 @@ function fakeChat(t, {sessions = [], transcript = {}, skills = [], respond = {},
     return r.fulfill({status: 200, contentType: 'text/event-stream', body: `event: done\ndata: ${JSON.stringify(o.body)}\n\n`});
   });
   fake(t.page).route(['GET /api/sessions'], r => r.request().method() === 'GET' ? json(r, sessions.map(s => ({...s, project: P}))) : r.continue());
+  // compactions: session ID -> the recorded compactions of that session. The test can change the lists.
+  fake(t.page).route(['GET /api/sessions/{session}'], r => { const id = r.params.session, entries = compactions[id] ?? []; return json(r, {...(sessions.find(s => s.id === id) ?? SESS(id, 'Recorded chat')), project: P, compactions: {total: entries.length, entries}}); });
   fake(t.page).route(['GET /api/sessions/{session}/transcript'], r => { const id = r.request().url().split('/').slice(-2)[0]; st.gets.push('transcript ' + id); return json(r, transcript[id] ?? []); });
   fake(t.page).route(['GET /api/extensions'], r => { st.gets.push(new URL(r.request().url()).search); return skillsStatus !== 200 ? json(r, {error: 'not found'}, skillsStatus) : json(r, skills); }, {url: /\/api\/extensions\?/});
   fake(t.page).route(['GET /api/commands'], r => {
@@ -225,6 +227,10 @@ const conv = t => t.page.getByRole('list', {name: 'Conversation'});
 const chatOpen = async t => { await t.open({view: 'chat'}); await composer(t).waitFor(); await t.page.waitForTimeout(200); };
 // Enter while the previous request is still in flight is ignored by design, so wait until the composer has been cleared (the turn was accepted).
 const send = async (t, text) => { await composer(t).fill(text); await t.page.getByRole('form', {name: 'Message composer'}).getByRole('button', {name: 'Send', exact: true}).click(); await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === '', null, {timeout: 8000}); };
+// The panel behind the context at the end of the line under the message box: context, compactions, cost, usage and keys.
+const details = async t => { const pop = t.page.locator('[data-context-pop][data-chat-pop]'); if (await pop.isHidden()) await t.page.locator('[data-composer-line] .cpop-btn').last().click(); await pop.waitFor(); return pop; };
+// A saved draft shows only in the + menu.
+const draftSaved = (t, timeout = 5000) => t.page.locator('form.composer[data-draft=saved]').waitFor({timeout});
 const sugg = (t, name) => t.page.getByRole('listbox', {name});
 
 // In Zen on a phone, and on a short phone, the header controls of the chat are in Chat options. Open it when the control is not in view.
@@ -464,7 +470,7 @@ const SUITE = suite('orchestrator', [
   {name: 'chat: $skill suggestions come from the project skill catalog (GET /api/extensions) plus the built-in orchestrator skill', needs: ['project'], allowResourceErrors: true, fn: async t => {
     const st = fakeChat(t, {skills: [SK('review-notes'), SK('release'), {...SK('docs'), kind: 'mcp'}]}); await chatOpen(t); assert.ok(st.gets.some(g => g === `?kind=skill&scope=project:${t.data.projectId}`), JSON.stringify(st.gets)); const box = composer(t); await box.fill('use $re'); const list = sugg(t, 'Skills'); await list.waitFor();
     assert.deepEqual(await list.getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['$release', '$review-notes']); await box.fill('use $'); assert.deepEqual(await list.getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['$orchestrator', '$release', '$review-notes']);
-    await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); assert.equal(await box.inputValue(), 'use $release '); await box.fill('price$5'); assert.equal(await sugg(t, 'Skills').count(), 0, 'a $ inside a word opened the list'); assert.match(await t.page.locator('[data-catalog]').innerText(), /3 skills and 7 tools from the controller/);
+    await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); assert.equal(await box.inputValue(), 'use $release '); await box.fill('price$5'); assert.equal(await sugg(t, 'Skills').count(), 0, 'a $ inside a word opened the list'); assert.match(await t.page.locator('[data-catalog]').textContent(), /3 skills and 7 tools from the controller/);
   }},
   {name: 'chat: a failed skill or command catalog is said so and chat still works (404 and 500, mocked)', needs: ['project'], allowResourceErrors: true, fn: async t => {
     fakeChat(t, {skillsStatus: 404}); await chatOpen(t); assert.match(await t.page.locator('main').innerText(), /Skills could not be loaded, so only the built-in skill is suggested/); await composer(t).fill('$'); assert.deepEqual(await sugg(t, 'Skills').getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['$orchestrator']);
@@ -748,5 +754,5 @@ const SUITE = suite('orchestrator', [
     assert.equal((await call('GET', '/agents/definitions/global')).body.some(a => a.name === name), false);
   }}
 ]);
-SUITE.helpers = {chatBody, headControl, addProvider, reveal, modelPop, sessionPop, startRecorded, fakeAgents, agentAuth, fakeProviders, PV, PRESETS, defOrch, BLOB, fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, openCombo, pick, noOverflow, cc, panel, call, HELP};
+SUITE.helpers = {chatBody, headControl, addProvider, reveal, modelPop, sessionPop, startRecorded, fakeAgents, agentAuth, fakeProviders, PV, PRESETS, defOrch, BLOB, fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, details, draftSaved, openCombo, pick, noOverflow, cc, panel, call, HELP};
 module.exports = SUITE;

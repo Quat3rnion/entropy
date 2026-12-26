@@ -1,6 +1,8 @@
 <script>
-  // The chat composer: a text area with inline attachment chips, a + menu, file upload (picker, drag and drop, pasted images) through
-  // POST /api/chat/attachments, /command, $skill and @tool completion, send and history keys, and expandable usage.
+  // The chat composer: one box with the + menu, a text area that grows with its text, and the actions (Send, or Stop and Queue during a run), and
+  // one small line below it (picker and meter snippets of the page). File upload (picker, drag and drop, pasted images) goes through
+  // POST /api/chat/attachments. It has /command, $skill and @tool completion, and send and history keys. Everything that comes and goes sits above
+  // the box, so the actions and the line keep their place.
   // Uploads need a recorded session (the endpoint stores files per session id; an id is never typed or invented). The controller never returns stored bytes,
   // so an attachment preview uses the bytes this page still holds. Command previews show unexpanded templates from the controller.
   // M7.32: chips are sent as attachment_ids (serializeInput removes them from the text); the controller tells the model about the files itself.
@@ -19,14 +21,11 @@
   import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
   import {composerAction} from '../lib/steering.js';
   import PendingQueue from './PendingQueue.svelte';
-  import ChatInputDivider from './ChatInputDivider.svelte';
-  import ChatUsage from './ChatUsage.svelte';
-  import {phone} from '../lib/phone.svelte.js';
 
-  let {text = $bindable(''), draft = null, unrecorded = null, sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
-    onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
-    conversation, agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject, jump = null,
-    acp = false, mini = false, slim = false, costNote = '', sendDisabled = false} = $props();
+  let {text = $bindable(''), draft = null, unrecorded = null, sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false,
+    onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', streaming = false, onstop, picker, meter,
+    agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject, jump = null,
+    acp = false, mini = false, sendDisabled = false} = $props();
   let injecting = $state(false);
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
@@ -41,10 +40,11 @@
   const items = $derived(suggest(token, commands ?? [], skills ?? [], token?.kind === 'command' && !token.query ? Infinity : 8, tools ?? [], agents ?? []));
   const open = $derived(items.length > 0);
   const slashDraft = $derived(text.trimStart().startsWith('/'));
-  const hint = $derived(acp ? '' : commandHint(text, commands));
+  // A queued or steered message is not a command, so a run shows no command help. The box then keeps its place while the operator types.
+  const hint = $derived(acp || streaming ? '' : commandHint(text, commands));
   const previewItem = $derived(items[active] ?? invokedCommand);
   const previewCommand = $derived(
-    ['project', 'global'].includes(previewItem?.source) && !previewItem.conflict ? previewItem.name : ''
+    !streaming && ['project', 'global'].includes(previewItem?.source) && !previewItem.conflict ? previewItem.name : ''
   );
   let previewOpen = $state(false), template = $state(null), templateError = $state('');
   $effect(() => { if (!previewCommand) previewOpen = false; });
@@ -277,26 +277,40 @@
     try { await del(`/chat/attachments/${enc(rec.id)}`); const c = chips.find(x => x.id === rec.id); if (c) { setText(removeToken(text, c.token).text); chips = chips.filter(x => x.id !== rec.id); } local.get(rec.id)?.url && URL.revokeObjectURL(local.get(rec.id).url); local.delete(rec.id); uploadErr = ''; }
     catch (e) { uploadErr = `${rec.name}: ${e.message}`; }
     await loadRecords();
+    // The list goes with its last file: keep the focus in the composer.
+    if (!records?.length && !recErr) area?.focus();
   }
 
   // ---- + menu ----
   function openMenu() { menu = true; tick().then(() => menuEl?.querySelector('[role=menuitem]:not([aria-disabled=true])')?.focus()); }
-  function closeMenu(back = true) { menu = false; if (back) plus?.focus(); }
-  function menuKey(e) {
-    const its = [...menuEl.querySelectorAll('[role=menuitem]')], i = its.indexOf(document.activeElement);
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+  function closeMenu(back = true) { menu = asked = false; if (back) plus?.focus(); }
+  function menuKey(e, close = closeMenu) {
+    const its = [...e.currentTarget.querySelectorAll('[role=menuitem]')], i = its.indexOf(document.activeElement);
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
     else if (pickerStep(e)) { e.preventDefault(); its[(i + pickerStep(e) + its.length) % its.length]?.focus(); }
     else if (e.key === 'Home') { e.preventDefault(); its[0]?.focus(); } else if (e.key === 'End') { e.preventDefault(); its.at(-1)?.focus(); }
-    else if (e.key === 'Tab') closeMenu(false);
+    else if (e.key === 'Tab') close(false);
   }
+  // Discard draft asks once more in its place, so one press never deletes a text.
+  let asked = $state(false);
+  const canDiscard = $derived(!!sid && !!draft && !locked && !!text && !need('DELETE', '/sessions/id/draft'));
+  function discardFromMenu() { if (sending || injecting) return; if (!asked) { asked = true; return; } closeMenu(false); discardDraft(); }
+
+  // ---- Queue and Steer ----
+  let ways = $state(false), waysEl = $state(), waysBtn = $state();
+  const guideOff = $derived(injecting || stopping || !!opNeed || !guidanceSession);
+  function openWays() { ways = true; tick().then(() => waysEl?.querySelector('[role=menuitem]')?.focus()); }
+  function closeWays(back = true) { ways = false; if (back) waysBtn?.focus(); }
+  $effect(() => { if (!streaming || !text.trim() || guideOff) ways = false; });
   const pickFile = () => { closeMenu(false); fileInput?.click(); };
   async function openRef(kind) {
     closeMenu(false); refKind = kind; refQ = ''; refList = null; refErr = '';
     if (kind === 'file') { try { refList = await api(`/fs/project?project=${enc(project)}&path=`); } catch (e) { refErr = e.message; refList = []; } }
   }
-  // Zen on a phone moves a saved draft to Chat options; a draft that is not saved is still said here. An empty upload list takes no row on a phone.
-  const draftRow = $derived(!!sid && !!draft && !locked && ((!slim && !!text && draft.present) || draftState === 'local' || draftState === 'loading'));
-  const uploadsRow = $derived(!!sid && !acp && (!phone.narrow || !!records?.length || !!recErr));
+  // A saved draft is the normal case and shows only in the + menu. A row above the box names a draft that is not saved, and the uploads that exist.
+  const draftProblem = $derived(!sid || !draft || locked ? '' : draftState === 'loading' ? 'Loading draft…' : draftState === 'local' ? 'Draft storage unavailable. Edits stay in this tab.'
+    : text && draft.present && need('PUT', '/sessions/id/draft') ? 'Read-only draft.' : '');
+  const uploadsRow = $derived(!!sid && !acp && (!!records?.length || !!recErr));
   const refOptions = $derived(refKind === 'file' ? (refList ?? []).map(e => ({value: e.path, label: e.name, sub: `${e.kind === 'directory' ? 'directory' : humanSize(e.size ?? 0)} | ${joinAbs(dir, e.path)}`})) : cardOptions(cardChoices()));
   const refShown = $derived(filterOptions(refOptions, refQ).slice(0, 40));
   function refKey(e) { if (e.key === 'ArrowDown') { e.preventDefault(); e.currentTarget.closest('.dialog-body').querySelector('.pk-row')?.focus(); } }
@@ -304,26 +318,30 @@
     let t = ''; if (refKind === 'file') { const e = (refList ?? []).find(x => x.path === value); if (e && isAbs(joinAbs(dir, e.path))) t = joinAbs(dir, e.path); } else { const c = cardChoices().find(x => x.id === value); if (c) t = cardRef(c); }
     refKind = ''; if (!t) return; const r = insertToken(text, t, area?.selectionStart ?? text.length); put(r.text, r.caret);
   }
-  // On a phone the text area starts with one line and grows with the text (field-sizing in style.css). A browser without field-sizing gets
-  // the same from here, up to six lines.
+  // The text area starts with one line and grows with the text, up to six lines (field-sizing in style.css). A browser without field-sizing gets
+  // the same from here. width: the lines wrap again when the box or its actions change.
   const grows = typeof CSS === 'undefined' || CSS.supports('field-sizing', 'content');
+  let width = $state(0);
   $effect(() => {
-    text;
-    if (grows || !area || !phone.narrow) return;
+    text; width;
+    if (grows || !area) return;
     area.style.height = '';
-    const cs = getComputedStyle(area);
-    area.style.height = `${Math.min(area.scrollHeight, 6 * parseFloat(cs.lineHeight) + parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom))}px`;
+    area.style.height = `${area.scrollHeight}px`;
   });
 </script>
 
-<form class="composer" class:run={streaming && !mini} class:slim class:drag={dragOver} onsubmit={e => { e.preventDefault(); send(); }} aria-label="Message composer" ondragover={dragover} ondragleave={() => (dragOver = false)} ondrop={drop}>
-  <!-- slim (Zen on a phone): the text area grows by itself and the usage is in Chat options, so this row holds only Jump to latest. -->
-  {#if !slim || jump}<div class="composer-head">
-    {#if !slim}<ChatInputDivider {area} {conversation} controls="message-{uid}" />{/if}
-    {#if jump}<span class="head-jump">{@render jump()}</span>{/if}
-    {#if !slim}<ChatUsage {usage} {usageErr} {usageScope} />{/if}
-  </div>{/if}
+{#snippet up()}<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3.5M3.8 7.5 8 3.3l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.8" /></svg>{/snippet}
+{#snippet chevron()}<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 7.5 6 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.6" /></svg>{/snippet}
 
+<form class="composer" class:run={streaming && !mini} class:drag={dragOver} data-draft={draftState || undefined} onsubmit={e => { e.preventDefault(); send(); }} aria-label="Message composer" ondragover={dragover} ondragleave={() => (dragOver = false)} ondrop={drop}>
+  {#if jump}<div class="composer-head">{@render jump()}</div>{/if}
+
+  {#if draftProblem || uploadsRow}
+    <div class="session-tools">
+      {#if draftProblem}<span class="hint xs" role="status" data-draft-status>{draftProblem}</span>{/if}
+      {@render uploads()}
+    </div>
+  {/if}
   {#if live.length || undo}
     <ul class="att-chips plain" aria-label="Attachments in this message">
       {#each live as c (c.id)}
@@ -352,6 +370,16 @@
   {#if uploading.length}<p class="hint xs" role="status" data-uploading>Uploading {uploading.map(u => u.name).join(', ')}...</p>{/if}
 
   {#if streaming && guidanceSession}<PendingQueue session={guidanceSession} revision={queueRevision} />{/if}
+  {#if usedSkills.length}
+    <ul class="skill-chips plain" aria-label="Skills in this message">
+      {#each usedSkills as n (n)}<li class="skill-chip" data-active-skill={n}><span class="truncate">${n}</span><button type="button" class="sk-x" onclick={() => removeSkill(n)} aria-label="Remove skill {n} from the message">x</button></li>{/each}
+    </ul>
+  {/if}
+  {#if uploadErr}<p class="note bad" role="alert" data-upload-error>{uploadErr}</p>{/if}
+  {#if cmdErr}<p class="hint err">Slash commands could not be loaded, so they are not suggested: {cmdErr}</p>{:else if cmdLoading}<p class="hint xs" role="status">Loading slash commands from the controller...</p>{/if}
+  {#if skillErr}<p class="hint err">Skills could not be loaded, so only the built-in skill is suggested: {skillErr}</p>{/if}
+  {#if toolErr}<p class="hint err">Tools could not be loaded, so they are not suggested: {toolErr}</p>{/if}
+  <div class="c-dock" data-composer-toolbar>
   <div class="composer-box" data-composer-surface>
     {#if open}
       <ul class="suggest" id="sug-{uid}" role="listbox" aria-label={token?.kind === 'command' ? 'Slash commands' : token?.kind === 'tool' ? (items.some(x => x.kind === 'agent') ? 'Agents and tools' : 'Tools') : 'Skills'}>
@@ -368,74 +396,68 @@
         {/each}
       </ul>
     {/if}
+    {#if !acp}<div class="plus-wrap">
+      <button type="button" class="c-act" bind:this={plus} aria-haspopup="menu" aria-expanded={menu} aria-label="Attach or reference" title="Attach or reference" onclick={() => (menu ? closeMenu() : openMenu())}><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" /></svg></button>
+      {#if menu}
+        <!-- svelte-ignore a11y_interactive_supports_focus -->
+        <div class="plus-menu" role="menu" aria-label="Attach or reference" bind:this={menuEl} onkeydown={e => menuKey(e)}>
+          <button type="button" role="menuitem" aria-disabled={!sid} tabindex="-1" onclick={() => (sid ? pickFile() : null)}>Attach a local file...<span class="faint xs">up to {MAX_LABEL}; its content may be sent to the providers you configured</span></button>
+          <button type="button" role="menuitem" aria-disabled={!dir} tabindex="-1" onclick={() => (dir ? openRef('file') : null)}>Reference a project file...<span class="faint xs">{dir ? 'inserts its absolute path' : 'the project has no directory'}</span></button>
+          <button type="button" role="menuitem" aria-disabled={!cardChoices().length} tabindex="-1" onclick={() => (cardChoices().length ? openRef('card') : null)}>Reference a card...<span class="faint xs">{cardChoices().length ? 'inserts its title and short id' : 'the project has no cards'}</span></button>
+          {#if canDiscard}<button type="button" role="menuitem" class:ask={asked} aria-disabled={sending || injecting} tabindex="-1" onclick={discardFromMenu}>{asked ? 'Confirm discard' : 'Discard draft'}<span class="faint xs">{asked ? 'deletes the text and its saved copy' : draftState === 'saving' ? 'the draft is being saved' : draft.present ? 'the draft is saved on the controller' : 'clears the message box'}</span></button>{/if}
+          {#if !sid}<p class="pm-note xs">Files are stored per recorded session. <button type="button" class="link xs" role="menuitem" tabindex="-1" onclick={() => { closeMenu(false); onstart?.(); }}>Start a recorded session</button></p>{/if}
+        </div>
+      {/if}
+      <input type="file" multiple hidden bind:this={fileInput} onchange={picked} aria-label="Choose files to attach" data-file-input>
+    </div>{/if}
     <label class="field"><span class="sr">Message to the orchestrator</span>
-      <textarea id="message-{uid}" bind:this={area} bind:value={() => text, setText} rows={phone.narrow ? 1 : 2} role="combobox" aria-label={acp ? 'ACP prompt' : 'Message to the orchestrator'} aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
+      <textarea id="message-{uid}" bind:this={area} bind:clientWidth={width} bind:value={() => text, setText} rows="1" role="combobox" aria-label={acp ? 'ACP prompt' : 'Message to the orchestrator'} aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
         aria-describedby={hint ? `command-hint-${uid}` : undefined}
         aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
         disabled={!!locked} placeholder={locked || (acp ? 'Message the ACP agent' : specialist ? `Message ${specialist}` : 'Message the orchestrator or type /')} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
-    {#if dragOver}<div class="drop-hint" aria-hidden="true">Drop files to attach</div>{/if}
-    {#if hint}<p id="command-hint-{uid}" class="command-hint hint xs wrap-any" data-command-hint>{hint}</p>{/if}
-
-    <div class="c-bar" data-composer-toolbar>
-      <div class="c-bar-l">
-        {@render picker?.()}
-        {#if previewCommand}
-          {#key `${project}/${previewCommand}`}
-            <ChatPop bind:open={previewOpen} label="Template for {previewCommand}" btnLabel="Preview {previewCommand}">
-              {#snippet button()}Preview template{/snippet}
-              <button class="btn small ghost" type="button" aria-label="Close template preview" onclick={() => (previewOpen = false)}>Close</button>
-              {#if templateError}<p class="note bad" role="alert">{templateError}</p>
-              {:else if template === null}<p class="hint xs" role="status">Loading template...</p>
-              {:else}<pre class="md-plain command-template">{template}</pre>{/if}
-            </ChatPop>
-          {/key}
+    <div class="c-acts" data-composer-actions>
+      <RoleNeed need={opNeed} what={streaming ? 'Guide or stop the run' : 'Send'} />
+      {#if streaming}
+        {#if text.trim()}
+          <span class="c-split" onfocusout={e => { if (ways && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) closeWays(false); }}>
+            <button type="button" class="c-act c-queue" data-queue disabled={guideOff} title="Queue: send this message after the current work (Enter)" onclick={() => send('queue')}><span class="c-queue-t">Queue</span>{@render up()}</button>
+            <button type="button" class="c-act c-more" data-queue-more bind:this={waysBtn} disabled={guideOff} aria-haspopup="menu" aria-expanded={ways} aria-label="Other ways to send" title="Other ways to send" onclick={() => (ways ? closeWays() : openWays())}>{@render chevron()}</button>
+            {#if ways}
+              <!-- svelte-ignore a11y_interactive_supports_focus -->
+              <div class="plus-menu" role="menu" aria-label="Other ways to send" bind:this={waysEl} onkeydown={e => menuKey(e, closeWays)}>
+                <button type="button" role="menuitem" tabindex="-1" data-steer onclick={() => { closeWays(false); send('steer'); }}>Steer<span class="faint xs">interrupts the run with this message (Ctrl+Enter)</span></button>
+              </div>
+            {/if}
+          </span>
         {/if}
-        {#if !acp}<div class="plus-wrap">
-          <button type="button" class="btn small" bind:this={plus} aria-haspopup="menu" aria-expanded={menu} aria-label="Attach or reference" onclick={() => (menu ? closeMenu() : openMenu())}>+</button>
-          {#if menu}
-            <!-- svelte-ignore a11y_interactive_supports_focus -->
-            <div class="plus-menu" role="menu" aria-label="Attach or reference" bind:this={menuEl} onkeydown={menuKey}>
-              <button type="button" role="menuitem" aria-disabled={!sid} tabindex="-1" onclick={() => (sid ? pickFile() : null)}>Attach a local file...<span class="faint xs">up to {MAX_LABEL}; its content may be sent to the providers you configured</span></button>
-              <button type="button" role="menuitem" aria-disabled={!dir} tabindex="-1" onclick={() => (dir ? openRef('file') : null)}>Reference a project file...<span class="faint xs">{dir ? 'inserts its absolute path' : 'the project has no directory'}</span></button>
-              <button type="button" role="menuitem" aria-disabled={!cardChoices().length} tabindex="-1" onclick={() => (cardChoices().length ? openRef('card') : null)}>Reference a card...<span class="faint xs">{cardChoices().length ? 'inserts its title and short id' : 'the project has no cards'}</span></button>
-              {#if !sid}<p class="pm-note xs">Files are stored per recorded session. <button type="button" class="link xs" role="menuitem" tabindex="-1" onclick={() => { closeMenu(false); onstart?.(); }}>Start a recorded session</button></p>{/if}
-            </div>
-          {/if}
-          <input type="file" multiple hidden bind:this={fileInput} onchange={picked} aria-label="Choose files to attach" data-file-input>
-        </div>{/if}
-        {#if usedSkills.length}
-          <ul class="skill-chips plain" aria-label="Skills in this message">
-            {#each usedSkills as n (n)}<li class="skill-chip" data-active-skill={n}><span class="truncate">${n}</span><button type="button" class="sk-x" onclick={() => removeSkill(n)} aria-label="Remove skill {n} from the message">x</button></li>{/each}
-          </ul>
-        {/if}
-      </div>
-      <div class="c-bar-r">
-        {#if !acp}
-        {@render meter?.()}
-        <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends, or queues while the agent runs. Ctrl+Enter or Cmd+Enter interrupts the run with your message. Shift+Enter adds a line. Up and Down recall earlier messages. Type $ for skills and @ for {specialist ? 'profiles' : 'agents and tools'}. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if costNote}{' '}{costNote}{/if}{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
-        {/if}
-        {#if streaming}
-          <button type="button" class="btn small" data-steer disabled={injecting || stopping || !!opNeed || !guidanceSession || !text.trim()} onclick={() => send('steer')}>Steer</button>
-          <button type="button" class="btn small" data-queue disabled={injecting || stopping || !!opNeed || !guidanceSession || !text.trim()} onclick={() => send('queue')}>Queue</button>
-          <button type="button" class="btn small danger" data-stop disabled={stopping || !!opNeed} aria-busy={stopping} onclick={() => { onstop?.(); area?.focus(); }}>{stopping ? 'Stopping...' : 'Stop'}</button>
-          <RoleNeed need={opNeed} what="Guide or stop the run" />
-        {:else}<button class="btn primary small" disabled={sending || sendDisabled || (acp && !!held) || !text.trim() || !!opNeed || !!locked}>{sending ? 'Sending...' : 'Send'}</button><RoleNeed need={opNeed} what="Send" />{/if}
-      </div>
+        <button type="button" class="c-act danger" data-stop disabled={stopping || !!opNeed} aria-busy={stopping} title={stopping ? 'The run stops' : 'Stop the run'} onclick={() => { onstop?.(); area?.focus(); }}>
+          {#if stopping}<span class="spin" aria-hidden="true"></span>{:else}<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5" fill="currentColor" /></svg>{/if}<span class="sr">{stopping ? 'Stopping...' : 'Stop'}</span></button>
+      {:else}<button class="c-act primary" disabled={sending || sendDisabled || (acp && !!held) || !text.trim() || !!opNeed || !!locked} aria-busy={sending} title="Send (Enter)">
+          {#if sending}<span class="spin" aria-hidden="true"></span>{:else}{@render up()}{/if}<span class="sr">{sending ? 'Sending...' : 'Send'}</span></button>{/if}
     </div>
+    {#if dragOver}<div class="drop-hint" aria-hidden="true">Drop files to attach</div>{/if}
   </div>
-  {#if uploadErr}<p class="note bad" role="alert" data-upload-error>{uploadErr}</p>{/if}
-  {#if cmdErr}<p class="hint err">Slash commands could not be loaded, so they are not suggested: {cmdErr}</p>{:else if cmdLoading}<p class="hint xs" role="status">Loading slash commands from the controller...</p>{/if}
-  {#if skillErr}<p class="hint err">Skills could not be loaded, so only the built-in skill is suggested: {skillErr}</p>{/if}
-  {#if toolErr}<p class="hint err">Tools could not be loaded, so they are not suggested: {toolErr}</p>{/if}
-
-  {#if draftRow || uploadsRow}
-    <div class="session-tools">
-      {#if draftRow}
-        <div class="cluster">
-          <span class="hint xs" role="status" data-draft-status>{draftState === 'loading' ? 'Loading draft…' : draftState === 'local' ? 'Draft storage unavailable. Edits stay in this tab.' : need('PUT', '/sessions/id/draft') ? 'Read-only draft.' : draftState === 'saving' ? 'Saving draft…' : 'Draft saved.'}</span>
-          {#if text && !need('DELETE', '/sessions/id/draft')}<ConfirmButton label="Discard draft" confirmLabel="Confirm discard" small disabled={sending || injecting} onconfirm={discardDraft} />{/if}
-        </div>
+  {#if hint || previewCommand}
+    <div class="c-cmd">
+      {#if previewCommand}
+        {#key `${project}/${previewCommand}`}
+          <ChatPop bind:open={previewOpen} label="Template for {previewCommand}" btnLabel="Preview {previewCommand}">
+            {#snippet button()}Preview template{/snippet}
+            <button class="btn small ghost" type="button" aria-label="Close template preview" onclick={() => (previewOpen = false)}>Close</button>
+            {#if templateError}<p class="note bad" role="alert">{templateError}</p>
+            {:else if template === null}<p class="hint xs" role="status">Loading template...</p>
+            {:else}<pre class="md-plain command-template">{template}</pre>{/if}
+          </ChatPop>
+        {/key}
       {/if}
+      {#if hint}<p id="command-hint-{uid}" class="command-hint hint xs wrap-any" data-command-hint>{hint}</p>{/if}
+    </div>
+  {/if}
+  <div class="c-line" data-composer-line>{@render picker?.()}{@render meter?.()}</div>
+  </div>
+</form>
+
+{#snippet uploads()}
       {#if uploadsRow}<details class="up-list">
         <summary>Uploads<span class="sr"> in this session</span> {#if records}<span class="count">{records.length}</span>{/if}</summary>
         {#if recErr}<p class="note bad" role="alert">The attachment list could not be read: {recErr}</p>
@@ -455,9 +477,7 @@
           </ul>
         {/if}
       </details>{/if}
-    </div>
-  {/if}
-</form>
+{/snippet}
 
 {#if preview}
   <Dialog title="Attachment: {preview.name}" onclose={() => (preview = null)} label="Close the attachment preview">
@@ -471,22 +491,18 @@
 {/if}
 
 <style>
-  .session-tools { display: flex; align-items: center; flex-wrap: wrap; gap: var(--gap-in); justify-content: space-between; }
+  .session-tools { display: flex; align-items: center; flex-wrap: wrap; gap: var(--gap-in); }
   .session-tools details { min-width: 0; }
   .session-tools details[open] { flex-basis: 100%; }
   .session-tools summary { padding-block: var(--s-1); }
-  .command-hint { margin: 0 var(--s-3); }
-  /* 2.10: Jump to latest shares the divider row, so it takes no transcript space and covers nothing. */
-  .head-jump { grid-area: 1 / 2; display: inline-flex; min-width: 0; }
-  @media (max-width: 760px) { .head-jump { grid-column: 1; justify-self: start; } }
+  .c-cmd { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); padding-top: var(--s-1); }
+  .command-hint { flex: 1 1 12rem; margin: 0; }
+  .plus-menu .ask { color: var(--bad); }
   .held { margin: 0; }
   .held-names { margin: 0; max-height: 6.5em; overflow: auto; }
-  /* While a turn streams, the right group holds the meter, Steer, Queue and Stop. It may shrink and wrap, so Stop stays inside the surface.
-     On a phone the toolbar has two rows instead (style.css). */
-  .c-bar-r { flex-shrink: 1; max-width: 100%; justify-content: flex-end; }
-  /* A short phone during a run: the composer stays above the footer, so Steer, Queue and Stop are always in view. */
+  /* A short phone during a run: the composer stays above the footer, so Queue and Stop are always in view. */
   @media (max-width: 760px) and (max-height: 600px) {
-    .composer.run { position: sticky; bottom: var(--foot-h); padding-bottom: 0; }
+    .composer.run { position: sticky; bottom: var(--foot-h); }
   }
   .command-template { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::sync::{
@@ -24,6 +24,8 @@ mod adapter;
 #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 use adapter::SurrealStorage;
 
+#[cfg(test)]
+mod compaction_tests;
 #[cfg(test)]
 mod reviewer_tests;
 #[cfg(test)]
@@ -135,6 +137,51 @@ pub struct ProjectActivity {
     /// Newest `updated_at` across the project's sessions, if any exist.
     pub last_activity: Option<DateTime<Utc>>,
 }
+
+/// One recorded compaction of a session, from its transcript notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Compaction {
+    pub id: String,
+    pub at: DateTime<Utc>,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+}
+
+/// The compactions of one run of a card, with those of its subagents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunCompactions {
+    pub session_id: String,
+    pub started_at: DateTime<Utc>,
+    pub count: u64,
+}
+
+/// The compactions of all runs of a card, oldest run first. Runs without a
+/// compaction are absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CardCompactions {
+    pub total: u64,
+    pub runs: Vec<RunCompactions>,
+}
+
+/// Compactions per card and run in one project. A subagent session counts in
+/// the run at the top of its parent chain. The partial index
+/// `transcript_notices` keeps ordinary transcript rows out of the read.
+const CARD_COMPACTIONS: &str = "WITH RECURSIVE counts(id, n) AS (
+        SELECT session_id, count(*) FROM transcript
+        WHERE role = 'harness_notice' AND rewind_id IS NULL
+          AND CASE WHEN json_valid(text) THEN json_extract(text, '$.kind') = 'compaction' ELSE 0 END
+        GROUP BY session_id
+    ), chain(card, id, parent, started, n) AS (
+        SELECT c.card_id, s.id, s.parent_id, s.created_at, k.n
+        FROM counts k JOIN sessions s ON s.id = k.id
+        JOIN card_sessions c ON c.session_id = k.id WHERE s.project = ?1
+        UNION ALL
+        SELECT chain.card, s.id, s.parent_id, s.created_at, chain.n
+        FROM chain JOIN sessions s ON s.id = chain.parent
+    )
+    SELECT card, id, started, sum(n) FROM chain WHERE parent IS NULL
+    GROUP BY card, id ORDER BY started, id";
+
 pub(crate) const AUTO_REVIEW_READ_ONLY: &str = "Automatic review sessions are read-only.";
 
 impl Session {
@@ -257,6 +304,10 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     fn delegation_parents(&self, id: &str) -> Result<Vec<String>, SessionError>;
     /// Read recorded entries without materializing delegated-card updates.
     pub(crate) fn recorded_transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError>;
+    /// The time and text of the harness notices of a session that no rewind took back.
+    fn notices(&self, id: &str) -> Result<Vec<(DateTime<Utc>, String)>, SessionError>;
+    /// The recorded compactions of the cards of one project. Cards without one are absent.
+    pub(crate) fn card_compactions(&self, project: &str) -> Result<BTreeMap<String, CardCompactions>, SessionError>;
     #[cfg(target_os = "linux")]
     pub(crate) fn recent_shell_commands(&self, id: &str, terminal: &str) -> Result<Vec<String>, SessionError>;
     pub fn injections(&self, session_id: &str) -> Result<Vec<Injection>, SessionError>;
@@ -280,6 +331,24 @@ impl SessionRegistry {
     /// Search all matching sessions without pagination.
     pub fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError> {
         self.search_page(project, needle, None)
+    }
+
+    /// The recorded compactions of one session, oldest first.
+    pub fn compactions(&self, id: &str) -> Result<Vec<Compaction>, SessionError> {
+        Ok(self
+            .notices(id)?
+            .into_iter()
+            .filter_map(|(at, text)| {
+                let notice: Value = serde_json::from_str(&text).ok()?;
+                (notice["kind"] == "compaction").then_some(())?;
+                Some(Compaction {
+                    id: notice["id"].as_str()?.into(),
+                    at,
+                    before_tokens: notice["before_tokens"].as_u64()?,
+                    after_tokens: notice["after_tokens"].as_u64()?,
+                })
+            })
+            .collect())
     }
 
     pub(crate) fn with_resources(mut self, store: Arc<crate::resource_guard::Store>) -> Self {
@@ -1134,6 +1203,8 @@ impl SqliteSessionRegistry {
         .map_err(|e| SessionError::Io(e.to_string()))?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS transcript_session ON transcript (session_id, id);
+             CREATE INDEX IF NOT EXISTS transcript_notices ON transcript (session_id)
+                 WHERE role = 'harness_notice';
              CREATE INDEX IF NOT EXISTS injections_session ON injections (session_id);
              CREATE INDEX IF NOT EXISTS card_sessions_card ON card_sessions (card_id);",
         )
@@ -2022,6 +2093,57 @@ impl SqliteSessionRegistry {
             .query_map([id], |row| row.get::<_, String>(0))
             .map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    fn notices(&self, id: &str) -> Result<Vec<(DateTime<Utc>, String)>, SessionError> {
+        let err = |e: rusqlite::Error| SessionError::Io(e.to_string());
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT at, text FROM transcript
+                 WHERE session_id = ?1 AND role = 'harness_notice' AND rewind_id IS NULL ORDER BY id",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([id], |row| {
+                let at: String = row.get(0)?;
+                Ok((
+                    at.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    row.get(1)?,
+                ))
+            })
+            .map_err(err)?;
+        rows.collect::<Result<_, _>>().map_err(err)
+    }
+
+    fn card_compactions(
+        &self,
+        project: &str,
+    ) -> Result<BTreeMap<String, CardCompactions>, SessionError> {
+        let err = |e: rusqlite::Error| SessionError::Io(e.to_string());
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(CARD_COMPACTIONS).map_err(err)?;
+        let rows = stmt
+            .query_map([project], |row| {
+                let started: String = row.get(2)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    RunCompactions {
+                        session_id: row.get(1)?,
+                        started_at: started.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        count: row.get::<_, i64>(3)?.max(0) as u64,
+                    },
+                ))
+            })
+            .map_err(err)?;
+        let mut out = BTreeMap::<String, CardCompactions>::new();
+        for row in rows {
+            let (card, run) = row.map_err(err)?;
+            let entry = out.entry(card).or_default();
+            entry.total += run.count;
+            entry.runs.push(run);
+        }
+        Ok(out)
     }
 
     fn recorded_transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError> {

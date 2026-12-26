@@ -76,10 +76,13 @@ module.exports = suite('chat-restore', [
     await t.page.reload(); await value('  first draft\nsecond line!');
     assert.equal(await t.page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('first draft')), false);
     assert.equal(st.calls.length, 0);
-    const discard = t.page.getByRole('button', {name: 'Discard draft', exact: true});
-    await discard.focus(); await H.noOverflow(t); await t.shot(`draft-${t.vpName}.png`);
-    await discard.press('Enter');
-    await t.page.getByRole('button', {name: 'Confirm discard', exact: true}).press('Enter');
+    // The saved draft is in the + menu. The first press only asks.
+    const plus = t.page.getByRole('button', {name: 'Attach or reference'}), discard = t.page.getByRole('menuitem', {name: /^Discard draft/});
+    assert.equal(await t.page.locator('[data-draft-status]').count(), 0, 'a saved draft takes a row');
+    await plus.press('Enter'); await discard.focus(); assert.match(await discard.innerText(), /saved on the controller/); await H.noOverflow(t); await t.shot(`draft-${t.vpName}.png`);
+    await discard.press('Enter'); assert.equal(await area.inputValue(), '  first draft\nsecond line!', 'one press deleted the text');
+    await t.page.keyboard.press('Escape'); await plus.press('Enter'); await discard.press('Enter');
+    await t.page.getByRole('menuitem', {name: /^Confirm discard/}).press('Enter');
     await value(''); await t.page.reload(); await value('');
     await H.pick(t, 'Record in session', /Second discussion/); await value('another draft');
     // The session before this one ends with an unanswered input. That must not make this idle session follow a run.
@@ -89,7 +92,7 @@ module.exports = suite('chat-restore', [
     await area.press('Enter'); await value(''); assert.equal(st.calls.length, 1);
     await t.page.reload(); await H.conv(t).getByText('The transcript is empty.').waitFor(); await value('');
     await area.fill('leave this session');
-    await t.page.getByText('Draft saved.', {exact: true}).waitFor();
+    await H.draftSaved(t);
     await H.sessionPop(t); await t.combo('Record in session').press('Escape');
     await t.page.getByRole('button', {name: 'New chat', exact: true}).press('Enter');
     await empty(t); await value('');
@@ -153,7 +156,7 @@ module.exports = suite('chat-restore', [
     const area = H.composer(t);
     await area.fill('attach before sending');
     await H.startRecorded(t);
-    await t.page.getByText('Draft saved.', {exact: true}).waitFor({timeout: 2000});
+    await H.draftSaved(t, 2000);
     await t.page.reload();
     await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === 'attach before sending', null, {timeout: 2000});
     assert.equal(st.calls.length, 0);

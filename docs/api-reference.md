@@ -264,11 +264,15 @@ the project ID. See [Custom slash commands](chat.md#custom-slash-commands).
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/context?card=`, `/api/context?session=`, `/api/context?project=` | Latest snapshot for one card, session or project's chat. Supply one of the three filters. Returns `null` if not measured. |
-| GET | `/api/projects/:id/context` | `{chat, cards}` for the project. `chat` is a snapshot or `null`. `cards` is a map keyed by the ID of each measured card. |
+| GET | `/api/projects/:id/context` | `{chat, cards, compactions}` for the project. `chat` is a snapshot or `null`. `cards` is a map keyed by the ID of each measured card. `compactions` is a map keyed by card ID: `{total, runs: [{session_id, started_at, count}]}`. A card or run without a compaction has no entry. |
 
 A snapshot is `{scope, scope_id, model, tokens, window, estimated, compactions, recorded_at}`. `tokens` counts the prompt and
 completion of the latest request, not the sum of all tool rounds. `estimated` marks a local count. `window` is `null` if the model
-limit is unknown.
+limit is unknown. `compactions` in a snapshot and in the `context` event counts the current run only.
+
+`GET /api/sessions/:id` includes `compactions: {total, entries: [{id, at, before_tokens, after_tokens}]}` for the whole session, oldest
+first. The totals count the recorded `harness_notice` rows with the kind `compaction`. They leave out rows that an undo took back. The
+total of a card includes all its runs. A subagent counts in the run that started it. A child card has its own total.
 
 ### Repository guidance
 

@@ -428,7 +428,7 @@ group! {
         ("GET", "/api/sessions/search", Viewer; query ["project", "q", "needle", "limit", "cursor"]),
     }
     GetSessionsSession {
-        ("GET", "/api/sessions/{session}", Viewer, NoBody, "200", "Session"),
+        ("GET", "/api/sessions/{session}", Viewer, NoBody, "200", "SessionDetail"),
     }
     GetSessionsSessionTranscript {
         ("GET", "/api/sessions/{session}/transcript", Viewer),
@@ -1240,7 +1240,7 @@ group! {
         ("GET", "/api/projects", Viewer, NoBody, "200", "Project[]"),
     }
     GetProjectsProjectContext {
-        ("GET", "/api/projects/{project}/context", Viewer),
+        ("GET", "/api/projects/{project}/context", Viewer, NoBody, "200", "ProjectContext"),
     }
     GetProjectsProjectStalled {
         ("GET", "/api/projects/{project}/stalled", Viewer),
