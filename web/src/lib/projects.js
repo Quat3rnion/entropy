@@ -125,7 +125,7 @@ export function viewRows(rows, {q = '', sort = 'activity', show = 'active', arch
 export const SANDBOX_MODES = [
   {value: 'required', label: 'Required', detail: 'No unconfined fallback.'},
   {value: 'best_effort', label: 'Best effort', detail: 'If the sandbox is unavailable, the controller may allow an unconfined run.'},
-  {value: 'off', label: 'Trusted local', detail: 'If the controller allows an unconfined run, it has no filesystem isolation.'},
+  {value: 'off', label: 'Off (trusted local)', detail: 'If the controller allows an unconfined run, it has no filesystem isolation.'},
 ];
 export const SANDBOX_NETWORKS = [
   {value: 'none', label: 'None', detail: 'The worker has no network; host loopback is not reachable.'},
@@ -138,6 +138,47 @@ export function sandboxPosture(settings) {
   const mode = sb && SANDBOX_MODES.some(m => m.value === sb.mode) ? sb.mode : null;
   const network = sb && SANDBOX_NETWORKS.some(n => n.value === sb.network) ? sb.network : null;
   return mode !== null && network !== null ? {mode, network} : null;
+}
+
+// The sandbox that commands get now: effective_sandbox of the project settings (crates/harness/src/sandbox.rs, Sandbox::effective).
+// The controller decides; this only puts its answer into words.
+const NOW = {
+  required: {none: 'Commands run in the sandbox without network.', host: 'Commands run in the sandbox with the host network.'},
+  best_effort: {none: 'Commands run in the sandbox without network. If the sandbox is not available, they can run without it.',
+    host: 'Commands run in the sandbox with the host network. If the sandbox is not available, they can run without it.'},
+};
+const HOST_NOW = 'Commands run on the host, without a sandbox and with network access.';
+const PROFILES = {label: 'Open Profiles', view: 'settings', cc: 'profiles'};
+const LIMITS = {label: 'About the offline and local-only settings', href: 'https://github.com/Quat3rnion/entropy/wiki/Configuration-Reference#effective-project-sandbox'};
+const limitsFix = name => `An admin can change the ${name} setting with the project settings API, not in this panel.`;
+const REASONS = {
+  specialists: {why: 'This project has specialist profiles, so the saved setting does not apply.',
+    fix: 'Do work that needs the host or the network in a project without specialist profiles.', link: PROFILES},
+  unverified: {why: 'The controller cannot check the specialist profiles of this project, so the saved setting does not apply.',
+    fix: 'Check that the controller account can read and write its profile store.', link: PROFILES},
+  offline: {why: 'This project is offline, so commands get no network and do not run without the sandbox.', fix: limitsFix('offline'), link: LIMITS},
+  local_only: {why: 'This project is local-only, so commands get no network and do not run without the sandbox.', fix: limitsFix('local-only'), link: LIMITS},
+  ssh_keys: {why: 'The controller holds SSH keys, so commands do not run without the sandbox.',
+    fix: 'You do not have to change anything while the sandbox is available.',
+    refusedFix: 'To run them without the sandbox, remove the key files from ssh-keys/ in the controller state directory; the hosts that use them then stop working.', link: {label: 'Open Hosts', view: 'hosts'}},
+  unconfined: {why: 'Network None has no effect while the sandbox is off.', fix: '', link: null},
+};
+const REFUSING = ['offline', 'local_only', 'ssh_keys'];
+
+/** What commands get now: {kind: 'saved'|'host'|'overruled'|'refused', text, why, fix, link}, or null when the controller did not report it. */
+export function effectiveSandbox(settings) {
+  const now = sandboxPosture({sandbox: settings?.effective_sandbox});
+  if (!now) return null;
+  const {reason, note} = settings.effective_sandbox, off = now.mode === 'off';
+  const r = REASONS[reason] ?? {why: reason ? str(note) ?? 'The controller does not apply the saved setting.' : '', fix: '', link: null};
+  const refused = off && REFUSING.includes(reason), host = off && (!reason || reason === 'unconfined');
+  return {
+    kind: refused ? 'refused' : host ? 'host' : reason ? 'overruled' : 'saved',
+    text: refused ? 'Commands are refused.' : host ? HOST_NOW : off ? 'The controller does not apply the saved setting as it is.' : NOW[now.mode][now.network],
+    why: r.why,
+    fix: refused ? `Set the sandbox mode to Required to run commands in the sandbox. ${r.refusedFix ?? r.fix}` : r.fix,
+    link: r.link,
+  };
 }
 
 /** Plain words for the sandbox settings, or null when unknown. */

@@ -8,7 +8,7 @@ The controller is the source of truth for projects, board state, tool policy, ac
 4. For commands that run in the worker sandbox, the sandbox limits where and how they run. Expected result: tool approval does not remove sandbox restrictions.
 5. The controller records run results and check evidence. Expected result: absent evidence stays absent instead of appearing as a pass.
 
-On the **Projects** page, **Trusted local** means the project does not request
+On the **Projects** page, **Off (trusted local)** means the project does not request
 the worker sandbox. If the controller permits a command to run without it,
 the command has the controller account's file access. **Best effort** can
 also run without the sandbox if isolation is unavailable and the controller

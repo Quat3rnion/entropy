@@ -344,10 +344,14 @@ room (GitHub issue #3) and keeps every label inside the track; the card inspecto
 `suites/sandbox-mode.cjs` covers the worker sandbox control in Control Center → Project workflow. The read-only pass mocks
 `GET`/`PATCH /api/projects/{project}/settings` with a fake that merges a partial `sandbox` object and echoes the merged
 settings back, like the controller: it checks the saved values show in the pickers, one partial PATCH for mode and network,
-the echo confirmation before success, the keyboard path, the override note, the viewer and operator gating, the unavailable
+the echo confirmation before success, the keyboard path, the viewer and operator gating, the unavailable
 state, a rejected save, and unsaved edits surviving a board poll. The `WRITE` test uses the real scratch controller: it
 switches a project from required/none to off/host through the UI, reads the settings back to prove persistence, and checks
 the read-only row on the Projects page shows the same posture.
+
+`suites/effective-sandbox.cjs` covers the setting that applies now (`effective_sandbox`) in the same panel: each reason of the controller,
+refused commands, an older controller, the warning before a save, the links to the cause, and that the answer of the save is used when the
+next read fails. The `WRITE` test sets the project offline on the scratch controller and checks the panel against the real answer.
 
 ## Workspace checkout (opt-in)
 

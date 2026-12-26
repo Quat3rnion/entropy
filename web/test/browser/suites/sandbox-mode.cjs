@@ -84,7 +84,7 @@ module.exports = suite('sandbox-mode', [
       const m = document.querySelector('[data-sandbox-mode]'), n = document.querySelector('[data-sandbox-network]');
       return m?.value === 'off' && n?.value === 'host';
     }, null, {timeout: 5000});
-    await region.locator('[data-sandbox-caveat]').waitFor(); // the override note stays visible next to the saved value
+    assert.match(await region.locator('[data-sandbox-effective]').innerText(), /does not report which setting applies/, 'this fake answers like an older controller');
     assert.ok(await save.isDisabled(), 'the confirmed value is not offered again');
     if (t.vpName === 'desktop') await shotPanel(t, 'sandbox-panel-saved.png'); // the confirmed state: saved message, disabled save
   }},
@@ -166,7 +166,7 @@ module.exports = suite('sandbox-mode', [
       await t.go('projects');
       const cell = t.page.locator(`[data-project-row="${id}"] [data-pj-sandbox]`);
       await cell.waitFor({timeout: 8000});
-      assert.match(await cell.innerText(), /Trusted local · network setting: host/, 'the display shows the same saved posture');
+      assert.match(await cell.innerText(), /Off \(trusted local\) · network setting: host/, 'the display shows the same saved posture');
     } finally {
       await fetch(`${t.BASE}api/projects/${q}/settings`, {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({sandbox: before})});
     }

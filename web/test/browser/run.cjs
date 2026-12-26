@@ -58,6 +58,7 @@ names.push('run-budget');
 names.push('auto-dispatch');
 names.push('auto-retry');
 names.push('sandbox-mode');
+names.push('effective-sandbox');
 names.push('settings-drafts');
 names.push('mcp-secrets');
 names.push('config-access');

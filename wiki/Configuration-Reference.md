@@ -64,7 +64,19 @@ Matrix and email destinations are nonsecret configuration. You can set the Matri
 
 ## Effective project sandbox
 
-The project settings answer of the API has the saved sandbox setting and also the effective sandbox: the mode and network that commands get, and a reason when they differ. The reason says that the project has specialist profiles, that the controller cannot verify them, that the project is offline or local-only, that the controller holds SSH keys, or that the sandbox is off and so does not restrict the network.
+**Control Center → Project workflow → Worker sandbox** shows the saved setting and the setting that applies now. The controller decides which setting applies. If a rule overrules the saved setting, the panel gives the reason:
+
+| Reason | What commands get | What you can do |
+| --- | --- | --- |
+| The project has specialist profiles. | The sandbox without network. | Do work that needs the host or the network in a project without specialist profiles. Archived profiles count too. |
+| The controller cannot check the specialist profiles. | The sandbox without network. | Check that the controller account can read and write its profile store. |
+| The project is offline or local-only. | The sandbox without network. With **Off (trusted local)**, commands are refused. | Set the mode to **Required**. To change the restriction, send `offline` or `local_only` in `PATCH /api/projects/{project}/settings` as an admin. The panel has no control for these settings. |
+| The controller holds SSH keys. | The sandbox with the saved network. With **Off (trusted local)**, commands are refused. | Set the mode to **Required**, or remove the key files from `ssh-keys/` in the controller state directory. The hosts that use these keys then stop working. |
+| The sandbox is off and the network is **None**. | The host with network access. | Set the mode to **Required** to restrict the network. |
+
+With **Off (trusted local)**, commands run on the host as the controller user. They can read and write all files of that user and change real systems. If a project has specialist profiles, only a General card run in a trusted local worktree runs on the host.
+
+The project settings answer of the API has the same information in its effective sandbox field. If the controller does not send it, the panel says that the effective setting is unknown.
 
 ## Profile fields and defaults
 

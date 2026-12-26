@@ -48,3 +48,10 @@ This file lists changes since [v0.5.3](v0.5.3.md). Copy it into the release note
 - **Chat:** Usage, output speed, calls without a price and the help for the keys are now in **Chat details**. Select the context at the end of the line to open it. **Discard draft** is in the **+** menu. The choice of an ACP agent is in the model picker.
 - **Compactions:** Chat shows how often the controller compacted the history of the session, with the time and the token counts of each compaction. A card shows **Compacted N×** on the board, and its overview shows the total and the number for each run.
 - **API:** `GET /api/sessions/:id` includes `compactions` for the whole session. `GET /api/projects/:id/context` includes `compactions` for the cards.
+
+## Worker sandbox in the panel
+
+- **Control Center → Project workflow → Worker sandbox** now shows the setting that applies to commands, next to the saved setting. If specialist profiles, the offline or local-only setting or stored SSH keys overrule the saved setting, the panel gives the reason and what you can do. It gives a warning when commands are refused.
+- The panel gives a warning before and after you save the mode **Off (trusted local)**: commands then run on the host as the controller user.
+- The Projects page now calls its sandbox line **Saved sandbox**, because it shows the saved setting only.
+- The sandbox mode **Trusted local** is now called **Off (trusted local)**. The saved value stays `off`.

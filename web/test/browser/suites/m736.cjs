@@ -135,7 +135,7 @@ module.exports = suite('m736', [
     await fact.scrollIntoViewIfNeeded();
     await t.shot(`m736-trusted-local-${t.vpName}.png`);
     const text = await fact.innerText();
-    assert.match(text, /Trusted local · network setting: none/);
+    assert.match(text, /Off \(trusted local\) · network setting: none/);
     assert.match(text, /If the controller allows an unconfined run, it has no filesystem isolation/);
     await noOverflow(t);
   }},

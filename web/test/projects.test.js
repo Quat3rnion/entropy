@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {summaryRow, summaryRows, viewRows, costOf, costPath, weekStart, sandboxText, sandboxPosture, SANDBOX_MODES, SANDBOX_NETWORKS, toggleArchived, costLoader} from '../src/lib/projects.js';
+import {summaryRow, summaryRows, viewRows, costOf, costPath, weekStart, sandboxText, sandboxPosture, effectiveSandbox, SANDBOX_MODES, SANDBOX_NETWORKS, toggleArchived, costLoader} from '../src/lib/projects.js';
 import {nestSessions, groupSessions, sessionCounts, projectFilterOptions} from '../src/lib/sessions.js';
 import {sanitize} from '../src/lib/prefs.js';
 
@@ -128,7 +128,7 @@ test('t_38e39d45 cost loader: Refresh reloads every row still on screen, includi
 test('m736 sandbox words and archive toggle', () => {
   assert.equal(sandboxText(null), null);
   const trusted = sandboxText({mode: 'off', network: 'none'});
-  assert.equal(trusted.mode, 'Trusted local');
+  assert.equal(trusted.mode, 'Off (trusted local)');
   assert.equal(trusted.net, 'network setting: none');
   assert.match(trusted.detail, /If the controller allows an unconfined run, it has no filesystem isolation/);
   assert.match(sandboxText({mode: 'best_effort'}).detail, /may allow an unconfined run/i);
@@ -198,4 +198,53 @@ test('m736 prefs: grouped sessions default on, flat persists, archived projects 
   assert.equal(sanitize({sessionsGrouped: false}).sessionsGrouped, false);
   assert.deepEqual(sanitize({archivedProjects: ['a', 'a', 3, '']}).archivedProjects, ['a']);
   assert.equal(sanitize({view: 'projects'}).view, 'projects');
+});
+
+const EFF = (mode, network, reason = null, note = null) => ({effective_sandbox: {mode, network, reason, note}, sandbox: {mode: 'off', network: 'host'}});
+
+test('effective sandbox: only a complete answer of the controller counts', () => {
+  for (const s of [null, {}, {sandbox: {mode: 'off', network: 'host'}}, {effective_sandbox: null}, {effective_sandbox: {mode: 'off'}}, {effective_sandbox: {mode: 'x', network: 'host'}}, {effective_sandbox: {mode: 'off', network: 'mesh'}}])
+    assert.equal(effectiveSandbox(s), null, JSON.stringify(s));
+});
+
+test('effective sandbox: the saved setting applies and gives one line', () => {
+  const words = (mode, network) => { const e = effectiveSandbox(EFF(mode, network)); assert.equal(e.kind, 'saved'); assert.equal(e.why, ''); assert.equal(e.link, null); return e.text; };
+  assert.equal(words('required', 'none'), 'Commands run in the sandbox without network.');
+  assert.equal(words('required', 'host'), 'Commands run in the sandbox with the host network.');
+  assert.match(words('best_effort', 'none'), /in the sandbox without network\. If the sandbox is not available/);
+  const host = effectiveSandbox(EFF('off', 'host'));
+  assert.equal(host.kind, 'host');
+  assert.match(host.text, /on the host, without a sandbox/);
+});
+
+test('effective sandbox: each reason says what applies, why and what to do', () => {
+  const view = (...a) => effectiveSandbox(EFF(...a));
+  const specialists = view('required', 'none', 'specialists', 'note');
+  assert.equal(specialists.kind, 'overruled');
+  assert.equal(specialists.text, 'Commands run in the sandbox without network.');
+  assert.match(specialists.why, /specialist profiles/); assert.match(specialists.fix, /project without specialist profiles/);
+  assert.equal(specialists.link.cc, 'profiles');
+
+  const unverified = view('required', 'none', 'unverified');
+  assert.equal(unverified.kind, 'overruled'); assert.match(unverified.why, /cannot check/); assert.equal(unverified.link.cc, 'profiles');
+
+  for (const [reason, word] of [['offline', /offline/], ['local_only', /local-only/]]) {
+    const limited = view('required', 'none', reason), refused = view('off', 'none', reason);
+    assert.equal(limited.kind, 'overruled'); assert.match(limited.why, word); assert.match(limited.link.href, /^https:/);
+    assert.equal(refused.kind, 'refused'); assert.equal(refused.text, 'Commands are refused.'); assert.match(refused.why, word);
+    assert.match(refused.fix, /Required/);
+  }
+  const keys = view('required', 'host', 'ssh_keys'), refused = view('off', 'host', 'ssh_keys');
+  assert.equal(keys.kind, 'overruled'); assert.equal(keys.text, 'Commands run in the sandbox with the host network.'); assert.equal(keys.link.view, 'hosts');
+  assert.equal(refused.kind, 'refused'); assert.match(refused.why, /SSH keys/);
+  assert.equal(refused.fix, 'Set the sandbox mode to Required to run commands in the sandbox. To run them without the sandbox, remove the key files from ssh-keys/ in the controller state directory; the hosts that use them then stop working.');
+
+  const open = view('off', 'host', 'unconfined');
+  assert.equal(open.kind, 'host'); assert.match(open.why, /Network None has no effect/);
+});
+
+test('effective sandbox: a reason that this panel does not know shows the note of the controller', () => {
+  const e = effectiveSandbox(EFF('off', 'none', 'quarantine', 'The project is in quarantine.'));
+  assert.equal(e.kind, 'overruled'); assert.equal(e.why, 'The project is in quarantine.');
+  assert.doesNotMatch(e.text, /run on the host|refused/, 'mode off with an unknown reason claims nothing');
 });
