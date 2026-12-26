@@ -68,6 +68,9 @@
 - The full `cargo test -p harness` build needs about 30 GiB for the test binaries. When the disk is short, run the integration tests in batches with `--test <name>` and delete each batch's binaries from `debug/deps`.
 - Use the newest crate version that meets the dependency cooldown. Check `cargo search <crate> --limit 1` before adding a crate.
 - In Rust tests, give a wait for something that must come at least 60 seconds (`TEST_WAIT`), and date fixture events some minutes ahead. A loaded disk makes shorter limits fail. Keep `TMPDIR` short: a socket path has a limit of about 108 characters.
+- Start test commands of a script in the foreground. A background job of a shell script ignores SIGINT, and the interrupt test of `project-clone` then fails.
+- `scripts/test-release-desktop.py` starts the packaged app. On a developer host, unset `WAYLAND_DISPLAY`, use `xvfb-run -a dbus-run-session --`, and give the Flatpak its own `HOME`. If you do not, the test opens on the real desktop and changes the real app profile.
+- `lsp::stop_idle_servers` and similar process-wide functions affect tests that run at the same time. Tests that call them must share a lock.
 - For tests with loopback fixtures, set `NO_PROXY=127.0.0.1,localhost` and `no_proxy=127.0.0.1,localhost` inside the transient `systemd-run` user service. Also pass `--setenv=PATH` (or `-E PATH`): the user manager's default PATH has no `~/.cargo/bin`, so m38 cannot find `rust-analyzer`.
 - Use `Controller::open_fixture` in Rust tests. It seeds a local pricing catalog and disables downloads. For a spawned controller binary, seed with `Controller::seed_fixture_catalog` and set a loopback pricing URL. To check for accidental default pricing requests, run `python3 scripts/test-rust-offline-pricing.py`.
 
