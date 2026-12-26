@@ -124,6 +124,9 @@ pub struct Session {
 
 pub struct AuthStore {
     db: std::sync::Mutex<Connection>,
+    /// The sessions of the start of this process and of its sign-ins since. A
+    /// row that something else writes later is not one of them.
+    known: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
 }
 
 impl AuthStore {
@@ -166,8 +169,16 @@ impl AuthStore {
         ensure_session_use(&db)?;
         push::ensure_schema(&db)?;
         links::ensure_schema(&db)?;
+        let known = db
+            .prepare("SELECT token_hash FROM auth_sessions")
+            .and_then(|mut rows| {
+                rows.query_map([], |row| row.get::<_, [u8; 32]>(0))?
+                    .collect::<Result<_, _>>()
+            })
+            .map_err(storage_error)?;
         Ok(Self {
             db: std::sync::Mutex::new(db),
+            known: std::sync::Mutex::new(known),
         })
     }
 
@@ -366,6 +377,12 @@ impl AuthStore {
                 ],
             )
             .map_err(storage_error)?;
+        if inserted == 1 {
+            self.known
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(token_hash(&token));
+        }
         Ok((inserted == 1).then_some(Session {
             token,
             principal,
@@ -408,6 +425,35 @@ impl AuthStore {
             );
         }
         Ok(Some(principal))
+    }
+
+    /// False for a session that no sign-in of this process made and that was
+    /// not there when it started.
+    pub(crate) fn known_session(&self, token: &str) -> bool {
+        self.known
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&token_hash(token))
+    }
+
+    pub(crate) fn session_key(token: &str) -> [u8; 32] {
+        token_hash(token)
+    }
+
+    /// The principal of a session that did not end. It does not count as a use.
+    pub(crate) fn live_principal(&self, key: &[u8; 32]) -> Option<Principal> {
+        self.conn()
+            .query_row(
+                "SELECT p.id, p.name, p.role FROM auth_sessions AS s
+                 JOIN auth_principals AS p ON p.id = s.principal_id
+                 WHERE s.token_hash = ?1
+                   AND (s.last_used_at IS NULL OR s.last_used_at > ?2)",
+                params![key.as_slice(), Utc::now().timestamp() - IDLE_SECONDS],
+                read_principal,
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     /// Remove the sessions that ended without use, with their push

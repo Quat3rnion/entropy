@@ -110,12 +110,20 @@ impl InteractionStorage for SurrealStorage {
         timeout: Duration,
         cancel: Option<&crate::subagents::Cancellation>,
     ) -> Result<Interaction, String> {
-        let started = Instant::now();
+        let mut started = Instant::now();
         let mut guard = self.epoch.lock().map_err(|err| err.to_string())?;
         loop {
             let item = self.get(id)?.ok_or("interaction not found")?;
             if item.state != State::Pending {
                 return Ok(item);
+            }
+            if item.executing() {
+                started = Instant::now();
+                (guard, _) = self
+                    .changed
+                    .wait_timeout(guard, Duration::from_millis(100))
+                    .map_err(|e| e.to_string())?;
+                continue;
             }
             if let Some(reason) = cancel.and_then(|token| token.reason()) {
                 let expired: Option<String> = self.db.transaction::<_, String>(|tx| {
@@ -155,6 +163,17 @@ impl InteractionStorage for SurrealStorage {
                 .wait_timeout(guard, remaining.min(interval))
                 .map_err(|e| e.to_string())?;
         }
+    }
+
+    fn defer(&self, id: &str) -> Result<(), String> {
+        let _: Option<String> = self.db.transaction::<_, String>(|tx| {
+            tx.value(
+                "UPDATE ONLY type::record('entropy_interaction', $id) SET deferred=true
+                 RETURN VALUE data.id",
+                json!({"id":id}),
+            )
+        })?;
+        Ok(())
     }
 
     fn deferred_answers(

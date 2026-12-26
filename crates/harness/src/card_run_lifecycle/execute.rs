@@ -3590,6 +3590,13 @@ fn run_card_inner(
             if !read_only && implementation {
                 wiring.no_change = Some(&no_change);
                 wiring.acceptance_checks = &fields.acceptance_checks;
+                // A root script that ran after the earlier run is work of this card.
+                wiring.commands_ran = answers.iter().any(|item| {
+                    item.kind == crate::interactions::Kind::Root
+                        && item.answer.as_ref().is_some_and(|answer| {
+                            answer["run"] == "done" && answer["exit_code"] == 0
+                        })
+                });
             }
             let context = phase_context(read_only).with_wiring(wiring);
             let (loop_, policy) = match model_loop(phase.as_ref(), &context) {
@@ -4102,15 +4109,21 @@ fn run_card_inner(
                     .get(&id)?
                     .ok_or("interaction not found")?;
                 if item.state == crate::interactions::State::Pending {
-                    let _ = controller.notifications.append(
-                        crate::notifications::NotificationKind::Question,
-                        "Waiting for the operator",
-                        &item.payload["questions"][0]["question"]
-                            .as_str()
-                            .map_or_else(|| reason.clone(), |action| format!("{reason}\n{action}")),
-                        Some(card_id),
-                        item.session_id.as_deref(),
-                    );
+                    // A root request has had its one notification.
+                    if item.kind != crate::interactions::Kind::Root {
+                        let _ = controller.notifications.append(
+                            crate::notifications::NotificationKind::Question,
+                            "Waiting for the operator",
+                            &item.payload["questions"][0]["question"]
+                                .as_str()
+                                .map_or_else(
+                                    || reason.clone(),
+                                    |action| format!("{reason}\n{action}"),
+                                ),
+                            Some(card_id),
+                            item.session_id.as_deref(),
+                        );
+                    }
                 } else {
                     controller.resume_interaction(&item)?;
                 }

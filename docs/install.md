@@ -568,6 +568,130 @@ the project's trusted `web/node_modules/playwright-core/browsers.json` in
 the verification inputs below. It gets Chrome for Testing 145.0.7632.6 from
 the official source. The host must provide the browser's shared libraries.
 
+## Root requests
+
+An agent in chat or in a card run can ask to run one exact Bash script as
+root. It uses the `root_request` tool. The target is the controller computer
+(`local`) or `user@host` over SSH. Plan mode, read-only agents and agents
+without `managed_shell` do not have the tool. Windows controllers and Android
+do not have this function.
+
+Sign-in must be on. While it is off, the tool is refused and no page can
+approve, because any process on the computer can act as the local panel.
+
+A signed-in Admin or Owner approves each request in the Inbox, the chat or the
+card. **Run as root** is available after you scrolled the script to its end.
+The view shows the machine, the script, the reason, how to undo it, and the SHA-256 of
+each file that the script uses. Invisible characters show as code points. The
+controller runs exactly the approved script one time. The script reads the
+approved copies of the files from the directory `$ROOT_FILES`. It has no input.
+
+Requirements:
+
+- The login user needs `sudo`, or the login user is root. `sudo` with
+  `requiretty`, with a second factor (2FA) or with a fingerprint reader that
+  asks before the password does not work with a password. When `sudo` passes
+  without asking for the password, Entropy does not hold it. The script gets no
+  terminal, also with `use_pty`.
+- For SSH, the host key must already be in `~/.ssh/known_hosts` of the
+  controller user. Entropy does not accept a new host key. It uses no SSH
+  agent and no forwarding. It uses the identity file of the request, or the
+  default identity files of the controller user.
+- The machine needs `bash`, `sha256sum`, `timeout` and `setsid`.
+- SSH sends a check every 5 seconds and gives up after 3 without an answer. The
+  time limit of the request also applies on the machine when the connection is
+  lost.
+- When the script ended and a background process still holds its output, Entropy
+  waits 5 seconds, then reports the exit code and says that a background process
+  still runs.
+
+The password is not stored. It stays in the memory of the controller for at
+most 30 minutes, for one card (or chat session) and one machine. The wall clock
+and the monotonic clock both count, so a computer that slept does not extend the
+time. To use the held password, the approval needs the same operator, the same
+sign-in and a cookie that only the browser got that typed it. Entropy forgets the
+password when the card run ends, when you select **Forget**, when you sign out,
+when your sign-in ends or your role changes, after a wrong password, and when the
+controller stops. Entropy takes at most three passwords for one request. Each
+wrong password can count for the account lockout of the machine.
+
+#### HTTPS
+
+Entropy takes a `sudo` password only when it did not cross the network
+unencrypted: from a page on the computer that runs the controller (address
+`127.0.0.1`, `localhost` or `[::1]`), or over HTTPS. With plain HTTP from another
+device, the view shows no password field. You can still read and decline, and
+approve a request that needs no password.
+
+For HTTPS, use a reverse proxy that sends `X-Forwarded-Proto: https` and passes
+`Host`. A proxy on the computer of the controller is trusted. For a proxy at
+another address, for example the gateway of a container network, set
+`ENTROPY_TRUSTED_PROXY` to its IP address (several: with commas).
+
+The script runs with no input, with umask 022 and with the PATH of root, which
+includes `/usr/local/bin`. **Stop**, the time limit (default 300 seconds), a lost
+SSH connection and a controller stop all send TERM and then KILL to the process
+group of the script. A process that left that group can still run. If the
+controller stops during a run, the result is unknown and Entropy does not run the
+script again.
+
+Only an Operator, Admin or Owner sees the output of a root script in the
+interaction list, the transcripts and the live card stream. A model can quote the
+output in its answer.
+
+After a controller restart, a sign-in from before the restart can approve. A
+sign-in that something else writes into `auth.db` while the controller runs
+cannot.
+
+### The login account of the target
+
+Trust the login account of the target before you type its password. An agent
+that already has a shell in this account can change its startup files or watch
+its processes, and so catch the password. Entropy sends the password only after
+`sudo` shows the prompt of the request, but that does not stop such an agent.
+Entropy does not detect whether an agent used the account before.
+
+For a machine that agents use often, use one of these instead of a password:
+
+- A key-only root login, so that no password exists. Put a key for this use in
+  `/root/.ssh/authorized_keys`, set `PermitRootLogin prohibit-password` in the
+  SSH server, and ask for the target `root@host` with that identity file. Each
+  run still needs your approval. A key that the controller user can read also
+  lets an agent with the sandbox off log in without approval, so set the sandbox
+  mode to `required`.
+- A narrow `sudo` rule for one task that root owns. The agent runs it with
+  `sudo -n` in its own shell, without `root_request` and without approval:
+
+  ```
+  # /etc/sudoers.d/deploy (edit with visudo -f)
+  deploy ALL=(root) NOPASSWD: /usr/local/sbin/restart-app ""
+  ```
+
+  The script and its directory must belong to root, and only root can write
+  them. The `""` refuses arguments.
+
+`root_request` takes `sudo` only from `/usr/bin`, `/run/wrappers/bin`,
+`/usr/local/bin` or `/bin`, when root owns it and it is setuid. The target also
+needs `base64`.
+
+The server process on Linux is not dumpable. Other processes of the controller
+user cannot read its memory or its `/proc/<pid>/exe`, and it writes no core
+file. Use `sudo` to compare the running binary. The environment variable
+`ENTROPY_ALLOW_PROCESS_READ=1` turns this protection off. Use it only for tests:
+with it, an agent with the sandbox off can read a password from memory.
+
+### What this does not protect
+
+With the sandbox off, agents run as the same user as Entropy. This protects
+against mistakes, not against software that attacks your account.
+
+The approval controls what the controller runs as root for an agent. It does
+not limit an agent whose commands are not in the sandbox. Such an agent has
+all the rights of the controller user. It can log in as root where an SSH key
+of that user permits it, use a `sudo` rule without a password, change
+`~/.ssh/known_hosts`, and possibly read the memory of the controller. Use the
+sandbox mode `required` to limit agent commands.
+
 ## Optional verification inputs for trusted local projects
 
 On Linux, the controller can use a read-only compiler cache and run web

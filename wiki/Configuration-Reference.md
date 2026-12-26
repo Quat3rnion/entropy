@@ -14,7 +14,9 @@ This page lists operator-facing environment variables and profile defaults. Set 
 | `ENTROPY_LISTEN` | `127.0.0.1:8080`; container and app launchers set their own addresses. |
 | `ENTROPY_MDNS` | Unset; advertise `_entropy._tcp.local.` only when `ENTROPY_LISTEN` binds a non-loopback address and `ENTROPY_WEB_DIR` is set. Set to `1` to force the advertisement on, or `0` to turn it off. |
 | `ENTROPY_MDNS_NAME` | Unset; the advertisement uses the host name as its instance name. Set a name to override it. |
+| `ENTROPY_TRUSTED_PROXY` | Unset; a reverse proxy on the same computer is trusted to state HTTPS. Set the IP addresses of other proxies, with commas, so that a root password is accepted through them. |
 | `ENTROPY_CAPACITY` | `2` worker slots. |
+| `ENTROPY_ALLOW_PROCESS_READ` | Unset; on Linux the server process is not dumpable, so other processes of its user cannot read its memory. Set to `1` only for tests. |
 | `ENTROPY_BUILD_COMMANDS` | Unset; the builtin build command list is used. A comma-separated list of command prefixes that take a build slot. It applies only until the settings are saved in Control Center. See [Resource Guard](Resource-Guard). |
 | `ENTROPY_WEB_DIR` | Unset; the controller serves the API only and does not advertise itself with mDNS. Set a panel directory to serve the web UI. The desktop and Android apps connect to an address that serves the panel. |
 | `ENTROPY_REQUIRE_AUTH` | Unset; sign-in is off on a new standalone controller. Set to `1` to require sign-in. |

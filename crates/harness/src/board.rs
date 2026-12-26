@@ -977,6 +977,16 @@ impl Board {
             .map_err(board_io)
     }
 
+    /// The audit of a root request: who approved what and how it ended.
+    pub(crate) fn record_root(
+        &self,
+        card_id: &str,
+        kind: &str,
+        detail: &str,
+    ) -> Result<(), BoardError> {
+        Self::event(&*self.lock()?, card_id, kind, detail)
+    }
+
     pub(crate) fn record_schedule_failure(
         &self,
         card_id: &str,

@@ -1,9 +1,9 @@
-// Operator interactions (M7.31): question forms, rendered pages and secret requests that an agent raises and the operator answers. The
-// controller (backend M58) stores each one as a row {id, kind: question|render|secret, project_id, card_id, session_id, agent, payload,
+// Operator interactions (M7.31): question forms, rendered pages and secret requests that an agent raises and the operator answers, and requests for root. The
+// controller (backend M58) stores each one as a row {id, kind: question|render|secret|root, project_id, card_id, session_id, agent, payload,
 // state: pending|answered|declined|expired, answer, summary, created_at, answered_at}. These helpers build the answer bodies, the sandboxed
 // page document and its message bridge, and the inbox rows. Pure: no DOM, no fetch.
 
-export const KINDS = ['question', 'render', 'secret'];
+export const KINDS = ['question', 'render', 'secret', 'root'];
 export const STATES = ['pending', 'answered', 'declined', 'expired'];
 const str = v => (typeof v === 'string' ? v : v === null || v === undefined ? '' : String(v));
 const enc = encodeURIComponent;
@@ -41,9 +41,10 @@ export function titleOf(row) {
   if (row?.kind === 'question') { const q = Array.isArray(p.questions) ? p.questions[0] : null; return str(q?.header) || str(q?.question) || 'Question'; }
   if (row?.kind === 'render') return str(p.title) || 'Page';
   if (row?.kind === 'secret') return str(p.label) || 'Secret';
+  if (row?.kind === 'root') return p.spec?.target?.host ? `root on ${str(p.spec.target.host)}` : 'root';
   return 'Interaction';
 }
-export const KIND_LABEL = {question: 'question', render: 'page', secret: 'secret', unknown: 'interaction'};
+export const KIND_LABEL = {question: 'question', render: 'page', secret: 'secret', root: 'root', unknown: 'interaction'};
 
 /** A recorded transcript entry (role "interaction"): text JSON {id, kind, title}. null when it is not one. */
 export function parseEntry(text) {

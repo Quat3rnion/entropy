@@ -1527,6 +1527,10 @@ impl AgentLoop {
             "\n\nTools: read returns up to 2000 numbered lines. For long lines or saved grep output, use byte_offset/max_bytes and follow the continuation offset. grep saves all matching lines and returns a bounded preview with totals and the saved path. Use a narrow glob for a faster search. symbol_navigation finds definitions. attributed_edit prefers old_string/new_string exact replacement: old_string must match exactly once unless replace_all is true; it returns a bounded diff, and on failure tells you why (not found, or ambiguous with the first match location) so you can retry with more context. managed_shell is confined: only allowed paths are applied; it reports exit status, applied and denied paths, stderr and truncation. Check your work: run tests or diagnostics after edits, and verify the diff the edit returns matches your intent.",
         );
             }
+            if tool_call_policy::offers_root_request(context) {
+                system.push_str("\n\n");
+                system.push_str(crate::root_access::RULE);
+            }
             if let Some(gate) = &completion {
                 system.push_str(&gate.instructions());
             }
@@ -1614,9 +1618,10 @@ impl AgentLoop {
                     .map_err(|e| AgentError::Tool(e.to_string()))?;
             }
         }
-        let trace_session = wiring
-            .traces
-            .and_then(|store| store.start(&agent_name, audit_goal).ok());
+        let trace_session = wiring.traces.and_then(|store| {
+            let goal = crate::root_access::without_output(audit_goal);
+            store.start(&agent_name, &goal).ok()
+        });
         let trace_id = trace_session.as_ref().map(|trace| trace.id.clone());
         let audit_context_edit = |edit: crate::working_context::EditRecord<'_>| {
             use crate::tools::ToolError;
@@ -2963,6 +2968,7 @@ impl AgentLoop {
                                             | "ask_operator"
                                             | "render"
                                             | "secret_request"
+                                            | "root_request"
                                             | "notify"
                                             | "browser"
                                             | "web_fetch"

@@ -514,3 +514,8 @@ pub(crate) fn has_local_keys(state: &Path) -> bool {
         Err(err) => err.kind() != std::io::ErrorKind::NotFound,
     }
 }
+
+/// The redaction of command output: private keys and known credential forms.
+pub(crate) fn redact_output(output: &str) -> String {
+    ssh::redact(output)
+}

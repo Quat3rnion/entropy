@@ -128,3 +128,30 @@ API clients can list metadata at `GET /api/workstations/{project}/{agent}/snapsh
 Use one UUID per confirmed restore. The controller does not run a recorded request again. Snapshots from before this feature have no workstation record and do not appear in the list.
 
 See [Cards and the Board](Concepts-Cards-and-the-Board), [Card Run Lifecycle](Concepts-Card-Run-Lifecycle), and the [kanban workflow guide](https://github.com/Quat3rnion/entropy/blob/main/docs/kanban-workflow.md).
+
+## When the agent needs root
+
+The agent asks with a root request. The card shows **Waiting for you: root on** and the machine name, and you get one notification.
+
+1. Turn on sign-in and sign in as Admin or Owner. Without sign-in an agent cannot ask for root. Expected result: the actions on the request are available.
+2. Read the machine, the script, the reason, the undo text and the files. Expected result: you know what runs as root.
+3. Enter the sudo password if the view asks for it, scroll the script to its end, then select **Run as root**. Or select **Decline**, write a note to the agent and select **Send decline**. Expected result: the script runs one time, or nothing runs.
+4. If the run waited, the card returns to Ready. Start it. Expected result: the agent gets the exit code and the output, or your note.
+
+Entropy takes a password only on the computer that runs it, or over HTTPS.
+
+Type a password only if you trust the login account of the target. Software that runs as that account can catch it.
+
+For a machine that agents use often, use a key-only root login instead. Each run still needs your approval. On the machine:
+
+    # /etc/ssh/sshd_config.d/root-key.conf
+    PermitRootLogin prohibit-password
+
+Add the public key to /root/.ssh/authorized_keys and ask for the target root@host with that identity file.
+
+For one fixed task without approval, a narrow sudo rule is possible. The script and its directory must belong to root:
+
+    # /etc/sudoers.d/deploy (edit with visudo -f)
+    deploy ALL=(root) NOPASSWD: /usr/local/sbin/restart-app ""
+
+With the sandbox off, agents run as the same user as Entropy. This protects against mistakes, not against software that attacks your account. See [Controller and Trust](Concepts-Controller-and-Trust).

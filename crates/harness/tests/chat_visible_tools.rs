@@ -307,6 +307,7 @@ const GOLDEN: &[&str] = &[
     "resource_run",
     "resource_status",
     "resource_wait",
+    "root_request",
     "runbook",
     "schedule",
     "secret_request",

@@ -9,6 +9,7 @@
   import OpenUI from './OpenUI.svelte';
   import HtmlFrame from './HtmlFrame.svelte';
   import RoleNeed from './RoleNeed.svelte';
+  import RootRequest from './RootRequest.svelte';
   import {ui, submit, need, interactionResolved} from '../lib/store.svelte.js';
   import {api, post, outcomeUnknown} from '../lib/api.js';
   import {relTime, clock, redactText} from '../lib/format.js';
@@ -31,7 +32,8 @@
     id; given; untrack(() => {
       if (given) row = normalizeRow(given);
       else if (seed?.payload && !row) row = rowFromFrame({id, kind: seed.kind, payload: seed.payload});
-      if (!row || !given && !seed?.payload) load();
+      // A root request shows its agent, time and run state, which only the stored row has.
+      if (!row || !given && !seed?.payload || !given && row.kind === 'root') load();
     });
   });
   // The stream reported a resolution (or the payload was only a frame): read the stored row for its outcome.
@@ -169,6 +171,7 @@
         </form>
       {:else if row.state === 'answered'}<p class="note ok slim" role="status" data-ia-stored>Stored as <code>{row.answer?.name ?? 'a named secret'}</code>.</p>{/if}
     </div>
+  {:else if kind === 'root'}<RootRequest {row} onrow={r => { const ended = row.state === 'pending' && r.state !== 'pending'; row = r; if (ended) { onresolved?.(r); interactionResolved(r); } }} />
   {:else}<p class="note warn slim" role="status">This controller sent an interaction kind this page does not know.</p>{/if}
 
   {#if row && row.state === 'declined'}<p class="note slim" role="status" data-ia-declined>Declined. The agent was told that you declined.</p>{/if}

@@ -29,6 +29,10 @@ Options:
 ";
 
 fn main() {
+    // First: the controller can hold a `sudo` password in memory.
+    if let Err(error) = harness::root_access::protect_process_memory() {
+        eprintln!("entropy-server: cannot protect the process memory: {error}");
+    }
     let state =
         std::env::var("ENTROPY_STATE_DIR").unwrap_or_else(|_| "/var/lib/entropy".to_string());
     let addr = std::env::var("ENTROPY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_string());

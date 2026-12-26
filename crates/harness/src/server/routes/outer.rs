@@ -1033,6 +1033,13 @@ group! {
         ("POST", "/api/interactions/{id}/decline", Operator, NoBody, "200", "Interaction"),
         ("POST", "/api/interactions/{id}/secret", Operator),
     }
+    PostRootRequests {
+        ("POST", "/api/root-requests/{id}", Admin, Json("RootApprove"), "200", "Interaction"; signed_in; interactive; max_body_bytes [8192]),
+        ("POST", "/api/root-requests/{id}/view", Admin, NoBody, "200", "RootRequestView"; signed_in; interactive),
+        ("POST", "/api/root-requests/{id}/decline", Admin, Json("RootDecline"), "200", "Interaction"; signed_in; interactive; max_body_bytes [8192]),
+        ("POST", "/api/root-requests/{id}/stop", Admin, NoBody, "200", "Interaction"; signed_in; interactive),
+        ("POST", "/api/root-requests/{id}/forget", Admin, NoBody, "200", "RootForgotten"; signed_in; interactive),
+    }
 }
 
 group! {

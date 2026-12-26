@@ -426,6 +426,7 @@ impl Profile {
                     | "web_fetch"
                     | "web_lookup"
                     | "secret_request"
+                    | "root_request"
                     | "runbook"
             ) && self.config.permissions.advertises(&self.project_id, name))
     }

@@ -102,6 +102,11 @@ impl Transport {
     }
 }
 
+/// The reads that can hold the output of a root script.
+fn holds_root_output(route: &str) -> bool {
+    route.starts_with("/api/interactions") || route.ends_with("/transcript")
+}
+
 #[cfg(test)]
 mod timer_tests;
 
@@ -164,6 +169,8 @@ pub struct Api {
     panel: Option<panel::Panel>,
     local_origin: Option<std::net::SocketAddr>,
     phone_token: Option<String>,
+    /// Proxies on other addresses whose HTTPS statement is trusted.
+    trusted_proxies: Vec<std::net::IpAddr>,
     /// Launch-scoped loopback proof for interactive routes while sign-in is
     /// off. The panel carries it in a SameSite=Strict cookie; the value is
     /// never derivable from a request an attacker can forge.
@@ -197,6 +204,10 @@ impl Api {
             .naming_owner
             .get_or_init(|| Arc::downgrade(&controller));
         let require_auth = Self::require_auth_setting();
+        if require_auth {
+            controller.root.require_sign_in();
+        }
+        crate::root_access::watch(&controller);
         Self {
             push_relay: std::env::var("ENTROPY_PUSH_RELAY_ORIGIN")
                 .ok()
@@ -206,6 +217,12 @@ impl Api {
             panel: None,
             local_origin: None,
             phone_token: None,
+            trusted_proxies: std::env::var("ENTROPY_TRUSTED_PROXY")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|address| address.trim().parse::<std::net::IpAddr>().ok())
+                .map(|address| address.to_canonical())
+                .collect(),
             interactive_token: format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
             listen_address: std::sync::OnceLock::new(),
             open_listen: Self::allow_open_listen(),
@@ -239,6 +256,7 @@ impl Api {
     /// particular, a browser cannot reach setup through a rebinding hostname.
     pub fn with_local_origin(mut self, address: std::net::SocketAddr) -> Self {
         self.require_auth = true;
+        self.controller.root.require_sign_in();
         self.local_origin = Some(address);
         self
     }
@@ -734,6 +752,42 @@ impl Api {
         proof: Option<&str>,
         transport: Option<Transport>,
     ) -> (u16, String) {
+        let issued = Default::default();
+        self.dispatch_call(
+            method, path, body, token, proof, transport, None, &issued, true,
+        )
+    }
+
+    /// A call of a browser that keeps the step-up cookie of a root approval.
+    /// The third value is a new token for that cookie.
+    #[doc(hidden)]
+    pub fn handle_with_stepup(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        token: Option<&str>,
+        stepup: Option<&str>,
+    ) -> (u16, String, Option<String>) {
+        let issued = std::cell::RefCell::new(None);
+        let (status, text) =
+            self.dispatch_call(method, path, body, token, None, None, stepup, &issued, true);
+        (status, text, issued.into_inner())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_call(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        token: Option<&str>,
+        proof: Option<&str>,
+        transport: Option<Transport>,
+        stepup: Option<&str>,
+        issued: &std::cell::RefCell<Option<String>>,
+        private: bool,
+    ) -> (u16, String) {
         let route = path.split('?').next().unwrap_or(path);
         let parts: Vec<_> = route.trim_matches('/').split('/').collect();
         if self.controller.on_phone() && phone_endpoint_forbidden(method, &parts) {
@@ -769,11 +823,38 @@ impl Api {
             token,
             proof,
             transport,
+            stepup,
+            issued,
+            private,
         };
-        match entry {
+        let (status, text) = match entry {
             Some(entry) => entry.dispatch(self, &call),
             None => not_found("not found"),
+        };
+        if status == 200 && method == "GET" && holds_root_output(route) {
+            return (status, self.for_role(token, text));
         }
+        (status, text)
+    }
+
+    /// Whether this caller sees the output of root scripts.
+    fn sees_root_output(&self, token: Option<&str>) -> bool {
+        !self.auth_required()
+            || token
+                .and_then(|token| self.controller.auth.session(token).ok().flatten())
+                .is_some_and(|principal| principal.role >= crate::auth::Role::Operator)
+    }
+
+    fn for_role(&self, token: Option<&str>, text: String) -> String {
+        // The cheap test first: most answers hold no root request.
+        if !(text.contains("\"root\"") || text.contains("Root request for "))
+            || self.sees_root_output(token)
+        {
+            return text;
+        }
+        let mut value = parse_json(&text);
+        crate::root_access::hide_output(&mut value);
+        value.to_string()
     }
 
     /// One half of the interactive guard. With sign-in on, only a signed-in
@@ -1562,6 +1643,15 @@ impl Api {
                     && route.path == "/api/auth/password"
                     && self.controller.auth.has_owner().unwrap_or(true))
         });
+        // Without sign-in, any local process can get the loopback proof.
+        if entry.is_some_and(|route| route.path.starts_with("/api/root-requests"))
+            && !self.auth_required()
+        {
+            return Err((
+                403,
+                json!({"error": crate::root_access::SIGN_IN_FIRST}).to_string(),
+            ));
+        }
         if !signed_in && !self.auth_required() {
             let area = entry.and_then(|route| route.path.split('/').nth(2));
             if matches!(area, Some("hosts" | "runbooks" | "export"))
@@ -1696,6 +1786,9 @@ impl Api {
             },
             PostAuthLogout => {
                 if let Some(token) = token {
+                    if let Ok(Some(principal)) = auth.session(token) {
+                        self.controller.root.forget_user(&principal.name);
+                    }
                     if auth.revoke(token).is_err() {
                         return (
                             500,
@@ -1757,6 +1850,7 @@ impl Api {
             DeleteAuthUsersName => {
                 let name = &parts[3];
                 let name = percent_decode(name);
+                self.controller.root.forget_user(&name);
                 match auth.remove_principal(&name) {
                     Ok(true) => ok(json!({"removed": name})),
                     Ok(false) => not_found(&name),
@@ -1772,6 +1866,7 @@ impl Api {
                 let Ok(update) = serde_json::from_str::<RoleUpdate>(body) else {
                     return bad("Supply only a role: viewer, operator, admin, or owner.");
                 };
+                self.controller.root.forget_user(&percent_decode(parts[3]));
                 match auth.set_role(&percent_decode(parts[3]), update.role) {
                     Ok(Some(principal)) => ok(json!(principal)),
                     Ok(None) => not_found("User not found."),
@@ -2487,7 +2582,20 @@ impl Api {
             if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
                 let _ = request.respond(json_response(status, text));
             } else if let Some(stream) = self.controller.card_streams.active(card) {
-                respond_sse(request, |emit| stream.watch(emit));
+                let all = self.sees_root_output(token.as_deref());
+                respond_sse(request, |emit| {
+                    stream.watch(&mut |frame: &str| match frame
+                        .split_once("data: ")
+                        .filter(|(_, data)| !all && data.contains("Root request for "))
+                    {
+                        Some((head, data)) => {
+                            let mut value = parse_json(data.trim_end());
+                            crate::root_access::hide_output(&mut value);
+                            emit(&format!("{head}data: {value}\n\n"))
+                        }
+                        None => emit(frame),
+                    })
+                });
             } else {
                 let _ = request.respond(Response::empty(204));
             }
@@ -2604,14 +2712,32 @@ impl Api {
                 return;
             }
         }
-        let (status, text) = self.handle_with_proof(
+        let stepup = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("Cookie"))
+            .and_then(|header| {
+                header.value.as_str().split(';').find_map(|part| {
+                    let (name, value) = part.trim().split_once('=')?;
+                    (name == crate::root_access::STEPUP_COOKIE).then(|| value.to_string())
+                })
+            });
+        let issued = std::cell::RefCell::new(None);
+        let (status, text) = self.dispatch_call(
             &method,
             &path,
             &body,
             token.as_deref(),
             proof.as_deref(),
             Some(transport),
+            stepup.as_deref(),
+            &issued,
+            guard::private_transport(&request, &self.trusted_proxies),
         );
+        // The body of an approval can hold a password.
+        if request_parts.len() == 3 && request_parts[1] == "root-requests" {
+            zeroize::Zeroize::zeroize(&mut body);
+        }
         // A slow client must not keep the place while it takes the answer.
         drop(permit);
         if let Some(address) = sign_in_from.filter(|_| status == 401) {
@@ -2700,6 +2826,17 @@ impl Api {
                 if let Ok(header) = Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes()) {
                     response = response.with_header(header);
                 }
+            }
+        }
+        // No Path, so that the browser sends it to the root routes only, also
+        // behind a path prefix. No age, so that it ends with the browser.
+        if let Some(value) = issued.into_inner() {
+            let cookie = format!(
+                "{}={value}; HttpOnly; SameSite=Strict{secure}",
+                crate::root_access::STEPUP_COOKIE
+            );
+            if let Ok(header) = Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes()) {
+                response = response.with_header(header);
             }
         }
         if route == "/api/auth/logout" {

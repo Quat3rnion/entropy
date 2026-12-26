@@ -114,6 +114,7 @@ export function toolSummary(name, args, opts = {}) {
     }
     case 'render': return S(a.await === 'none' ? 'Show a page:' : 'Show a page and ask:', s('title'), a.ui ? 'openui-lang' : a.html ? 'HTML' : '', {mono: false});
     case 'secret_request': return S('Ask for a secret:', s('label'), a.env ? `as ${s('env')}` : '', {mono: false});
+    case 'root_request': return S('Ask for root:', s('target'), '', {mono: false});
     case 'notify': return S('Notify the operator:', s('title'), a.level && a.level !== 'info' ? s('level') : '', {mono: false});
     case 'browser': {
       const act = s('action');
@@ -229,7 +230,7 @@ const FAMILY_OF = {
   browser: 'browser',
   board_inspect: 'work', schedule: 'work', session_recover: 'work', agent_message: 'work', task: 'work',
   memory: 'knowledge', dream: 'knowledge', skill_view: 'knowledge', skills_list: 'knowledge', skill_manage: 'knowledge',
-  question: 'ask', ask_operator: 'ask', render: 'ask', secret_request: 'ask', notify: 'ask',
+  question: 'ask', ask_operator: 'ask', render: 'ask', secret_request: 'ask', root_request: 'ask', notify: 'ask',
   mcp: 'mcp', provider_image_generate: 'image', provider_image_edit: 'image',
 };
 /** The family of a tool: {key, label, accent, icon}. Unknown tools are "other" (no accent). */

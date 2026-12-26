@@ -150,6 +150,7 @@ pub struct Controller {
     pub overrides: Arc<OverrideStore>,
     pub notifications: Arc<NotificationStore>,
     pub interactions: crate::interactions::InteractionStore,
+    pub root: crate::root_access::RootAccess,
     pub discord: crate::discord::Bridge,
     pub browser: crate::browser::Browser,
     pub(crate) interaction_wait: Option<std::time::Duration>,
@@ -453,6 +454,7 @@ impl Controller {
                 &storage,
             )?),
             interactions,
+            root: Default::default(),
             discord: crate::discord::Bridge::new(),
             browser: crate::browser::Browser::new(dir),
             interaction_wait: None,
@@ -572,6 +574,7 @@ impl Controller {
             // controller owns its running sessions and heartbeats.
             if alone {
                 crate::card_run_lifecycle::reconcile(&controller)?;
+                crate::root_access::recover(&controller);
                 controller.reconcile_orphan_sessions();
                 crate::goals::recover(&controller.schedules)?;
                 crate::best_of::recover(&controller)?;

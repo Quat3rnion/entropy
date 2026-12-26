@@ -95,6 +95,7 @@ const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 if (requested.includes('prefixed-proxy')) names.push('prefixed-proxy');
 if (requested.includes('readme')) names.push('readme');
 if (requested.includes('checkout')) names.push('checkout');
+names.push('root-request');
 const unknown = requested.filter(n => !names.includes(n));
 if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }
 const suites = names.filter(n => requested.includes(n)).map(n => require(`./suites/${n}.cjs`));

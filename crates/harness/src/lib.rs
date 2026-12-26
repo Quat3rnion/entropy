@@ -201,6 +201,7 @@ mod releases;
 pub mod repo_map;
 mod resource_guard;
 #[doc(hidden)]
+pub mod root_access;
 pub mod run_budget;
 mod run_context;
 mod run_services;

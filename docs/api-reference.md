@@ -324,6 +324,27 @@ be null. Reads need the viewer role. Answers need the operator role.
   "waiting for the operator" reason. An answer or a decline makes the card eligible again. It does not start the card. The next run
   receives `Operator answers:` in its goal.
 
+### Root requests
+
+The tool `root_request` makes a row of the kind `root`. See [Root requests](install.md#root-requests). Its payload holds
+`machine`, `login`, `reason`, `undo`, `digest` and `spec` (the target, the exact script, the files with their SHA-256 and the
+time limit). The generic answer and decline routes refuse this kind. All routes below need a signed-in Admin or Owner. While
+sign-in is off, they answer 403. An approval with a password sets the session cookie
+`entropy_stepup`. `use_held` needs it, with the same sign-in. Over a connection that is not
+loopback or HTTPS, a password and `use_held` get 403, and the view has `encrypted: false`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/root-requests/:id` | Approve. Body `{digest, password?, use_held?}`. It returns at once; the row stays `pending` with `answer.run` = `running`. |
+| POST | `/api/root-requests/:id/view` | `needs_password`, `held_until`, `running`, the card title and the readable file contents. |
+| POST | `/api/root-requests/:id/decline` | Body `{note?}`. |
+| POST | `/api/root-requests/:id/stop` | Stop the run. |
+| POST | `/api/root-requests/:id/forget` | Forget the held password. |
+
+The finished `answer` has `run` (`done`, `failed` or `unknown`), `exit_code`, `stdout`, `stderr`, `approved_by`,
+`approved_at`, `digest` and, when it applies, `message`. The card history records `root.approved`, `root.finished`,
+`root.declined` and `root.password_refused`.
+
 ## Browser screenshots
 
 | Method | Path | Purpose |

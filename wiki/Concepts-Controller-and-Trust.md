@@ -36,3 +36,7 @@ API clients use `PATCH /api/auth/users/{name}/role` to change a role:
 Treat repository files, issue text, plugin packages, and remote tool output as untrusted input. Review code and grants before you enable extensions. Keep SSH keys on the controller host, outside project files and transcripts.
 
 For role and route details, see [Control Center settings](https://github.com/Quat3rnion/entropy/blob/main/docs/settings.md), the [HTTP API reference](https://github.com/Quat3rnion/entropy/blob/main/docs/api-reference.md), and [SECURITY.md](https://github.com/Quat3rnion/entropy/blob/main/SECURITY.md).
+
+## Root rights
+
+An agent gets root rights only through a request that an Admin or Owner approves. The controller runs the exact approved script. Sign-in must be on. A sudo password stays in memory only. This does not limit an agent whose commands run outside the sandbox: it can log in as root where a key of the controller user permits it. See [Run a Card](Run-a-Card).

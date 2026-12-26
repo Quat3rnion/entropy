@@ -30,6 +30,11 @@ pub(super) struct Call<'a> {
     /// What the HTTP layer observed about the peer and headers. The access
     /// probe answers truthfully only for a direct loopback transport.
     pub transport: Option<super::Transport>,
+    /// The step-up cookie of a root approval, and the one to set.
+    pub stepup: Option<&'a str>,
+    pub issued: &'a std::cell::RefCell<Option<String>>,
+    /// A password on this request did not cross the network unencrypted.
+    pub private: bool,
 }
 
 pub(super) struct Route {

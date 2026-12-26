@@ -41,6 +41,33 @@ pub(super) fn forwarded_https(request: &Request) -> bool {
         .is_some_and(|scheme| scheme.trim().eq_ignore_ascii_case("https"))
 }
 
+/// Whether a password that the browser sends on this request stayed private:
+/// a direct request of this computer, or HTTPS at a proxy that the controller
+/// trusts (one on this computer, or one that the operator named).
+pub(super) fn private_transport(request: &Request, proxies: &[std::net::IpAddr]) -> bool {
+    let Some(peer) = request.remote_addr().map(|peer| peer.ip().to_canonical()) else {
+        return false;
+    };
+    if !forwarded(request) {
+        // The name too: a proxy that adds no header passes on the name.
+        return peer.is_loopback()
+            && header(request, "Host")
+                .and_then(host_name)
+                .is_some_and(|name| matches!(name.as_str(), "127.0.0.1" | "localhost" | "::1"));
+    }
+    let schemes: Vec<_> = request
+        .headers()
+        .iter()
+        .filter(|header| header.field.equiv("X-Forwarded-Proto"))
+        .flat_map(|header| header.value.as_str().split(','))
+        .collect();
+    (peer.is_loopback() || proxies.contains(&peer))
+        && !schemes.is_empty()
+        && schemes
+            .iter()
+            .all(|scheme| scheme.trim().eq_ignore_ascii_case("https"))
+}
+
 /// A request that a proxy passed on. Its peer is the proxy, not the client. A
 /// proxy that adds no header cannot be found this way.
 pub(super) fn forwarded(request: &Request) -> bool {

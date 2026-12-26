@@ -26,6 +26,8 @@ pub(crate) struct RunWiring<'a> {
     /// goes to the operator, never to automatic verification or approval.
     pub no_change: Option<&'a std::sync::Mutex<Option<String>>>,
     pub acceptance_checks: &'a [String],
+    /// A command that the operator approved ran for this run before it started.
+    pub commands_ran: bool,
     pub sessions: Option<&'a SessionRegistry>,
     pub session_id: Option<&'a str>,
     pub traces: Option<&'a TraceStore>,
@@ -148,6 +150,7 @@ impl<'a> RunWiring<'a> {
         Self {
             no_change: None,
             acceptance_checks: &[],
+            commands_ran: false,
             sessions: options.sessions,
             session_id: options.session_id,
             traces: options.traces,

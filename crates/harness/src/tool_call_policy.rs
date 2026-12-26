@@ -276,6 +276,37 @@ fn check_plan(read_only: bool, name: &str, args: &Value) -> Result<(), String> {
     }
 }
 
+fn shell_denied(run: &RunContext<'_>) -> Result<bool, Denial> {
+    let project = run.project().unwrap_or_default();
+    let mut sets = Vec::new();
+    if let Some(store) = run.permissions() {
+        sets.push(store.get(run.agent()).map_err(Denial::Rule)?);
+        for ancestor in run.ancestors() {
+            sets.push(store.get(ancestor).map_err(Denial::Rule)?);
+        }
+    }
+    Ok(sets
+        .iter()
+        .chain(run.ceilings())
+        .any(|set| !set.advertises(project, "managed_shell")))
+}
+
+/// A run that may ask for root: a chat or card worker on a system that can do
+/// it. Plan mode, the heartbeat and read-only agents may not.
+fn root_request_run(run: &RunContext<'_>) -> bool {
+    cfg!(all(unix, not(target_os = "android")))
+        && !run.platform().app_private()
+        && run.kind() != RunKind::Heartbeat
+        && !run.workspace_read_only()
+}
+
+/// Whether the prompt of a run names the root request tool.
+pub(crate) fn offers_root_request(run: &RunContext<'_>) -> bool {
+    let mut schema = vec![json!({"name": crate::root_access::TOOL, "input_schema": {}})];
+    schema = visible_tools(run, schema, None, true, false).unwrap_or_default();
+    !schema.is_empty()
+}
+
 pub(crate) fn visible_tools(
     run: &RunContext<'_>,
     schemas: Vec<Value>,
@@ -310,11 +341,12 @@ pub(crate) fn visible_tools(
             || !crate::profiles::memory_tool_available(run.profile(), name)
             || crate::working_context::is_tool(name) && !run.self_managed_context()
             || (run.workspace_read_only() && !planning_tool(name))
+            || (name == crate::root_access::TOOL && !root_request_run(run))
             || run
                 .profile()
                 .is_some_and(|profile| !profile.tool_available(name))
             || !run.allows(name)
-            || (name == "resource_run"
+            || (matches!(name, "resource_run" | "root_request")
                 && (!run.allows("managed_shell")
                     || run
                         .profile()
@@ -399,7 +431,8 @@ fn preflight(run: &RunContext<'_>, tool: &str, args: &Value) -> Result<(), Denia
 
 fn allowlist(run: &RunContext<'_>, tool: &str, editor: Option<&Editor<'_>>) -> Result<(), Denial> {
     if !run.allows(tool)
-        || (tool == "resource_run" && !run.allows("managed_shell"))
+        || (matches!(tool, "resource_run" | "root_request") && !run.allows("managed_shell"))
+        || (tool == crate::root_access::TOOL && !root_request_run(run))
         || (EDITOR_TOOLS.contains(&tool) && editor.is_none_or(|editor| !editor.supports(tool)))
     {
         return Err(Denial::Allowlist(format!(
@@ -708,6 +741,10 @@ fn decide_inner<'a>(
         )));
     }
     let denied = || Denial::Rule(format!("tool {tool} is denied for agent {}", run.agent()));
+    // Root rights are never wider than the shell of the agent.
+    if tool == crate::root_access::TOOL && shell_denied(run)? {
+        return Err(denied());
+    }
     let changed = || {
         Denial::Rule(format!(
             "tool {tool} permission changed while awaiting approval"

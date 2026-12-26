@@ -348,6 +348,7 @@ pub enum Builtin {
     Question,
     Render,
     SecretRequest,
+    RootRequest,
     Notify,
     Browser,
     BoardInspect,
@@ -426,6 +427,7 @@ impl Builtin {
             Self::Question => "question",
             Self::Render => "render",
             Self::SecretRequest => "secret_request",
+            Self::RootRequest => crate::root_access::TOOL,
             Self::Notify => "notify",
             Self::Browser => "browser",
             Self::BoardInspect => "board_inspect",
@@ -504,6 +506,7 @@ impl Builtin {
             Self::Question,
             Self::Render,
             Self::SecretRequest,
+            Self::RootRequest,
             Self::Notify,
             Self::Browser,
             Self::BoardInspect,
@@ -633,6 +636,7 @@ impl Builtin {
                 revision: None,
             })
         };
+        let mut root = None;
         let (kind, mut payload) = match self {
             Self::AskOperator => {
                 let prompt = Self::arg_str(args, "prompt")?;
@@ -717,6 +721,13 @@ impl Builtin {
                 }
                 (Kind::Secret, payload)
             }
+            Self::RootRequest => {
+                let mut prepared = crate::root_access::prepare(controller, project, args)
+                    .map_err(ToolError::Workspace)?;
+                let payload = std::mem::take(&mut prepared.payload);
+                root = Some(prepared);
+                (Kind::Root, payload)
+            }
             Self::Notify => {
                 let title = required_text(args, "title", 120)?;
                 let body = if args.get("body").is_some() {
@@ -782,17 +793,28 @@ impl Builtin {
         if let Some(profile) = ctx.services.profile.as_deref().filter(|p| p.specialist()) {
             payload["profile_id"] = json!(profile.id);
         }
-        let item = controller
-            .interactions
-            .create(
+        let item = match root {
+            Some(mut prepared) => {
+                prepared.payload = payload;
+                crate::root_access::create(
+                    controller,
+                    project,
+                    scope.card_id,
+                    scope.session_id,
+                    run.agent,
+                    prepared,
+                )
+            }
+            None => controller.interactions.create(
                 kind,
                 project,
                 scope.card_id,
                 scope.session_id,
                 run.agent,
                 payload,
-            )
-            .map_err(ToolError::Workspace)?;
+            ),
+        }
+        .map_err(ToolError::Workspace)?;
         // Persist the entry before sending the live event: a reconnect can
         // fetch the same row and see its current state.
         if let Some(session) = scope.session_id {
@@ -861,6 +883,7 @@ impl Builtin {
                 Kind::Question => "question",
                 Kind::Render => "render",
                 Kind::Secret => "secret request",
+                Kind::Root => "root request",
             };
             return make_result(format!(
                 "no answer within {interval}; the {what} stays open"
@@ -1819,7 +1842,12 @@ impl Builtin {
                     "web_lookup (no capable search provider configured; enable the web-search plugin or mark a Gemini provider capable)".to_string(),
                 ))
             }
-            Self::Question | Self::Render | Self::SecretRequest | Self::Notify | Self::Browser => {
+            Self::Question
+            | Self::Render
+            | Self::SecretRequest
+            | Self::RootRequest
+            | Self::Notify
+            | Self::Browser => {
                 let run = run.ok_or_else(|| {
                     ToolError::Workspace("operator tools require a controller run".into())
                 })?;
@@ -4723,6 +4751,20 @@ pub fn schema(name: &str) -> Option<Value> {
                 "save_as":{"type":"string","description":"Optional name under which to store it in this project; otherwise the controller generates one"}
             }),
             json!(["label","reason","env"]),
+        ),
+        "root_request" => (
+            "Ask to run one Bash script as root on this computer or on a machine over SSH. If a command needs root, use this tool: do not end with \"an administrator must do it\" and do not search for a way around root. An Admin reads the exact script and approves each request. The controller, not you, runs exactly those bytes one time and gives you the exit code and output. Ask for one complete, small step, with no prompts for input. You never see or send a password.",
+            json!({
+                "target": {"type":"string","description":"local (the controller computer), or user@host"},
+                "port": {"type":"integer","minimum":1,"maximum":65535,"description":"SSH port, default 22"},
+                "identity_file": {"type":"string","description":"Absolute path of the SSH identity file on the controller"},
+                "script": {"type":"string","description":"Exact Bash text, at most 16 KB. It runs with no input."},
+                "reason": {"type":"string","maxLength":1000,"description":"Why this needs root"},
+                "undo": {"type":"string","maxLength":2000,"description":"How to undo it, or why that is not possible"},
+                "files": {"type":"array","items":{"type":"string"},"maxItems":10,"description":"Absolute paths on the target that the script uses. The script reads the approved copies from the directory $ROOT_FILES, by file name."},
+                "timeout_secs": {"type":"integer","minimum":1,"maximum":3600,"default":300}
+            }),
+            json!(["target","script","reason","undo"]),
         ),
         "notify" => (
             "Send an operator notification without waiting. Use when blocked on the operator or when long work is done, not for routine progress.",

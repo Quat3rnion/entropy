@@ -21,6 +21,8 @@ pub enum Kind {
     Question,
     Render,
     Secret,
+    /// A request to run one exact script as root. See `root_access`.
+    Root,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,19 +51,72 @@ pub struct Interaction {
 }
 
 impl Interaction {
-    pub fn title(&self) -> &str {
-        title(self.kind, &self.payload)
+    /// A root request is named after its signed target, not a stored label.
+    pub fn title(&self) -> std::borrow::Cow<'_, str> {
+        if self.kind == Kind::Root {
+            return format!("root on {}", crate::root_access::signed_host(&self.payload)).into();
+        }
+        title(self.kind, &self.payload).into()
     }
 
     pub fn block_reason(&self) -> String {
+        if self.kind == Kind::Root {
+            return format!("Waiting for you: {} ({})", self.title(), self.id);
+        }
         format!("waiting for the operator: {} ({})", self.title(), self.id)
     }
 
+    /// An approved root request whose one run is in progress.
+    pub fn executing(&self) -> bool {
+        self.kind == Kind::Root
+            && self.state == State::Pending
+            && self.answer.as_ref().is_some_and(|a| a["run"] == "running")
+    }
+
+    fn root_output(&self) -> String {
+        let machine = crate::root_access::signed_host(&self.payload);
+        let answer = self.answer.clone().unwrap_or_default();
+        if self.state == State::Declined {
+            let note = answer["note"]
+                .as_str()
+                .map(|note| format!(" Note: {note}"))
+                .unwrap_or_default();
+            return format!("The operator declined the root request for {machine}.{note}\nDo not try another way to do this as root. Report that this step was not done.");
+        }
+        let mut text = format!(
+            "Root request for {machine}: {}.",
+            match answer["run"].as_str() {
+                Some("done") => "the script ran",
+                Some("failed") => "the script did not run",
+                _ => "the result is unknown",
+            }
+        );
+        if let Some(message) = answer["message"].as_str() {
+            text.push_str(&format!(" {message}"));
+        }
+        if let Some(code) = answer["exit_code"].as_i64() {
+            text.push_str(&format!("\nExit code: {code}"));
+        }
+        if let Some(digest) = answer["digest"].as_str() {
+            text.push_str(&format!("\nDigest: {digest}"));
+        }
+        for stream in ["stdout", "stderr"] {
+            if let Some(output) = answer[stream].as_str().filter(|s| !s.is_empty()) {
+                text.push_str(&format!("\n{stream}:\n{output}"));
+            }
+        }
+        text
+    }
+
     pub fn output(&self) -> String {
+        if self.kind == Kind::Root {
+            return self.root_output();
+        }
         if self.state == State::Declined {
             return "the operator declined to answer".into();
         }
         match self.kind {
+            Kind::Root => self.root_output(),
             Kind::Secret => format!(
                 "secret stored as {}",
                 self.answer
@@ -108,6 +163,7 @@ pub(crate) fn title(kind: Kind, payload: &Value) -> &str {
             .unwrap_or("Question"),
         Kind::Render => payload["title"].as_str().unwrap_or("Render"),
         Kind::Secret => payload["label"].as_str().unwrap_or("Secret"),
+        Kind::Root => payload["title"].as_str().unwrap_or("root"),
     }
 }
 
@@ -119,7 +175,8 @@ pub struct Filter<'a> {
     pub state: Option<State>,
 }
 
-type PrepareAnswer<'a> = Box<dyn FnOnce(&Interaction) -> Result<Option<Value>, String> + 'a>;
+pub(crate) type PrepareAnswer<'a> =
+    Box<dyn FnOnce(&Interaction) -> Result<Option<Value>, String> + 'a>;
 
 crate::store_facade::store_facade! {
 InteractionStore(InteractionStorage, SqliteInteractionStore) -> String;
@@ -133,6 +190,7 @@ InteractionStore(InteractionStorage, SqliteInteractionStore) -> String;
     pub(crate) fn wait_in_run(&self, id: &str, timeout: Duration, cancel: Option<&crate::subagents::Cancellation>) -> Result<Interaction, String>;
     pub(crate) fn deferred_answers(&self, project: &str, card: Option<&str>, session: Option<&str>) -> Result<Vec<Interaction>, String>;
     pub(crate) fn mark_delivered(&self, items: &[Interaction]) -> Result<(), String>;
+    pub(crate) fn defer(&self, id: &str) -> Result<(), String>;
 }
 
 #[derive(Debug)]
@@ -335,12 +393,22 @@ impl SqliteInteractionStore {
         timeout: Duration,
         cancel: Option<&crate::subagents::Cancellation>,
     ) -> Result<Interaction, String> {
-        let started = Instant::now();
+        let mut started = Instant::now();
         let mut conn = self.lock()?;
         loop {
             let item = Self::get_in(&conn, id)?.ok_or("interaction not found")?;
             if item.state != State::Pending {
                 return Ok(item);
+            }
+            // An approved script runs: its end, not this wait, decides. A stop
+            // reaches the run through the root service.
+            if item.executing() {
+                started = Instant::now();
+                (conn, _) = self
+                    .changed
+                    .wait_timeout(conn, Duration::from_millis(100))
+                    .map_err(|e| e.to_string())?;
+                continue;
             }
             if let Some(reason) = cancel.and_then(|token| token.reason()) {
                 conn.execute(
@@ -403,6 +471,13 @@ impl SqliteInteractionStore {
         }
         tx.commit().map_err(db_error)
     }
+
+    fn defer(&self, id: &str) -> Result<(), String> {
+        self.lock()?
+            .execute("UPDATE interactions SET deferred=1 WHERE id=?1", [id])
+            .map_err(db_error)?;
+        Ok(())
+    }
 }
 
 impl InteractionStore {
@@ -451,7 +526,8 @@ impl InteractionStore {
         Ok(item)
     }
 
-    fn resolve(
+    /// `State::Pending` updates the answer of an open item.
+    pub(crate) fn resolve(
         &self,
         id: &str,
         state: State,
@@ -459,14 +535,22 @@ impl InteractionStore {
         prepare: PrepareAnswer<'_>,
     ) -> Result<Interaction, String> {
         let item = self.storage.resolve(id, state, summary, prepare)?;
-        if let Some((log, _)) = &self.event_sink {
+        if let Some((log, _)) = self.event_sink.as_ref().filter(|_| state != State::Pending) {
+            // The event log keeps the exit code, not the output of a root script.
+            let mut answer = item.answer.clone();
+            if item.kind == Kind::Root {
+                if let Some(answer) = answer.as_mut().and_then(Value::as_object_mut) {
+                    answer.remove("stdout");
+                    answer.remove("stderr");
+                }
+            }
             log.record_decision(
                 &format!("interaction:{id}"),
                 Some(&item.project_id),
                 item.card_id.as_deref(),
                 "interaction.decision",
                 json!({"id":item.id,"kind":item.kind,"state":item.state,
-                    "answer": if item.kind == Kind::Secret { None } else {item.answer.clone()},
+                    "answer": if item.kind == Kind::Secret { None } else {answer},
                     "summary": if item.kind == Kind::Secret { None } else {item.summary.clone()},
                 }),
             );
@@ -488,6 +572,9 @@ impl InteractionStore {
                 if item.kind == Kind::Secret {
                     return Err("use the private secret endpoint for this interaction".into());
                 }
+                if item.kind == Kind::Root {
+                    return Err("use the root request endpoint for this interaction".into());
+                }
                 if item.kind == Kind::Question {
                     validate_question_answer(&item.payload, &answer)?;
                 }
@@ -502,7 +589,17 @@ impl InteractionStore {
     }
 
     pub fn decline(&self, id: &str) -> Result<Interaction, String> {
-        self.resolve(id, State::Declined, None, Box::new(|_| Ok(None)))
+        self.resolve(
+            id,
+            State::Declined,
+            None,
+            Box::new(|item| {
+                if item.kind == Kind::Root {
+                    return Err("use the root request endpoint for this interaction".into());
+                }
+                Ok(None)
+            }),
+        )
     }
 
     pub(crate) fn secret(

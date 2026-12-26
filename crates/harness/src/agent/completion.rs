@@ -38,7 +38,7 @@ impl Gate {
             last_edit_count: 0,
             checks: run.wiring().acceptance_checks.to_vec(),
             handoff_edits: None,
-            ran_commands: false,
+            ran_commands: run.wiring().commands_ran,
         })
     }
 
@@ -125,7 +125,8 @@ impl Gate {
         if output.starts_with("error:") {
             return;
         }
-        self.ran_commands |= call.name == "managed_shell";
+        self.ran_commands |= call.name == "managed_shell"
+            || (call.name == crate::root_access::TOOL && crate::root_access::ran_well(output));
         if call.name != "read" {
             return;
         }

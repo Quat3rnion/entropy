@@ -99,6 +99,9 @@ def main():
             "XDG_DATA_HOME": scratch + "/data",
             "XDG_CACHE_HOME": scratch + "/cache",
             "APPIMAGE_EXTRACT_AND_RUN": "1",
+            # check_runtime reads the mappings of the controller, which the
+            # controller does not allow to other processes by default.
+            "ENTROPY_ALLOW_PROCESS_READ": "1",
         }
         # The bundled controller must never refresh prices from models.dev.
         # Seed the same empty local catalog that Controller::seed_fixture_catalog
