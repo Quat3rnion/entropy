@@ -203,6 +203,7 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
     let project_id = goal.project_id.clone();
     let local_only = settings.local_only || settings.offline;
     let adapter = ProviderAdapter::new_admitted(provider, credential, schemas, None)
+        .single_request()
         .with_failover(
             permit,
             Failover {

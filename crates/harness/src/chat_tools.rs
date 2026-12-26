@@ -11,6 +11,8 @@
 //! loop (permissions, approvals, parallel calls, compaction) runs on a real
 //! model exactly as it runs on the scripted one.
 
+mod wire;
+
 use crate::agent::{
     AgentError, InferenceRoute, ModelAdapter, ModelMessage, ModelResponse, ModelUsage, Phase,
     Reply, StopKind, ToolCall,
@@ -216,22 +218,9 @@ fn request_status_error(
         });
     // Errors may echo credentials or input. Inspect only a short prefix for
     // classification, never include it in the resulting error.
-    let mut snippet = Vec::new();
+    let mut snippet = io.peeked.take();
     if matches!(status, 400 | 402 | 403 | 429) || status >= 500 {
-        let _ = io.run_cancellable(|| async {
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                while snippet.len() < ERROR_SNIPPET_BYTES {
-                    let Ok(Some(chunk)) = response.chunk().await else {
-                        break;
-                    };
-                    snippet.extend_from_slice(
-                        &chunk[..chunk.len().min(ERROR_SNIPPET_BYTES - snippet.len())],
-                    );
-                }
-            })
-            .await;
-            Ok(())
-        });
+        read_snippet(io, &mut response, &mut snippet);
     }
     let message = format!("HTTP {status}");
     let kind = classify_failure(Some(status), &redact_error(&snippet, secret));
@@ -308,6 +297,23 @@ fn request_status_error(
 }
 
 const ERROR_SNIPPET_BYTES: usize = 4096;
+
+fn read_snippet(io: &RequestIo<'_>, response: &mut reqwest::Response, snippet: &mut Vec<u8>) {
+    let _ = io.run_cancellable(|| async {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while snippet.len() < ERROR_SNIPPET_BYTES {
+                let Ok(Some(chunk)) = response.chunk().await else {
+                    break;
+                };
+                snippet.extend_from_slice(
+                    &chunk[..chunk.len().min(ERROR_SNIPPET_BYTES - snippet.len())],
+                );
+            }
+        })
+        .await;
+        Ok(())
+    });
+}
 
 /// The retry policy saved on one provider: extra attempts after the first and
 /// the first backoff step. Unset means one attempt, the same reading every
@@ -411,6 +417,34 @@ fn wait_for_retry(
     }
 }
 
+/// The longest wait for the first byte of a stream and between two of them. A
+/// local server can need long for a large prompt.
+const STREAM_IDLE: Duration = Duration::from_secs(900);
+/// Keep-alive lines reset the idle limit, so a stream has a total limit too.
+const STREAM_TOTAL: Duration = Duration::from_secs(6 * 3600);
+/// The total limit of a maintenance turn, which nothing can stop.
+const ONE_SHOT_TOTAL: Duration = Duration::from_secs(30 * 60);
+
+/// The client of a streamed reply. A long answer of a slow model needs an idle
+/// limit per read and a wide total limit. A configured request timeout stays
+/// the limit of the whole request.
+fn stream_client(
+    provider: Option<&ProviderConfig>,
+    idle: Duration,
+    total: Duration,
+) -> reqwest::ClientBuilder {
+    let configured = provider
+        .and_then(|provider| provider.request_timeout_secs)
+        .is_some_and(|secs| secs > 0);
+    // `provider_client` puts the configured value in place of the default.
+    let builder = provider_client(provider, Duration::from_secs(20), Some(total));
+    if configured {
+        builder
+    } else {
+        builder.read_timeout(idle)
+    }
+}
+
 /// Build a provider HTTP client with the given connect timeout and default
 /// whole-request timeout. A provider's `request_timeout_secs` and local-endpoint
 /// TLS opt-in are applied on top; a provider that sets neither keeps the
@@ -420,13 +454,15 @@ fn wait_for_retry(
 fn provider_client(
     provider: Option<&ProviderConfig>,
     connect: Duration,
-    default: Duration,
+    default: Option<Duration>,
 ) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(connect)
-        .timeout(default)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());
+    if let Some(default) = default {
+        builder = builder.timeout(default);
+    }
     if let Some(provider) = provider {
         if let Some(secs) = provider.request_timeout_secs.filter(|secs| *secs > 0) {
             builder = builder.timeout(Duration::from_secs(secs));
@@ -459,6 +495,10 @@ struct RequestIo<'a> {
     effort: std::cell::RefCell<Option<String>>,
     /// The provider refused replayed items: leave them out.
     no_replay: std::cell::Cell<bool>,
+    /// Error text already read from the answer in hand.
+    peeked: std::cell::RefCell<Vec<u8>>,
+    /// The request form and state of the run that sends this request.
+    wire: std::cell::RefCell<wire::Wire>,
 }
 
 impl<'a> RequestIo<'a> {
@@ -466,7 +506,7 @@ impl<'a> RequestIo<'a> {
     /// local-endpoint TLS opt-in are applied; unset settings keep the
     /// streaming defaults, so no provider changes behaviour until configured.
     fn provider_client_for(provider: Option<&ProviderConfig>) -> reqwest::ClientBuilder {
-        provider_client(provider, Duration::from_secs(20), Duration::from_secs(900))
+        stream_client(provider, STREAM_IDLE, STREAM_TOTAL)
     }
 
     fn build(
@@ -490,6 +530,8 @@ impl<'a> RequestIo<'a> {
             refused: Default::default(),
             effort: Default::default(),
             no_replay: Default::default(),
+            peeked: Default::default(),
+            wire: Default::default(),
         })
     }
 
@@ -747,7 +789,7 @@ impl ModelOnlyTurn {
         let mut client = provider_client(
             Some(provider),
             Duration::from_secs(5),
-            Duration::from_secs(seconds),
+            Some(Duration::from_secs(seconds)),
         );
         if no_proxy {
             client = client.no_proxy();
@@ -1747,8 +1789,11 @@ fn converse_with(
         .ok_or(ChatModelError::MissingEndpoint)?;
     let tools = normalized(tools);
     let run = |sink: &mut dyn FnMut(ChatEvent), provider_output: &std::cell::Cell<bool>| {
-        if oauth::vendor(provider) == Some(Vendor::Codex) {
-            return codex(
+        let responses_api = io.response_format.is_none()
+            && !io.wire.borrow().plain
+            && wire::takes_responses(provider, endpoint);
+        if oauth::vendor(provider) == Some(Vendor::Codex) || responses_api {
+            return responses(
                 io,
                 provider,
                 endpoint,
@@ -1782,14 +1827,37 @@ fn converse_with(
         *provider_output = output.get();
         return turn.map(mark_truncated);
     };
-    // Hold OAuth response deltas until we can redact across chunk boundaries.
-    // Do not let a credential echoed by a vendor into a tool argument reach
-    // the agent or its transcript either. The hold also records that the
-    // provider produced output: those deltas are billable progress even
-    // though they never reached the caller, so a stream that fails after the
-    // first delta must not be replayed.
-    let mut hold = |_: ChatEvent| output.set(true);
-    let attempt = run(&mut hold, &output).map_err(|err| match err {
+    // Stream OAuth text through a redactor, which holds back an end that can
+    // be the start of the credential. Do not let a credential echoed by a
+    // vendor into a tool argument reach the agent or its transcript either.
+    // The redactor also records that the provider produced output: held text
+    // is billable progress, so a stream that fails must not be replayed.
+    let mut answer = wire::Redactor::new(secret);
+    let mut reasoning = wire::Redactor::new(secret);
+    let mut redact = |event: ChatEvent| {
+        output.set(true);
+        match event {
+            ChatEvent::Delta(text) => {
+                // The answer began: the held reasoning is complete.
+                let held = reasoning.finish();
+                if !held.is_empty() {
+                    sink(ChatEvent::Thinking(held));
+                }
+                let text = answer.push(&text);
+                if !text.is_empty() {
+                    sink(ChatEvent::Delta(text));
+                }
+            }
+            ChatEvent::Thinking(text) => {
+                let text = reasoning.push(&text);
+                if !text.is_empty() {
+                    sink(ChatEvent::Thinking(text));
+                }
+            }
+            other => sink(other),
+        }
+    };
+    let attempt = run(&mut redact, &output).map_err(|err| match err {
         ChatModelError::Decode(_) => ChatModelError::Decode("Invalid provider response.".into()),
         other => other,
     });
@@ -1813,13 +1881,130 @@ fn converse_with(
     {
         turn.reply.items.clear();
     }
-    if !turn.thinking.is_empty() {
-        sink(ChatEvent::Thinking(turn.thinking.clone()));
+    let held = reasoning.finish();
+    if !held.is_empty() {
+        sink(ChatEvent::Thinking(held));
     }
-    if !turn.text.is_empty() {
-        sink(ChatEvent::Delta(turn.text.clone()));
+    let held = answer.finish();
+    if !held.is_empty() {
+        sink(ChatEvent::Delta(held));
     }
     Ok(turn)
+}
+
+/// Send a request. A provider that refuses a newer field has not run the
+/// model: send the earlier request form once, and only when that is refused
+/// too, leave out the replayed items as well.
+fn send_with_fallback(
+    io: &RequestIo<'_>,
+    refusals: &[u16],
+    build: impl Fn() -> (reqwest::RequestBuilder, Value),
+) -> Result<reqwest::Response, ChatModelError> {
+    let (request, body) = build();
+    io.peeked.take();
+    let mut response = io.run(|| request.json(&body).send())?;
+    if !refusals.contains(&response.status().as_u16()) {
+        return Ok(response);
+    }
+    let mut snippet = Vec::new();
+    read_snippet(io, &mut response, &mut snippet);
+    let text = String::from_utf8_lossy(&snippet).into_owned();
+    let plain = io.wire.borrow().plain;
+    let no_replay = io.no_replay.get();
+    let restore = || {
+        io.wire.borrow_mut().plain = plain;
+        io.no_replay.set(no_replay);
+    };
+    let resend = |request: reqwest::RequestBuilder, body: &Value| {
+        io.run(|| request.json(body).send())
+            .inspect_err(|_| restore())
+    };
+    let mut answer = None;
+    io.wire.borrow_mut().plain = true;
+    let (request, earlier) = build();
+    // When only the output limit differs, the refusal must name it. Any
+    // other bad request is not sent again.
+    let limit_only = without_budget(&earlier) == without_budget(&body);
+    if earlier != body && (!limit_only || names_limit(&text)) {
+        let response = resend(request, &earlier)?;
+        if response.status().is_success() {
+            // A limit depends on the prompt: only this adapter keeps it.
+            if !limit_only {
+                io.wire.borrow_mut().refused = refused_field(&text);
+            }
+            return Ok(response);
+        }
+        if !refusals.contains(&response.status().as_u16()) {
+            restore();
+            return Ok(response);
+        }
+        answer = Some(response);
+    }
+    io.no_replay.set(true);
+    let (request, last) = build();
+    if !no_replay && last != earlier && last != body {
+        let response = resend(request, &last)?;
+        let replay_off = response.status().is_success();
+        restore();
+        // The replayed items can be the cause: keep them out, and try the
+        // current form again with the next request.
+        io.no_replay.set(replay_off || no_replay);
+        return Ok(response);
+    }
+    restore();
+    Ok(match answer {
+        Some(answer) => answer,
+        None => {
+            io.peeked.replace(snippet);
+            response
+        }
+    })
+}
+
+fn names_limit(refusal: &str) -> bool {
+    let refusal = refusal.to_ascii_lowercase();
+    [
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "maxoutputtokens",
+        "completion tokens",
+        "in the completion",
+    ]
+    .iter()
+    .any(|name| refusal.contains(name))
+}
+
+/// The request field that a refusal names, when it names one that is not a
+/// limit. Only such a refusal holds for later turns.
+fn refused_field(refusal: &str) -> Option<String> {
+    [
+        "cache_control",
+        "prompt_cache_key",
+        "instructions",
+        "developer",
+        "parametersJsonSchema",
+        "reasoning.encrypted_content",
+        "reasoning_content",
+        "reasoning_details",
+        "'strict'",
+        ".strict",
+    ]
+    .iter()
+    .find(|name| refusal.contains(*name))
+    .map(|name| name.trim_matches(['\'', '.']).to_owned())
+}
+
+fn without_budget(body: &Value) -> Value {
+    let mut body = body.clone();
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("max_tokens");
+        fields.remove("max_output_tokens");
+    }
+    if let Some(fields) = body["generationConfig"].as_object_mut() {
+        fields.remove("maxOutputTokens");
+    }
+    body
 }
 
 // ---------------------------------------------------------------- OpenAI --
@@ -1839,7 +2024,9 @@ fn openai_messages(messages: &[ModelMessage], key: Option<&str>) -> (Vec<Value>,
         })
         .filter_map(|message| Some(match message {
             ModelMessage::System(text) => json!({"role": "system", "content": text}),
-            ModelMessage::User(text) => json!({"role": "user", "content": text}),
+            ModelMessage::User(text) | ModelMessage::Context { text, .. } => {
+                json!({"role": "user", "content": text})
+            }
             ModelMessage::UserImages { text, images } => {
                 let mut content = vec![json!({"type":"text","text":text})];
                 content.extend(images.iter().map(|image| json!({
@@ -1917,54 +2104,61 @@ fn openai(
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
     let key = replay_key(provider);
-    // OpenAI's own endpoint does not take the field.
-    let key = (!io.no_replay.get() && !crate::provider_config::host_is(endpoint, "openai.com"))
-        .then_some(key.as_str());
-    let (converted, carried) = openai_messages(messages, key);
-    let mut body = json!({
-        "model": provider.model,
-        "messages": converted,
-        "max_tokens": if io.response_limit.is_some() { 2048 } else { crate::agent::reply_budget(provider.context_window(&provider.model)) },
-        "stream": true,
-        "stream_options": {"include_usage": true},
-    });
-    if let Some(format) = &io.response_format {
-        // Local structured triage shares the output budget with reasoning.
-        body["max_tokens"] = json!(4096);
-        body["response_format"] = format.clone();
-    }
-    if let Some(level) = effort(io, provider) {
-        body["reasoning_effort"] = json!(level);
-    }
-    if !tools.is_empty() {
-        body["tools"] = json!(tools
-            .iter()
-            .map(|tool| json!({
-                "type": "function",
-                "function": {
-                    "name": tool["name"],
-                    "description": tool["description"],
-                    "parameters": tool["input_schema"],
-                }
-            }))
-            .collect::<Vec<_>>());
-    }
-    let started = Instant::now();
-    let send = |body: &Value| {
+    let level = effort(io, provider);
+    let copilot = oauth::vendor(provider) == Some(Vendor::Copilot);
+    let build = || {
+        let state = io.wire.borrow().clone();
+        // OpenAI's own endpoint does not take the field.
+        let key = (!io.no_replay.get() && !crate::provider_config::host_is(endpoint, "openai.com"))
+            .then_some(key.as_str());
+        let mut converted = openai_messages(messages, key).0;
+        if !state.plain
+            && !state.one_shot
+            && io.response_limit.is_none()
+            && wire::takes_cache_marks(endpoint, &provider.model)
+        {
+            wire::mark_chat(&mut converted, state.note);
+        }
+        let mut body = json!({
+            "model": provider.model,
+            "messages": converted,
+            "max_tokens": if io.response_limit.is_some() { 2048 } else { state.budget(provider) },
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        if let Some(format) = &io.response_format {
+            // Local structured triage shares the output budget with reasoning.
+            body["max_tokens"] = json!(4096);
+            body["response_format"] = format.clone();
+        }
+        if let Some(level) = level {
+            body["reasoning_effort"] = json!(level);
+        }
+        if !tools.is_empty() {
+            body["tools"] = json!(tools
+                .iter()
+                .map(|tool| json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool["name"],
+                        "description": tool["description"],
+                        "parameters": tool["input_schema"],
+                    }
+                }))
+                .collect::<Vec<_>>());
+        }
         let mut request = io.client.post(join_url(endpoint, "chat/completions"));
         request = apply_provider_headers(request, provider);
         if let Some(secret) = secret {
             request = oauth::authenticate_async(request, provider, secret);
         }
-        io.run(|| request.json(body).send())
+        if copilot {
+            request = request.headers(copilot_headers(messages, state.note));
+        }
+        (request, body)
     };
-    let mut response = send(&body)?;
-    // A server that refuses the field has not run the model: send once without.
-    if matches!(response.status().as_u16(), 400 | 422) && carried {
-        io.no_replay.set(true);
-        body["messages"] = json!(openai_messages(messages, None).0);
-        response = send(&body)?;
-    }
+    let started = Instant::now();
+    let response = send_with_fallback(io, &[400, 422], build)?;
     if !response.status().is_success() {
         return Err(request_status_error(io, response, secret));
     }
@@ -2063,20 +2257,22 @@ fn openai(
                     acc.reasoning(text);
                 }
             }
-            if let Some(text) = delta["content"].as_str() {
+            let (thinking, text) = wire::content_parts(&delta["content"]);
+            if !thinking.is_empty() {
+                first.mark();
+                acc.reasoning(&thinking);
+            }
+            if delta["content"].is_string() || !text.is_empty() {
                 if !text.is_empty() {
                     first.mark();
                 }
-                acc.content(text);
+                acc.content(&text);
             }
-            for (position, call) in delta["tool_calls"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
+            for call in delta["tool_calls"].as_array().into_iter().flatten() {
                 first.mark();
-                let index = call["index"].as_u64().unwrap_or(position as u64);
+                let index = call["index"]
+                    .as_u64()
+                    .unwrap_or_else(|| unindexed_call(&calls, call));
                 let entry = calls.entry(index).or_default();
                 if let Some(id) = call["id"].as_str() {
                     entry.0 = id.to_string();
@@ -2125,7 +2321,11 @@ fn openai(
                 acc.reasoning(text);
             }
         }
-        acc.content(message["content"].as_str().unwrap_or(""));
+        let (thinking, text) = wire::content_parts(&message["content"]);
+        if !thinking.is_empty() {
+            acc.reasoning(&thinking);
+        }
+        acc.content(&text);
         for (index, call) in message["tool_calls"]
             .as_array()
             .into_iter()
@@ -2150,9 +2350,21 @@ fn openai(
     }
     sample.latency_ms = (started.elapsed().as_millis() as u64).max(1);
     let completion = acc.finish(sample);
+    // Never run a call of a refused or filtered reply.
+    if refused || finish == "content_filter" {
+        calls.clear();
+        details.clear();
+        reasoning.clear();
+    }
+    // A tool call written as text is not a call: ask again.
+    let written_call = !tools.is_empty()
+        && calls.is_empty()
+        && completion.text.trim_end().ends_with("</tool_call>");
     let stop = if refused || finish == "content_filter" {
         StopKind::Refused
-    } else if finish == "tool_calls" && calls.values().all(|(_, name, _)| name.is_empty()) {
+    } else if written_call
+        || finish == "tool_calls" && calls.values().all(|(_, name, _)| name.is_empty())
+    {
         StopKind::Empty
     } else {
         StopKind::Final
@@ -2175,11 +2387,12 @@ fn openai(
         thinking: completion.thinking,
         tool_calls: calls
             .into_values()
-            .enumerate()
-            .filter(|(_, (_, name, _))| !name.is_empty())
-            .map(|(index, (id, name, arguments))| ToolCall {
+            .filter(|(_, name, _)| !name.is_empty())
+            .map(|(id, name, arguments)| ToolCall {
                 id: if id.is_empty() {
-                    format!("call-{index}")
+                    // Unique across the turns of a conversation. Board writes
+                    // know this form as a generated ID.
+                    format!("call-u{}", uuid::Uuid::new_v4().simple())
                 } else {
                     id
                 },
@@ -2195,12 +2408,57 @@ fn openai(
     })
 }
 
+/// The entry of a streamed tool call that has no index: a new ID or name
+/// starts a new call.
+fn unindexed_call(calls: &BTreeMap<u64, (String, String, String)>, call: &Value) -> u64 {
+    let Some((last, (id, name, _))) = calls.iter().next_back() else {
+        return 0;
+    };
+    let new = match call["id"].as_str().filter(|new| !new.is_empty()) {
+        Some(new) => !id.is_empty() && new != id,
+        None => {
+            !name.is_empty()
+                && call["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| !name.is_empty())
+        }
+    };
+    last + u64::from(new)
+}
+
+/// Copilot bills a request by who started it, and needs a header for images.
+fn copilot_headers(messages: &[ModelMessage], note: bool) -> reqwest::header::HeaderMap {
+    let history = &messages[..messages.len() - usize::from(note && !messages.is_empty())];
+    let after_tools = history
+        .iter()
+        .rev()
+        .take_while(|message| !matches!(message, ModelMessage::Assistant { .. }))
+        .any(|message| matches!(message, ModelMessage::ToolResult { .. }));
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-initiator",
+        reqwest::header::HeaderValue::from_static(if after_tools { "agent" } else { "user" }),
+    );
+    if messages
+        .iter()
+        .any(|message| matches!(message, ModelMessage::UserImages { .. }))
+    {
+        headers.insert(
+            "copilot-vision-request",
+            reqwest::header::HeaderValue::from_static("true"),
+        );
+    }
+    headers
+}
+
 fn openai_non_text(message: &Value) -> bool {
     !message["function_call"].is_null()
         || !message["refusal"].is_null()
         || (!message["tool_calls"].is_null()
             && !message["tool_calls"].as_array().is_some_and(Vec::is_empty))
 }
+
+const TURN_STATE: &str = "x-codex-turn-state";
 
 /// The Responses input, and whether it holds replayed provider items.
 fn codex_input(
@@ -2216,7 +2474,7 @@ fn codex_input(
         match message {
             ModelMessage::System(_) => {}
             ModelMessage::Reply(next) => reply = Some(next),
-            ModelMessage::User(text) => {
+            ModelMessage::User(text) | ModelMessage::Context { text, .. } => {
                 input.push(json!({"role":"user","content":[{"type":"input_text","text":text}]}))
             }
             ModelMessage::UserImages { text, images } => {
@@ -2258,7 +2516,8 @@ fn codex_input(
     (input, replayed)
 }
 
-fn codex(
+/// The Responses API: Codex sign-in, and OpenAI and Azure API keys.
+fn responses(
     io: &RequestIo<'_>,
     provider: &ProviderConfig,
     endpoint: &str,
@@ -2268,22 +2527,73 @@ fn codex(
     sink: &mut dyn FnMut(ChatEvent),
     provider_output: &std::cell::Cell<bool>,
 ) -> Result<Turn, ChatModelError> {
-    let tools: Vec<Value> = tools.iter().map(|tool| json!({
-        "type":"function","name":tool["name"],"description":tool["description"],"parameters":tool["input_schema"],
-    })).collect();
+    let codex = oauth::vendor(provider) == Some(Vendor::Codex);
+    let functions: Vec<Value> = tools
+        .iter()
+        .map(|tool| {
+            let mut function = json!({
+                "type":"function","name":tool["name"],"description":tool["description"],"parameters":tool["input_schema"],
+            });
+            // The API default is strict, which refuses optional arguments.
+            if !codex {
+                function["strict"] = json!(false);
+            }
+            function
+        })
+        .collect();
     let level = effort(io, provider);
-    let start = Instant::now();
-    let response = loop {
-        let (input, replayed) = codex_input(provider, messages, !io.no_replay.get());
+    let build = || {
+        let state = io.wire.borrow().clone();
+        // The current form keeps the request a growing prefix: the system
+        // prompt leads the input, and the note is not an eligible cache
+        // boundary as a developer message.
+        let current = !state.plain;
+        let (mut input, _) = codex_input(provider, messages, !io.no_replay.get());
+        let system = system_text(messages);
+        if current {
+            if let Some(last) = input
+                .last_mut()
+                .filter(|item| state.note && item["role"] == "user")
+            {
+                last["role"] = json!("developer");
+            }
+            if !system.is_empty() {
+                input.insert(
+                    0,
+                    json!({"role":"developer","content":[{"type":"input_text","text":system}]}),
+                );
+            }
+        }
         let mut body = json!({
-            "model":provider.model,"instructions":system_text(messages),"input":input,
-            "tools":tools,"tool_choice":"auto","parallel_tool_calls":true,"store":false,"stream":true,
+            "model":provider.model,"input":input,
+            "tools":functions,"tool_choice":"auto","parallel_tool_calls":true,"store":false,"stream":true,
         });
+        if !current {
+            body["instructions"] = json!(system);
+        }
         if io.response_limit.is_some() {
             body["tool_choice"] = json!("none");
             body["parallel_tool_calls"] = json!(false);
         } else {
             body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+        if !codex {
+            body["max_output_tokens"] = json!(if io.response_limit.is_some() {
+                2048
+            } else {
+                state.budget(provider)
+            });
+            if functions.is_empty() {
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("tools");
+                    object.remove("tool_choice");
+                    object.remove("parallel_tool_calls");
+                }
+            }
+        }
+        let session = state.session.filter(|_| current);
+        if let Some(session) = &session {
+            body["prompt_cache_key"] = json!(session);
         }
         if let Some(level) = level {
             body["reasoning"] = json!({ "effort": level });
@@ -2293,16 +2603,74 @@ fn codex(
         if let Some(secret) = secret {
             request = oauth::authenticate_async(request, provider, secret);
         }
-        let response = io.run(|| request.json(&body).send())?;
-        // A stale item is refused before inference: send once without.
-        if response.status().as_u16() == 400 && replayed {
-            io.no_replay.set(true);
-            continue;
+        if codex && current {
+            if let Some(session) = &session {
+                request = request.header("session-id", session);
+            }
+            if let Some(turn) = &state.turn_state {
+                request = request.header(TURN_STATE, turn);
+            }
         }
-        break response;
+        (request, body)
+    };
+    let start = Instant::now();
+    let response = if codex {
+        send_with_fallback(io, &[400], build)?
+    } else {
+        let (request, body) = build();
+        let mut response = io.run(|| request.json(&body).send())?;
+        // A stale replayed item: send once without.
+        let no_replay = io.no_replay.get();
+        if response.status().as_u16() == 400 && codex_input(provider, messages, !no_replay).1 {
+            io.no_replay.set(true);
+            let (request, body) = build();
+            response = io
+                .run(|| request.json(&body).send())
+                .inspect_err(|_| io.no_replay.set(no_replay))?;
+        }
+        // A host or model without this API: use chat completions. When that
+        // is refused too, the first answer stands, so that a context overflow
+        // stays recognisable.
+        let status = response.status().as_u16();
+        if matches!(status, 400 | 404) {
+            let mut snippet = Vec::new();
+            read_snippet(io, &mut response, &mut snippet);
+            io.wire.borrow_mut().plain = true;
+            let turn = openai(io, provider, endpoint, secret, messages, tools, sink);
+            match turn {
+                Ok(turn) => {
+                    io.wire.borrow_mut().refused = if status == 404 {
+                        Some("the Responses API path".to_owned())
+                    } else {
+                        refused_field(&String::from_utf8_lossy(&snippet))
+                    };
+                    return Ok(turn);
+                }
+                Err(error) => {
+                    io.wire.borrow_mut().plain = false;
+                    io.no_replay.set(no_replay);
+                    if !io.refused.get() {
+                        return Err(error);
+                    }
+                    io.peeked.replace(snippet);
+                }
+            }
+        }
+        response
     };
     if !response.status().is_success() {
         return Err(request_status_error(io, response, secret));
+    }
+    if let Some(turn) = response
+        .headers()
+        .get(TURN_STATE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|_| codex)
+    {
+        io.wire
+            .borrow_mut()
+            .turn_state
+            .get_or_insert_with(|| turn.to_owned());
     }
     let mut first = FirstToken::new(start, &response);
     // Codex is decoded as SSE even if the server omits Content-Type.
@@ -2319,6 +2687,8 @@ fn codex(
     };
     let mut reasoned = false;
     let mut unfinished = false;
+    let mut refused = false;
+    let mut reasoning_tokens = 0;
     let mut sample = UsageSample::default();
     let mut reported = ReportedUsage::default();
     let mut complete = false;
@@ -2404,11 +2774,20 @@ fn codex(
                 sample.cache_read_tokens = usage["input_tokens_details"]["cached_tokens"]
                     .as_u64()
                     .unwrap_or(0);
+                sample.cache_write_tokens = usage["input_tokens_details"]["cache_write_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+                reasoning_tokens = usage["output_tokens_details"]["reasoning_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
                 unfinished = event["response"]["end_turn"].as_bool() == Some(false);
                 truncated |= incomplete;
                 complete = true;
             }
-            Some("response.refusal.delta" | "response.refusal.done") => io.reject_output_if(true),
+            Some("response.refusal.delta" | "response.refusal.done") => {
+                refused = true;
+                io.reject_output_if(true);
+            }
             Some("response.failed" | "error") => {
                 let detail = event.get("error").unwrap_or(&event["response"]["error"]);
                 return Err(stream_failure(detail, data, secret));
@@ -2428,7 +2807,11 @@ fn codex(
     if !reasoned {
         reply.items.clear();
     }
-    let stop = if unfinished || reply.phase == Some(Phase::Commentary) {
+    let stop = if refused {
+        calls.clear();
+        reply.items.clear();
+        StopKind::Refused
+    } else if unfinished || reply.phase == Some(Phase::Commentary) {
         StopKind::Commentary
     } else {
         StopKind::Final
@@ -2443,47 +2826,110 @@ fn codex(
         ttft_ms: first.elapsed.get(),
         truncated,
         reported,
-        ..Default::default()
+        reasoning_tokens,
     })
 }
 
 // ------------------------------------------------------------- Anthropic --
 
-/// `key` names the target that takes its thinking blocks back.
-fn anthropic_messages(messages: &[ModelMessage], key: Option<&str>) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
-    // Anthropic requires alternating roles: consecutive same-role turns
-    // (several tool results, or a result then a user note) merge.
-    let mut push = |role: &str, blocks: Vec<Value>| {
-        if let Some(last) = out.last_mut() {
-            if last["role"] == role {
-                if let Some(content) = last["content"].as_array_mut() {
-                    content.extend(blocks);
-                    return;
-                }
+/// Add blocks to the request. Anthropic requires alternating roles:
+/// consecutive same-role turns (several tool results, or a result then a user
+/// note) merge.
+fn push_turn(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+    // Context goes inside the last tool result, so that no text block
+    // follows it, and else as a text block of the user turn.
+    if role == "context" {
+        let block = json!({"type": "text", "text": blocks[0]});
+        if let Some(result) = out
+            .last_mut()
+            .and_then(|message| message["content"].as_array_mut()?.last_mut())
+            .filter(|block| block["type"] == "tool_result")
+        {
+            if result["content"].is_string() {
+                let output = result["content"].take();
+                result["content"] = if output == "" {
+                    json!([])
+                } else {
+                    json!([{"type": "text", "text": output}])
+                };
+            }
+            if let Some(content) = result["content"].as_array_mut() {
+                content.push(block);
+            }
+            return;
+        }
+        match out
+            .last_mut()
+            .filter(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_array_mut())
+        {
+            Some(content) => content.push(block),
+            None => out.push(json!({"role": "user", "content": [block]})),
+        }
+        return;
+    }
+    if let Some(last) = out.last_mut() {
+        if last["role"] == role {
+            if let Some(content) = last["content"].as_array_mut() {
+                content.extend(blocks);
+                return;
             }
         }
-        out.push(json!({"role": role, "content": blocks}));
-    };
+    }
+    out.push(json!({"role": role, "content": blocks}));
+}
+
+/// The message and block where the last message of the operator ends.
+fn note_operator(operators: &mut Vec<(usize, usize)>, out: &[Value]) {
+    let at = out.len() - 1;
+    let blocks = out[at]["content"].as_array().map_or(0, Vec::len);
+    if operators.last().is_some_and(|last| last.0 == at) {
+        operators.pop();
+    }
+    operators.push((at, blocks));
+}
+
+#[cfg(test)]
+fn anthropic_messages(messages: &[ModelMessage], key: Option<&str>) -> Vec<Value> {
+    anthropic_history(messages, key).0
+}
+
+/// The request messages, and where each message of the operator ends. `key`
+/// names the target that takes its thinking blocks back.
+fn anthropic_history(
+    messages: &[ModelMessage],
+    key: Option<&str>,
+) -> (Vec<Value>, Vec<(usize, usize)>) {
+    let mut out: Vec<Value> = Vec::new();
+    let mut operators = Vec::new();
     let mut replay: Option<&Reply> = None;
     for message in messages {
         match message {
             ModelMessage::System(_) => {}
+            ModelMessage::Context { text, .. } => push_turn(&mut out, "context", vec![json!(text)]),
             ModelMessage::Reply(reply) => {
                 replay = Some(reply.as_ref())
                     .filter(|reply| key == Some(reply.key.as_str()) && !reply.items.is_empty());
             }
-            ModelMessage::User(text) => push("user", vec![json!({"type": "text", "text": text})]),
+            ModelMessage::User(text) => {
+                push_turn(
+                    &mut out,
+                    "user",
+                    vec![json!({"type": "text", "text": text})],
+                );
+                note_operator(&mut operators, &out);
+            }
             ModelMessage::UserImages { text, images } => {
                 let mut blocks = vec![json!({"type":"text","text":text})];
                 blocks.extend(images.iter().map(|image| json!({
                     "type":"image","source":{"type":"base64","media_type":image.mime,"data":image.data_base64},
                 })));
-                push("user", blocks);
+                push_turn(&mut out, "user", blocks);
+                note_operator(&mut operators, &out);
             }
             ModelMessage::Assistant { text, tool_calls } => {
                 if let Some(reply) = replay.take() {
-                    push("assistant", reply.items.clone());
+                    push_turn(&mut out, "assistant", reply.items.clone());
                     continue;
                 }
                 let mut blocks = Vec::new();
@@ -2493,20 +2939,24 @@ fn anthropic_messages(messages: &[ModelMessage], key: Option<&str>) -> Vec<Value
                 for call in tool_calls {
                     blocks.push(json!({
                         "type": "tool_use", "id": call.id, "name": call.name,
-                        "input": call.arguments,
+                        "input": wire::object_arguments(&call.arguments),
                     }));
                 }
                 if !blocks.is_empty() {
-                    push("assistant", blocks);
+                    push_turn(&mut out, "assistant", blocks);
                 }
             }
-            ModelMessage::ToolResult { id, output } => push(
-                "user",
-                vec![json!({"type": "tool_result", "tool_use_id": id, "content": output})],
-            ),
+            ModelMessage::ToolResult { id, output } => {
+                let mut block =
+                    json!({"type": "tool_result", "tool_use_id": id, "content": output});
+                if wire::failed_result(output) {
+                    block["is_error"] = json!(true);
+                }
+                push_turn(&mut out, "user", vec![block]);
+            }
         }
     }
-    out
+    (out, operators)
 }
 
 fn anthropic(
@@ -2519,24 +2969,35 @@ fn anthropic(
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
     let key = replay_key(provider);
-    let replay = (!io.no_replay.get()).then_some(key.as_str());
-    let converted = anthropic_messages(messages, replay);
-    let replayed = replay.is_some() && converted != anthropic_messages(messages, None);
-    let mut body = json!({
-        "model": provider.model,
-        "system": system_text(messages),
-        "messages": converted,
-        "max_tokens": if io.response_limit.is_some() { 2048 } else { crate::agent::reply_budget(provider.context_window(&provider.model)) },
-        "stream": true,
-    });
-    if !tools.is_empty() {
-        body["tools"] = json!(tools);
-    }
-    if let Some(level) = effort(io, provider) {
-        body["output_config"] = json!({ "effort": level });
-    }
-    let started = Instant::now();
-    let send = |body: &Value| {
+    let level = effort(io, provider);
+    let build = || {
+        let state = io.wire.borrow().clone();
+        let replay = (!io.no_replay.get()).then_some(key.as_str());
+        let (mut converted, operators) = anthropic_history(messages, replay);
+        let marked = !state.plain && !state.one_shot && io.response_limit.is_none();
+        if marked {
+            // Context blocks are not in a saved history, so a mark for a
+            // later turn goes on the message before them.
+            wire::mark_history(&mut converted, &operators);
+        }
+        let system = system_text(messages);
+        let mut body = json!({
+            "model": provider.model,
+            "system": system,
+            "messages": converted,
+            "max_tokens": if io.response_limit.is_some() { 2048 } else { state.budget(provider) },
+            "stream": true,
+        });
+        if marked && !system.is_empty() {
+            body["system"] = json!([{"type": "text", "text": system,
+                "cache_control": {"type": "ephemeral"}}]);
+        }
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
+        if let Some(level) = level {
+            body["output_config"] = json!({ "effort": level });
+        }
         let mut request = io
             .client
             .post(join_url(endpoint, "v1/messages"))
@@ -2545,15 +3006,10 @@ fn anthropic(
         if let Some(secret) = secret {
             request = oauth::authenticate_async(request, provider, secret);
         }
-        io.run(|| request.json(body).send())
+        (request, body)
     };
-    let mut response = send(&body)?;
-    // A stale block is refused before inference: send once without.
-    if response.status().as_u16() == 400 && replayed {
-        io.no_replay.set(true);
-        body["messages"] = json!(anthropic_messages(messages, None));
-        response = send(&body)?;
-    }
+    let started = Instant::now();
+    let response = send_with_fallback(io, &[400], build)?;
     if !response.status().is_success() {
         return Err(request_status_error(io, response, secret));
     }
@@ -2568,7 +3024,7 @@ fn anthropic(
     let mut reported = ReportedUsage::default();
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
     let mut blocks: BTreeMap<u64, Value> = BTreeMap::new();
-    let mut truncated = false;
+    let mut stop_reason = None;
     if first.streaming {
         let mut complete = false;
         let end = io.sse(response, |name, data| {
@@ -2653,8 +3109,8 @@ fn anthropic(
                 }
                 Some("message_delta") => {
                     io.reject_output_if(anthropic_non_stop(&event["delta"]));
-                    if event["delta"]["stop_reason"].as_str() == Some("max_tokens") {
-                        truncated = true;
+                    if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                        stop_reason = Some(reason.to_owned());
                     }
                     if let Some(output) = event["usage"]["output_tokens"].as_u64() {
                         sample.output_tokens = output;
@@ -2675,9 +3131,7 @@ fn anthropic(
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
         io.reject_output_if(anthropic_non_stop(&parsed));
-        if parsed["stop_reason"].as_str() == Some("max_tokens") {
-            truncated = true;
-        }
+        stop_reason = parsed["stop_reason"].as_str().map(str::to_owned);
         for (index, block) in parsed["content"]
             .as_array()
             .into_iter()
@@ -2723,11 +3177,17 @@ fn anthropic(
             block["input"] = parse_arguments(arguments);
         }
     }
-    let reply = anthropic_reply(replay_key(provider), blocks.into_values().collect());
+    let mut reply = anthropic_reply(replay_key(provider), blocks.into_values().collect());
+    let (truncated, stop) = wire::anthropic_stop(stop_reason.as_deref());
+    // Never run a call of a refused or unexplained reply.
+    if matches!(stop, StopKind::Refused | StopKind::Unknown) {
+        calls.clear();
+        reply.items.clear();
+    }
     sample.latency_ms = (started.elapsed().as_millis() as u64).max(1);
     let completion = acc.finish(sample);
     Ok(Turn {
-        stop: Default::default(),
+        stop,
         reply,
         text: completion.text,
         thinking: completion.thinking,
@@ -2815,11 +3275,10 @@ fn gemini(
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
-    let model = if provider.model.trim().is_empty() {
-        "gemini-2.5-flash"
-    } else {
-        &provider.model
-    };
+    if provider.model.trim().is_empty() {
+        return Err(ChatModelError::MissingModel);
+    }
+    let model = &provider.model;
     // Gemini answers function calls by name, not id: map ids from the calls
     // that precede each result.
     let mut names: BTreeMap<String, String> = BTreeMap::new();
@@ -2836,7 +3295,7 @@ fn gemini(
                 replay = Some(reply.as_ref())
                     .filter(|reply| reply.key == key && !reply.items.is_empty());
             }
-            ModelMessage::User(text) => {
+            ModelMessage::User(text) | ModelMessage::Context { text, .. } => {
                 contents.push(json!({"role": "user", "parts": [{"text": text}]}))
             }
             ModelMessage::UserImages { text, images } => {
@@ -2868,8 +3327,8 @@ fn gemini(
                 }
                 for call in tool_calls {
                     names.insert(call.id.clone(), call.name.clone());
-                    parts
-                        .push(json!({"functionCall": {"name": call.name, "args": call.arguments}}));
+                    let args = wire::object_arguments(&call.arguments);
+                    parts.push(json!({"functionCall": {"name": call.name, "args": args}}));
                 }
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
@@ -2883,36 +3342,59 @@ fn gemini(
                 if provider_ids.contains(id.as_str()) {
                     response["id"] = json!(id);
                 }
-                contents.push(json!({"role": "user", "parts": [{"functionResponse": response}]}));
+                let part = json!({"functionResponse": response});
+                // All results of one step go in one content.
+                match contents
+                    .last_mut()
+                    .filter(|content| content["parts"][0]["functionResponse"].is_object())
+                    .and_then(|content| content["parts"].as_array_mut())
+                {
+                    Some(parts) => parts.push(part),
+                    None => contents.push(json!({"role": "user", "parts": [part]})),
+                }
             }
         }
     }
-    let mut body = json!({
-        "contents": contents,
-        "systemInstruction": {"parts": [{"text": system_text(messages)}]},
-        "generationConfig": {"maxOutputTokens": if io.response_limit.is_some() { 2048 } else { crate::agent::reply_budget(provider.context_window(&provider.model)) }},
-    });
-    if let Some(level) = effort(io, provider) {
-        body["generationConfig"]["thinkingConfig"] = json!({ "thinkingLevel": level });
-    }
-    if !tools.is_empty() {
-        body["tools"] = json!([{"functionDeclarations": tools
-            .iter()
-            .map(|tool| json!({
-                "name": tool["name"],
-                "description": tool["description"],
-                "parameters": tool["input_schema"],
-            }))
-            .collect::<Vec<_>>()}]);
-    }
+    let level = effort(io, provider);
+    let build = || {
+        let state = io.wire.borrow().clone();
+        let mut body = json!({
+            "contents": contents,
+            "systemInstruction": {"parts": [{"text": system_text(messages)}]},
+            "generationConfig": {"maxOutputTokens": if io.response_limit.is_some() { 2048 } else { state.budget(provider) }},
+        });
+        if let Some(level) = level {
+            body["generationConfig"]["thinkingConfig"] = json!({ "thinkingLevel": level });
+        }
+        if !tools.is_empty() {
+            // The older field takes only a subset of JSON Schema.
+            let schema = if state.plain {
+                "parameters"
+            } else {
+                "parametersJsonSchema"
+            };
+            body["tools"] = json!([{"functionDeclarations": tools
+                .iter()
+                .map(|tool| {
+                    let mut function = json!({
+                        "name": tool["name"],
+                        "description": tool["description"],
+                    });
+                    function[schema] = tool["input_schema"].clone();
+                    function
+                })
+                .collect::<Vec<_>>()}]);
+        }
+        let (url, body) = oauth::gemini_request(provider, endpoint, model, body);
+        let mut request = io.client.post(url);
+        request = apply_provider_headers(request, provider);
+        if let Some(secret) = secret {
+            request = oauth::authenticate_async(request, provider, secret);
+        }
+        (request, body)
+    };
     let started = Instant::now();
-    let (url, body) = oauth::gemini_request(provider, endpoint, model, body);
-    let mut request = io.client.post(url);
-    request = apply_provider_headers(request, provider);
-    if let Some(secret) = secret {
-        request = oauth::authenticate_async(request, provider, secret);
-    }
-    let response = io.run(|| request.json(&body).send())?;
+    let response = send_with_fallback(io, &[400], build)?;
     if !response.status().is_success() {
         return Err(request_status_error(io, response, secret));
     }
@@ -2925,7 +3407,7 @@ fn gemini(
             .as_str()
             .is_some_and(|reason| reason != "STOP"),
     );
-    let truncated = parsed["candidates"][0]["finishReason"] == "MAX_TOKENS";
+    let (truncated, stop) = wire::gemini_stop(&parsed);
     let mut acc = Accumulator::new(sink);
     let mut tool_calls = Vec::new();
     for part in parsed["candidates"][0]["content"]["parts"]
@@ -2941,7 +3423,7 @@ fn gemini(
                     str::to_owned,
                 ),
                 name: call["name"].as_str().unwrap_or_default().to_string(),
-                arguments: call["args"].clone(),
+                arguments: wire::object_arguments(&call["args"]),
             });
         } else if let Some(text) = part["text"].as_str() {
             if part["thought"].as_bool() == Some(true) {
@@ -2973,6 +3455,15 @@ fn gemini(
         ..UsageSample::default()
     };
     let completion = acc.finish(sample);
+    let mut reply = gemini_reply(replay_key(provider), &parsed);
+    // Never run a call of a blocked, broken or unexplained reply.
+    if matches!(
+        stop,
+        StopKind::Refused | StopKind::Empty | StopKind::Unknown
+    ) {
+        tool_calls.clear();
+        reply.items.clear();
+    }
     Ok(Turn {
         text: completion.text,
         thinking: completion.thinking,
@@ -2981,8 +3472,8 @@ fn gemini(
         reasoning_tokens,
         ttft_ms: None,
         truncated,
-        stop: Default::default(),
-        reply: gemini_reply(replay_key(provider), &parsed),
+        stop,
+        reply,
         reported,
     })
 }
@@ -2992,9 +3483,9 @@ fn gemini(
 /// Local token estimate for one history message.
 pub fn message_tokens(message: &ModelMessage) -> usize {
     match message {
-        ModelMessage::System(text) | ModelMessage::User(text) => {
-            crate::compaction::estimate_tokens(text)
-        }
+        ModelMessage::System(text)
+        | ModelMessage::User(text)
+        | ModelMessage::Context { text, .. } => crate::compaction::estimate_tokens(text),
         ModelMessage::UserImages { text, images } => crate::compaction::estimate_tokens(text)
             .saturating_add(images.len().saturating_mul(crate::compaction::IMAGE_TOKENS)),
         ModelMessage::ToolResult { output, .. } => crate::compaction::estimate_tokens(output),
@@ -3079,6 +3570,11 @@ pub struct ProviderAdapter {
     reply: Mutex<Option<Reply>>,
     /// Set when the provider refused replayed items in this run.
     replay_refused: std::sync::atomic::AtomicBool,
+    /// The request state of this run, for its current target.
+    wire: Mutex<(String, wire::Wire)>,
+    /// The next request ends with a note for that request only.
+    note: std::sync::atomic::AtomicBool,
+    fallback_notice: Mutex<Option<String>>,
 }
 
 struct ActiveTarget {
@@ -3247,6 +3743,9 @@ impl ProviderAdapter {
             partial: Mutex::new(String::new()),
             reply: Mutex::new(None),
             replay_refused: Default::default(),
+            wire: Default::default(),
+            note: Default::default(),
+            fallback_notice: Default::default(),
             observer: None,
         }
     }
@@ -3327,6 +3826,12 @@ impl ProviderAdapter {
         self
     }
 
+    /// This adapter sends one request: a cache write would not be read.
+    pub(crate) fn single_request(mut self) -> Self {
+        self.wire.get_mut().expect("new adapter").1.one_shot = true;
+        self
+    }
+
     pub(crate) fn with_cancellation(
         mut self,
         cancellation: crate::subagents::Cancellation,
@@ -3361,8 +3866,32 @@ impl ProviderAdapter {
 
     /// Persist each context measurement as the latest snapshot of a scope.
     pub fn with_context_sink(mut self, sink: ContextSink) -> Self {
+        self.wire.get_mut().expect("new adapter").1.session =
+            Some(wire::session_key(&sink.scope, &sink.scope_id));
         self.context_sink = Some(sink);
         self
+    }
+
+    /// The state for a request to `provider`. Another target starts again.
+    fn wire_for(&self, provider: &ProviderConfig) -> wire::Wire {
+        let providers = self
+            .fixed_target
+            .as_ref()
+            .map(|fixed| &fixed.providers)
+            .or_else(|| self.fallback.as_ref().map(|failover| &failover.providers));
+        let mut state = self.wire.lock().unwrap_or_else(|err| err.into_inner());
+        let key = replay_key(provider);
+        if state.0 != key {
+            state.1 = wire::Wire {
+                session: state.1.session.take(),
+                one_shot: state.1.one_shot,
+                ..Default::default()
+            };
+            state.0 = key;
+        }
+        state.1.plain |= providers.is_some_and(|providers| providers.is_plain(provider));
+        state.1.output_limit = providers.and_then(|providers| providers.output_limit(provider));
+        state.1.clone()
     }
 
     /// Context window of the configured model, when known.
@@ -3399,6 +3928,49 @@ impl ModelAdapter for ProviderAdapter {
 
     fn take_reply(&self) -> Option<Reply> {
         self.reply.lock().ok()?.take()
+    }
+
+    fn request_note(&self, present: bool) {
+        self.note
+            .store(present, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn reply_budget(&self) -> Option<u64> {
+        let active = self.active.lock().ok()?;
+        Some(self.wire_for(&active.provider).budget(&active.provider))
+    }
+
+    fn raise_reply_budget(&self) -> bool {
+        let Ok(active) = self.active.lock() else {
+            return false;
+        };
+        let mut wire = self.wire_for(&active.provider);
+        let before = wire.budget(&active.provider);
+        wire.raised = true;
+        // Nothing to raise when the request carries no limit.
+        let more = wire.sends_limit(&active.provider) && wire.budget(&active.provider) > before;
+        if more {
+            if let Ok(mut state) = self.wire.lock() {
+                state.1.raised = true;
+            }
+        }
+        more
+    }
+
+    fn prompt_size(&self, tokens: usize) {
+        if let Ok(mut state) = self.wire.lock() {
+            state.1.prompt = tokens as u64;
+        }
+    }
+
+    fn keeps_meter(&self) -> bool {
+        self.active
+            .lock()
+            .is_ok_and(|active| active.provider.protocol == ProviderProtocol::Anthropic)
+    }
+
+    fn take_fallback_notice(&self) -> Option<String> {
+        self.fallback_notice.lock().ok()?.take()
     }
 
     fn yield_provider(&self) {
@@ -3454,6 +4026,7 @@ impl ModelAdapter for ProviderAdapter {
         messages: &[ModelMessage],
         spending: Option<&crate::spending::RunSpend<'_>>,
     ) -> Result<ModelResponse, AgentError> {
+        let note = self.note.swap(false, std::sync::atomic::Ordering::Relaxed);
         self.check_cancelled()?;
         self.take_partial();
         self.take_reply();
@@ -3517,7 +4090,11 @@ impl ModelAdapter for ProviderAdapter {
         // failover returns ModelSwitched and the run loop re-enters this
         // method, so each target gets its own client; a retry inside one call
         // keeps the same provider and reuses this client.
-        let mut client = RequestIo::provider_client_for(Some(&active.provider));
+        let mut client = if self.wire.lock().is_ok_and(|state| state.1.one_shot) {
+            stream_client(Some(&active.provider), STREAM_IDLE, ONE_SHOT_TOTAL)
+        } else {
+            RequestIo::provider_client_for(Some(&active.provider))
+        };
         if let Some(fixed) = &self.fixed_target {
             if fixed.no_proxy {
                 client = client.no_proxy();
@@ -3595,6 +4172,9 @@ impl ModelAdapter for ProviderAdapter {
             let refused = &self.replay_refused;
             io.no_replay
                 .set(refused.load(std::sync::atomic::Ordering::Relaxed));
+            let mut state = self.wire_for(&active.provider);
+            state.note = note;
+            io.wire.replace(state);
             let answer = converse_with(
                 &io,
                 &active.provider,
@@ -3605,6 +4185,30 @@ impl ModelAdapter for ProviderAdapter {
                 &mut provider_output,
             );
             refused.store(io.no_replay.get(), std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut state) = self.wire.lock() {
+                state.1 = io.wire.take();
+                // A final answer ends the turn and its sticky routing.
+                if answer.as_ref().is_ok_and(|turn| {
+                    turn.tool_calls.is_empty()
+                        && !turn.truncated
+                        && !turn.text.is_empty()
+                        && turn.stop == StopKind::Final
+                }) {
+                    state.1.turn_state = None;
+                }
+                if answer.as_ref().is_ok_and(|turn| !turn.truncated) {
+                    state.1.raised = false;
+                }
+                // Keep what was learned for later turns, and report it once.
+                let field = state.1.refused.take();
+                let learned = providers.zip(field).filter(|_| answer.is_ok());
+                if let Some((providers, field)) = learned {
+                    let notice = providers.learn_plain(&active.provider, &field);
+                    if let (Some(notice), Ok(mut slot)) = (notice, self.fallback_notice.lock()) {
+                        *slot = Some(notice);
+                    }
+                }
+            }
             if let Some(record) = &self.record_send {
                 record.answered(matches!(
                     &answer,
@@ -4303,5 +4907,239 @@ mod token_limit_stop_tests {
             reply.text.is_none(),
             "a truncated model-only reply must fail closed"
         );
+    }
+}
+
+#[cfg(test)]
+mod request_form_tests {
+    use super::*;
+    use crate::provider_config::AuthSource;
+    use std::io::Write;
+
+    const TEST_WAIT: Duration = Duration::from_secs(60);
+
+    fn provider(base: &str) -> ProviderConfig {
+        ProviderStore::open_in_memory()
+            .unwrap()
+            .create(
+                "fixture",
+                ProviderKind::Local,
+                "gpt-x",
+                Some(base),
+                AuthSource::None,
+            )
+            .unwrap()
+    }
+
+    /// Answer successive requests with `(status, body)` and keep the bodies.
+    fn serve(replies: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let seen: Arc<Mutex<Vec<(String, Value)>>> = Default::default();
+        let sink = seen.clone();
+        std::thread::spawn(move || {
+            for (status, reply) in replies {
+                let Ok(Some(mut request)) = server.recv_timeout(TEST_WAIT) else {
+                    return;
+                };
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                sink.lock().unwrap().push((
+                    request.url().to_owned(),
+                    serde_json::from_str(&body).unwrap(),
+                ));
+                let _ = request
+                    .respond(tiny_http::Response::from_string(reply).with_status_code(status));
+            }
+        });
+        (base, seen)
+    }
+
+    fn api_turn(provider: &ProviderConfig, io: &RequestIo<'_>) -> Result<Turn, ChatModelError> {
+        responses(
+            io,
+            provider,
+            provider.endpoint.as_deref().unwrap(),
+            None,
+            &[
+                ModelMessage::System("Be brief.".into()),
+                ModelMessage::User("hi".into()),
+            ],
+            &[json!({"name":"read","description":"d","input_schema":{"type":"object"}})],
+            &mut |_| {},
+            &Default::default(),
+        )
+    }
+
+    fn io(provider: &ProviderConfig) -> RequestIo<'static> {
+        RequestIo::build(None, RequestIo::provider_client_for(Some(provider)), None).unwrap()
+    }
+
+    #[test]
+    fn an_api_key_responses_request_states_its_limit() {
+        let (base, seen) = serve(vec![(
+            200,
+            "data: {\"type\":\"response.completed\",\"response\":{}}\n\n".into(),
+        )]);
+        let provider = provider(&base);
+        api_turn(&provider, &io(&provider)).unwrap();
+        let seen = seen.lock().unwrap();
+        let (url, body) = &seen[0];
+        assert_eq!(url, "/responses");
+        assert_eq!(body["max_output_tokens"], 4096);
+        assert_eq!(body["tools"][0]["strict"], false);
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert!(body.get("instructions").is_none());
+    }
+
+    #[test]
+    fn a_refused_responses_request_falls_back_and_else_keeps_its_error() {
+        let chat = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+        let overflow = r#"{"error":{"message":"maximum context length exceeded"}}"#;
+        let (base, seen) = serve(vec![(404, "{}".into()), (200, chat.into())]);
+        let target = provider(&base);
+        let state = io(&target);
+        assert_eq!(api_turn(&target, &state).unwrap().text, "ok");
+        assert_eq!(seen.lock().unwrap()[1].0, "/chat/completions");
+        assert!(state.wire.borrow().plain);
+
+        let (base, _) = serve(vec![(400, overflow.into()), (404, "{}".into())]);
+        let target = provider(&base);
+        let state = io(&target);
+        let error = api_turn(&target, &state).unwrap_err();
+        assert!(error.to_string().contains("HTTP 400"), "{error}");
+        assert!(!state.wire.borrow().plain);
+    }
+
+    #[test]
+    fn a_lost_resend_leaves_the_request_form_as_it_was() {
+        // The second connection is closed without an answer.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut first = true;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.read(&mut [0; 65_536]);
+                if first {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    first = false;
+                }
+            }
+        });
+        let provider = provider(&base);
+        let state = io(&provider);
+        let build = || {
+            let plain = state.wire.borrow().plain;
+            (state.client.post(&base), json!({ "plain": plain }))
+        };
+        assert!(send_with_fallback(&state, &[400], build).is_err());
+        assert!(!state.wire.borrow().plain);
+        assert!(!state.no_replay.get());
+    }
+
+    #[test]
+    fn a_lost_resend_of_a_stale_item_keeps_the_replay() {
+        // Refuse the first request, then close without an answer.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut first = true;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.read(&mut [0; 65_536]);
+                if first {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    first = false;
+                }
+            }
+        });
+        let provider = provider(&base);
+        let state = io(&provider);
+        let messages = [
+            ModelMessage::User("hi".into()),
+            ModelMessage::Reply(Box::new(Reply {
+                key: replay_key(&provider),
+                items: vec![json!({"type":"reasoning","encrypted_content":"x"})],
+                ..Default::default()
+            })),
+            ModelMessage::Assistant {
+                text: "ok".into(),
+                tool_calls: Vec::new(),
+            },
+        ];
+        let turn = responses(
+            &state,
+            &provider,
+            &base,
+            None,
+            &messages,
+            &[],
+            &mut |_| {},
+            &Default::default(),
+        );
+        assert!(turn.is_err());
+        assert!(!state.no_replay.get());
+    }
+
+    #[test]
+    fn a_stream_has_an_idle_limit_and_no_total_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            // One thread for each connection: a given-up stream must not
+            // delay the next one.
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                std::thread::spawn(move || {
+                    let _ = stream.read(&mut [0; 4096]);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                    for _ in 0..8 {
+                        std::thread::sleep(Duration::from_millis(400));
+                        if stream.write_all(b"token ").is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        // 3.2 s in all, with no gap near the 2 s idle limit.
+        let mut provider = provider(&base);
+        let endless = RequestIo::build(
+            None,
+            stream_client(
+                Some(&provider),
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+            ),
+            None,
+        )
+        .unwrap();
+        let response = endless.run(|| endless.client.get(&base).send()).unwrap();
+        assert!(matches!(
+            endless.text(response),
+            Err(ChatModelError::Timeout)
+        ));
+        let read = |provider: &ProviderConfig| {
+            let state = RequestIo::build(
+                None,
+                stream_client(
+                    Some(provider),
+                    Duration::from_secs(2),
+                    Duration::from_secs(60),
+                ),
+                None,
+            )
+            .unwrap();
+            let response = state.run(|| state.client.get(&base).send())?;
+            state.text(response)
+        };
+        assert_eq!(read(&provider).unwrap().len(), 48);
+        provider.request_timeout_secs = Some(1);
+        assert!(matches!(read(&provider), Err(ChatModelError::Timeout)));
     }
 }

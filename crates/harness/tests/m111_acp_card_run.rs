@@ -48,7 +48,7 @@ for line in sys.stdin:
     import os; os.chmod('.', 0o400)
   except BaseException:
    import traceback; pathlib.Path('agent-error.log').write_text(traceback.format_exc())
-  reply(i,{'stopReason':'end_turn'})
+  reply(i,{'stopReason':'max_tokens' if SCENARIO=='cut' else 'end_turn'})
  elif method=='session/cancel': reply(i,{'stopReason':'cancelled'})
 "#;
 
@@ -537,4 +537,21 @@ fn acp_card_turn_is_not_cut_off_by_the_default_command_hold() {
         .auto_run_card_with(&card_id, 3, Some(target(&fx, None)))
         .unwrap();
     assert_eq!(outcome.status, "review", "{outcome:?}");
+}
+
+#[test]
+fn acp_card_run_does_not_complete_a_turn_that_stopped_early() {
+    let fx = fixture("cut", "cut");
+    let card_id = card(&fx, "stop at a limit");
+    let outcome = fx
+        .controller
+        .auto_run_card_with(&card_id, 3, Some(target(&fx, None)))
+        .unwrap();
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    assert!(
+        outcome.error.unwrap_or_default().contains("max_tokens"),
+        "the stop reason is reported"
+    );
+    drop(fx.controller);
+    std::fs::remove_dir_all(&fx.state).unwrap();
 }

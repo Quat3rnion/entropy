@@ -272,7 +272,13 @@ pub(crate) fn run_acp_phase(
     })();
     stop.store(true, Ordering::SeqCst);
     let _ = watchdog.join();
-    result?;
+    let outcome = result?;
+    if outcome.stop_reason != "end_turn" {
+        return Err(format!(
+            "The external agent stopped before it finished (stop reason: {}).",
+            outcome.stop_reason
+        ));
+    }
     let after = dirty(checkout, &attribute_sandbox)?;
     let (deltas, unchecked) = attribute(
         checkout,

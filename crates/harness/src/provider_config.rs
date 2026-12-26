@@ -402,6 +402,11 @@ pub struct ProviderStore {
     secrets: Option<Arc<SecretStore>>,
     pub(crate) oauth_transport: Transport,
     oauth_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    /// Targets that refused the current request form, for later turns.
+    plain: Mutex<std::collections::HashSet<String>>,
+    fallback_report: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
+    /// The model catalog, when the controller has one.
+    catalog: std::sync::OnceLock<Arc<crate::pricing::Pricing>>,
 }
 
 pub(crate) struct AdmittedCredential {
@@ -419,6 +424,52 @@ impl AdmittedCredential {
 }
 
 impl ProviderStore {
+    pub(crate) fn set_catalog(&self, catalog: Arc<crate::pricing::Pricing>) {
+        let _ = self.catalog.set(catalog);
+    }
+
+    pub(crate) fn set_fallback_report(&self, report: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.fallback_report.set(Box::new(report));
+    }
+
+    fn target(provider: &ProviderConfig) -> String {
+        format!(
+            "{}\n{}\n{}",
+            provider.id,
+            provider.model,
+            provider.endpoint.as_deref().unwrap_or_default()
+        )
+    }
+
+    pub(crate) fn is_plain(&self, provider: &ProviderConfig) -> bool {
+        self.plain
+            .lock()
+            .is_ok_and(|plain| plain.contains(&Self::target(provider)))
+    }
+
+    /// Remember that the target takes the earlier request form. The first
+    /// time only, report it and return the text of the report.
+    pub(crate) fn learn_plain(&self, provider: &ProviderConfig, field: &str) -> Option<String> {
+        if !self.plain.lock().ok()?.insert(Self::target(provider)) {
+            return None;
+        }
+        let notice = format!(
+            "Provider {} model {} refused {}. Entropy now sends it the earlier request form, without the newer fields.",
+            provider.name,
+            provider.model,
+            field,
+        );
+        if let Some(report) = self.fallback_report.get() {
+            report(&notice);
+        }
+        Some(notice)
+    }
+
+    /// The known output limit of the provider's model.
+    pub(crate) fn output_limit(&self, provider: &ProviderConfig) -> Option<u64> {
+        self.catalog.get()?.output_limit(provider)
+    }
+
     pub fn open_in_memory() -> Result<Self, ProviderError> {
         Self::open(Path::new(":memory:"))
     }
@@ -502,6 +553,9 @@ impl ProviderStore {
             )),
             secrets: None,
             oauth_transport: Transport::default(),
+            plain: Default::default(),
+            fallback_report: Default::default(),
+            catalog: Default::default(),
             oauth_locks: Mutex::default(),
         })
     }

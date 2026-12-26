@@ -588,6 +588,17 @@ impl Controller {
             }
             controller.pricing.refresh_if_stale();
         }
+        controller.providers.set_catalog(controller.pricing.clone());
+        let notifications = controller.notifications.clone();
+        controller.providers.set_fallback_report(move |notice| {
+            let _ = notifications.append(
+                crate::notifications::NotificationKind::Warning,
+                "A provider refused a newer request field",
+                notice,
+                None,
+                None,
+            );
+        });
         if !quiet && !alone {
             let _ = controller.notifications.append(
                 crate::notifications::NotificationKind::Warning,

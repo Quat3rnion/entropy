@@ -36,6 +36,7 @@ fn wire(message: &ModelMessage) -> String {
         ),
         ModelMessage::ToolResult { id, output } => format!("tool\u{1}{id}\u{1}{output}"),
         ModelMessage::Reply(reply) => format!("reply\u{1}{reply:?}"),
+        ModelMessage::Context { text, .. } => format!("context\u{1}{text}"),
     }
 }
 

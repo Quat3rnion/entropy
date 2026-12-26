@@ -55,3 +55,18 @@ This file lists changes since [v0.5.3](v0.5.3.md). Copy it into the release note
 - The panel gives a warning before and after you save the mode **Off (trusted local)**: commands then run on the host as the controller user.
 - The Projects page now calls its sandbox line **Saved sandbox**, because it shows the saved setting only.
 - The sandbox mode **Trusted local** is now called **Off (trusted local)**. The saved value stays `off`.
+
+## Provider requests
+
+- **Context:** facts and skills now join the conversation of a run when they change and stay there. Before, each request held them at its end.
+- **Timeouts:** a model reply that streams now fails after 900 seconds without data, or after 6 hours in all. A maintenance turn (goal heartbeat or message wake) has 30 minutes. A **Request timeout** that you set stays the limit of the whole request.
+- **Prompt cache:** Codex, OpenAI and Azure requests now keep the earlier part of the request unchanged, and Codex requests carry a stable session key. Claude requests now set cache marks. The same applies to Claude and Alibaba models on OpenRouter. A cache write costs more than plain input, and a cache read costs much less.
+- **Output limit:** for a context window above 32,768 tokens, the reply budget is now a quarter of the window, at most 65,536 tokens, and not more than the output limit of the model. Smaller windows keep 4,096 tokens. Without a known window, the budget is 16,384 tokens for Claude, Gemini and models with a known output limit, and 4,096 for others. A card worker or a chat turn doubles it once after a reply that reaches it. Codex gets no limit from Entropy and keeps the earlier reserve. A larger budget can cost more, and it makes compaction start earlier.
+- An API key for `api.openai.com/v1` or an Azure `/openai/v1` endpoint now uses the Responses API. If the host refuses it, Entropy uses chat completions. Other hosts and custom paths do not change.
+- If a provider refuses a newer request field with HTTP 400, Entropy sends the earlier request form one time. If that works and the refusal named a field that is not a limit, or the Responses path was missing, Entropy uses that form for the provider and model until the controller restarts, and sends you one notification. In other cases it keeps the form only for that run.
+- A Gemini provider now needs a model. Before, an empty model used `gemini-2.5-flash`.
+- A refused, blocked or unknown stop of Claude or Gemini no longer shows as completed, and its tool calls do not run.
+- A turn of an external ACP agent that does not end with `end_turn` now shows as failed. A card run of this type does not go to Review.
+- A new sign-in provider now retries a refused request 2 times. Change **Retries** in the provider settings to stop this. Existing providers do not change.
+- A sign-in provider now shows reply text while the model writes it.
+- Copilot requests now state when a tool result started them, and when they hold images.

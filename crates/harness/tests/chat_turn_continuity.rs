@@ -255,7 +255,8 @@ fn items_keep_their_order_around_a_tool_call() {
         .as_array()
         .unwrap()
         .iter()
-        .skip(1)
+        // The system prompt leads the input, then the goal.
+        .skip(2)
         .map(|item| item["type"].as_str().unwrap_or("?"))
         .collect();
     assert_eq!(
@@ -273,14 +274,18 @@ fn items_keep_their_order_around_a_tool_call() {
 
 #[test]
 fn a_rejected_stale_item_is_left_out_once_and_for_the_rest_of_the_run() {
-    let refused = (
-        400,
-        "application/json",
-        r#"{"error":{"message":"Encrypted content could not be verified."}}"#.to_string(),
-    );
+    let refused = || {
+        (
+            400,
+            "application/json",
+            r#"{"error":{"message":"Encrypted content could not be verified."}}"#.to_string(),
+        )
+    };
     let (base, seen) = serve(vec![
         codex_reply(&[reasoning(), read_call()]),
-        refused,
+        // The earlier request form is tried first, then without the items.
+        refused(),
+        refused(),
         codex_reply(&[reasoning(), read_call()]),
         codex_reply(&[message("final_answer", "Done.")]),
     ]);
@@ -288,11 +293,14 @@ fn a_rejected_stale_item_is_left_out_once_and_for_the_rest_of_the_run() {
         .result
         .unwrap();
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), 5);
     assert_eq!(of_type(&seen[1], "reasoning").len(), 1);
-    assert!(of_type(&seen[2], "reasoning").is_empty());
+    assert_eq!(of_type(&seen[2], "reasoning").len(), 1);
     assert!(of_type(&seen[3], "reasoning").is_empty());
-    assert_eq!(of_type(&seen[3], "function_call").len(), 2);
+    assert!(of_type(&seen[4], "reasoning").is_empty());
+    assert_eq!(of_type(&seen[4], "function_call").len(), 2);
+    // The items were the cause: the current form stays.
+    assert!(seen[4].get("instructions").is_none());
 }
 
 #[test]

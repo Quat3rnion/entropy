@@ -1,9 +1,8 @@
 //! The system prompt a provider receives must be byte-identical for every
 //! request of one agent run: a change makes the provider re-read the whole
 //! conversation (prompt-cache miss). Dynamic context therefore travels in
-//! messages instead: guidance loaded mid-run is appended to the history as a
-//! user message, and facts, skills and the turn-meter footer ride as one
-//! trailing user message in a single request that is never saved. The system
+//! messages instead: guidance, facts and skills are appended to the history
+//! and stay there, and the turn-meter footer is a trailing note. The system
 //! prompt names the running agent and its model and never changes.
 
 use harness::agent::{
@@ -153,7 +152,7 @@ fn guidance_loaded_mid_run_never_rewrites_the_system_prompt() {
 
     // (c) The mid-run guidance still reaches the model: exactly once, as a
     // user message in the later request, and never in the first.
-    let nested = |message: &ModelMessage| matches!(message, ModelMessage::User(text) if text.contains("nested guidance marker"));
+    let nested = |message: &ModelMessage| matches!(message, ModelMessage::Context { text, durable: true } if text.contains("nested guidance marker"));
     assert!(
         !requests[0].iter().any(nested),
         "guidance not yet loaded must not appear early"
@@ -312,11 +311,10 @@ fn mid_run_guidance_leaves_a_replay_skipped_audit_row() {
     );
 }
 
-/// Facts are reloaded every turn but travel as one trailing user message in
-/// that request only, together with the turn-meter footer: they never enter
-/// the system prompt and never accumulate in the history.
+/// Facts are reloaded every turn and join the history once, while the
+/// turn-meter footer is a trailing note: neither enters the system prompt.
 #[test]
-fn facts_ride_as_one_trailing_message_and_never_enter_history() {
+fn facts_stay_in_place_and_the_meter_trails() {
     use harness::controller::Controller;
     use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
     use harness::server::Api;
@@ -459,41 +457,31 @@ fn facts_ride_as_one_trailing_message_and_never_enter_history() {
         "the system prompt names the running model: {first}"
     );
 
-    // The trailing per-request note is the only message that may differ
-    // between turns: the fact note (and, from the second turn on, the meter
-    // footer) closes the request and is never saved.
-    fn trailing(request: &Value) -> &Value {
+    // Facts are data: they join the history once and stay there. Only the
+    // meter closes a request and is never saved.
+    fn history(turn: usize, request: &Value) -> Vec<Value> {
         let messages = request["messages"].as_array().unwrap();
-        let last = messages.last().unwrap();
-        assert_eq!(last["role"], "user", "a trailing note closes the request");
-        last
-    }
-    fn history(request: &Value) -> Vec<Value> {
-        let messages = request["messages"].as_array().unwrap();
-        messages[..messages.len() - 1].to_vec()
+        messages[..messages.len() - usize::from(turn > 0)].to_vec()
     }
 
     for (turn, request) in requests.iter().enumerate() {
-        let note = trailing(request)["content"].as_str().expect("text note");
-        // (d) The fact note appears exactly once, at the tail.
-        assert_eq!(note.matches("factomega").count(), 1, "{note}");
-        for message in history(request) {
-            assert!(
-                !message["content"].to_string().contains("factomega"),
-                "the fact note must not duplicate into history: {message}"
-            );
-        }
-        // The meter footer rides in the same trailing note, never in an
-        // older message.
-        if turn == 0 {
-            assert!(
-                !note.contains("[meter]"),
-                "the first turn has no meter: {note}"
-            );
-        } else {
+        let messages = request["messages"].as_array().unwrap();
+        // (d) The fact appears exactly once, as a user message at the place
+        // where it was first sent.
+        let facts: Vec<usize> = (0..messages.len())
+            .filter(|at| messages[*at]["content"].to_string().contains("factomega"))
+            .collect();
+        assert_eq!(facts.len(), 1, "{request}");
+        assert_eq!(messages[facts[0]]["role"], "user");
+        // The meter footer is the trailing note, never part of an older
+        // message.
+        if turn > 0 {
+            let last = messages.last().unwrap();
+            assert_eq!(last["role"], "user", "a trailing note closes the request");
+            let note = last["content"].as_str().expect("text note");
             assert!(note.contains(&format!("[meter] turn {turn} ")), "{note}");
         }
-        for message in history(request) {
+        for message in history(turn, request) {
             assert!(
                 !message["content"].to_string().contains("[meter]"),
                 "the meter must not edit an older message: {message}"
@@ -502,9 +490,9 @@ fn facts_ride_as_one_trailing_message_and_never_enter_history() {
     }
 
     // (e) Every message of one request appears byte-identical in the next,
-    // except the per-request trailing note: older messages are immutable.
-    for pair in requests.windows(2) {
-        let (before, after) = (history(&pair[0]), history(&pair[1]));
+    // except the trailing note: older messages are immutable.
+    for (turn, pair) in requests.windows(2).enumerate() {
+        let (before, after) = (history(turn, &pair[0]), history(turn + 1, &pair[1]));
         assert_eq!(
             after[..before.len()],
             before,

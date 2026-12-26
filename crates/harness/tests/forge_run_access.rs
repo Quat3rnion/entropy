@@ -2,7 +2,7 @@
 
 #![cfg(unix)]
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use harness::{
     board::CardStatus,
     controller::Controller,
@@ -44,11 +44,24 @@ elif "/actions/runs/" in path:
 sys.stdout.write("HTTP/2.0 200 OK\r\n\r\n"+json.dumps(body))
 "#;
 
+/// The time of the first sweep. A notice is sent once a day, so all sweeps of
+/// a test must fall on one date.
+fn start() -> DateTime<Utc> {
+    let now = Utc::now();
+    let later = now + TimeDelta::hours(1);
+    if (now + TimeDelta::minutes(30)).date_naive() == now.date_naive() {
+        now
+    } else {
+        later
+    }
+}
+
 struct Fixture {
     api: Api,
     project: String,
     card: String,
     state: std::path::PathBuf,
+    start: DateTime<Utc>,
     at: String,
     _repo: DisposableRepo,
 }
@@ -92,7 +105,8 @@ impl Fixture {
             project,
             card,
             state,
-            at: (Utc::now() + TimeDelta::minutes(10)).to_rfc3339(),
+            start: start(),
+            at: (start() + TimeDelta::minutes(10)).to_rfc3339(),
             _repo: repo,
         };
         fixture.set(run, list, checks);
@@ -107,7 +121,7 @@ impl Fixture {
     fn sweep(&self, minutes: i64) {
         self.api
             .controller
-            .sweep_forge_feed(Utc::now() + TimeDelta::minutes(minutes))
+            .sweep_forge_feed(self.start + TimeDelta::minutes(minutes))
             .unwrap();
     }
 

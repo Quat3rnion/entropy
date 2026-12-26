@@ -13,6 +13,8 @@ pub(crate) fn is_tool(name: &str) -> bool {
 }
 
 const MAX_REPLACEMENT: usize = 16_000;
+/// Role of a context copy: not an entry that the agent sees or edits.
+const CONTEXT: &str = "context";
 // These reserved IDs describe optional system data from the most recent
 // request. They are never indexes into the writable projection.
 const FACTS_ID: usize = u32::MAX as usize - 1;
@@ -88,6 +90,9 @@ struct Entry {
     range: Range<usize>,
     role: &'static str,
     state: State,
+    /// Sent without its provider items: something before it left the
+    /// request, and a provider refuses reasoning after such a change.
+    bare: bool,
 }
 
 impl Entry {
@@ -97,7 +102,11 @@ impl Entry {
 
     fn active<'a>(&'a self, raw: &'a [ModelMessage]) -> &'a [ModelMessage] {
         match &self.state {
-            State::Original => self.original(raw),
+            State::Original => {
+                let original = self.original(raw);
+                let items = self.bare && matches!(original.first(), Some(ModelMessage::Reply(_)));
+                &original[usize::from(items)..]
+            }
             State::Dropped => &[],
             State::Condensed(message) => std::slice::from_ref(message),
         }
@@ -170,11 +179,14 @@ impl WorkingContext {
                 ModelMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty() => "tool_turn",
                 ModelMessage::Assistant { .. } => "assistant",
                 ModelMessage::Reply(_) => "assistant",
+                ModelMessage::Context { durable: true, .. } => "user",
+                ModelMessage::Context { .. } => CONTEXT,
             };
             self.entries.push(Entry {
                 range: start..next,
                 role,
                 state: State::Original,
+                bare: false,
             });
             self.next = next;
         }
@@ -185,6 +197,7 @@ impl WorkingContext {
             range: self.next..end,
             role: "tool_turn",
             state: State::Original,
+            bare: false,
         });
         self.next = end;
     }
@@ -216,10 +229,13 @@ impl WorkingContext {
 
     /// Drop the oldest complete unprotected entries toward the target. Keep
     /// protected input and the latest tool exchange even above the target.
+    /// Context copies go first: then the data goes again, so the target after
+    /// a compaction is `resent`.
     pub(crate) fn compact_to(
         &mut self,
         raw: &[ModelMessage],
         budget: usize,
+        resent: usize,
     ) -> Option<(usize, usize)> {
         let before: usize = self
             .entries
@@ -234,15 +250,32 @@ impl WorkingContext {
             .iter()
             .rposition(|entry| entry.role == "tool_turn");
         let mut after = before;
+        for entry in self.entries.iter_mut().filter(|e| e.role == CONTEXT) {
+            after -= request_tokens(entry.active(raw));
+            entry.state = State::Dropped;
+        }
         for (index, entry) in self.entries.iter_mut().enumerate() {
+            if after <= resent {
+                break;
+            }
             if Some(index) != latest_batch
+                && entry.role != CONTEXT
                 && !Self::protected(self.inherited_end, self.latest_user, &self.guidance, entry)
             {
                 after -= request_tokens(entry.active(raw));
                 entry.state = State::Dropped;
-                if after <= budget {
+                if after <= resent {
                     break;
                 }
+            }
+        }
+        if let Some(first) = self
+            .entries
+            .iter()
+            .position(|entry| matches!(entry.state, State::Dropped))
+        {
+            for entry in &mut self.entries[first..] {
+                entry.bare = true;
             }
         }
         (after < before).then_some((before, after))
@@ -252,6 +285,7 @@ impl WorkingContext {
         let mut entries: Vec<_> = self
             .entries
             .iter()
+            .filter(|entry| entry.role != CONTEXT)
             .enumerate()
             .map(|(index, entry)| {
                 json!({
@@ -310,12 +344,15 @@ impl WorkingContext {
             let index = id
                 .checked_sub(1)
                 .ok_or_else(|| bad("unknown context entry"))?;
-            if index == self.entries.len() && self.next < raw.len() {
+            let shown = self.entries.iter().filter(|e| e.role != CONTEXT).count();
+            if index == shown && self.next < raw.len() {
                 return Err(bad("pending tool calls and results are protected"));
             }
             let entry = self
                 .entries
-                .get_mut(index)
+                .iter_mut()
+                .filter(|entry| entry.role != CONTEXT)
+                .nth(index)
                 .ok_or_else(|| bad("unknown context entry"))?;
             if Self::protected(self.inherited_end, self.latest_user, &self.guidance, entry) {
                 return Err(bad("context entry is protected"));
@@ -365,5 +402,48 @@ impl WorkingContext {
             log_handle: None,
             revision: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use crate::agent::{Reply, ToolCall};
+
+    #[test]
+    fn a_turn_after_a_dropped_copy_loses_its_replay_items() {
+        let turn = |id: &str| {
+            [
+                ModelMessage::Reply(Box::new(Reply::default())),
+                ModelMessage::Assistant {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: id.into(),
+                        name: "read".into(),
+                        arguments: json!({}),
+                    }],
+                },
+                ModelMessage::ToolResult {
+                    id: id.into(),
+                    output: "out".into(),
+                },
+            ]
+        };
+        let mut raw = vec![ModelMessage::User("goal".into())];
+        let mut context = WorkingContext::new(0, true);
+        context.sync(&raw, raw.len());
+        raw.push(ModelMessage::Context {
+            text: "fact ".repeat(400),
+            durable: false,
+        });
+        context.sync(&raw, raw.len());
+        raw.extend(turn("t1"));
+        context.complete_tools(raw.len());
+        assert!(context.compact_to(&raw, 200, 200).is_some());
+        let sent = context.project(&raw);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(!sent
+            .iter()
+            .any(|message| matches!(message, ModelMessage::Reply(_))));
     }
 }

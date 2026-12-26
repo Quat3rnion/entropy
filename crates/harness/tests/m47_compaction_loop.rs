@@ -859,7 +859,7 @@ fn self_managed_compaction_keeps_appended_guidance() {
             }
             self.saw_guidance.store(
                 messages.iter().any(|message| {
-                    matches!(message, ModelMessage::User(text)
+                    matches!(message, ModelMessage::Context { text, durable: true }
                         if text.starts_with("Repository guidance loaded after the run started:"))
                 }),
                 Ordering::Relaxed,

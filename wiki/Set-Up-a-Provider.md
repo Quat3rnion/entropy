@@ -25,6 +25,16 @@ If no relevant model list is available from either source, Entropy does not add 
 
 Entropy sends the level as `reasoning.effort` (Codex sign-in), the Chat Completions effort field (OpenAI-compatible), `output_config.effort` (Anthropic), or `generationConfig.thinkingConfig.thinkingLevel` (Gemini).
 
+## Know what Entropy sends
+
+- **Protocol:** an API key for `api.openai.com/v1` or for an Azure `/openai/v1` endpoint uses the Responses API. Other OpenAI-compatible hosts and custom paths use chat completions.
+- **Prompt cache:** Entropy keeps the earlier part of each request unchanged. It sends a stable session key to Codex, and it sets cache marks for Claude and for Claude and Alibaba models on OpenRouter. The Claude cache lifetime is 5 minutes.
+- **Changing context:** Entropy adds facts and skills to the conversation when they change, and does not change earlier messages.
+- **Timeouts:** a streamed reply fails after 900 seconds without data, or after 6 hours in all. A goal heartbeat or a message wake has 30 minutes. If you set **Request timeout**, it limits the whole request.
+- **Output limit:** for a context window above 32,768 tokens, the reply budget is a quarter of the window, at most 65,536 tokens, and not more than the output limit that models.dev gives. Smaller windows use 4,096 tokens. Set the context window of a local model so that the budget fits. A card worker or a chat turn doubles the budget once after a reply that reaches it. Codex takes no limit.
+- **Fallback:** if a provider refuses a newer request field with HTTP 400, Entropy sends the earlier request form one time. If the refusal named a field that is not a limit, or the Responses path was missing, it keeps that form for the provider and model until the controller restarts, and sends one notification. In other cases it keeps the form only for that run.
+- **Retries:** a new sign-in provider retries a refused request 2 times. Other providers do not retry until you set **Retries**.
+
 ## Set fallback models
 
 Add fallback models to a saved route when more than one provider or model can do the work. Entropy retries temporary rate limits and connection failures that occur before the request was sent. It tries a fallback immediately for billing, usage, quota, or credential errors. Only models that meet project policy and have a free provider slot can receive the request. Entropy does not try a fallback after a provider policy refusal or when a connection failure leaves the request outcome unknown.

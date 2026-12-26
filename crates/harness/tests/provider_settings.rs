@@ -1427,9 +1427,9 @@ fn an_oauth_stream_that_emitted_a_delta_is_never_resent() {
     use std::net::TcpListener;
 
     // A Codex OAuth stream sends one text delta and then dies before the
-    // completion marker. The OAuth hold keeps the delta back for redaction,
-    // so the caller's sink never sees it — but the provider already produced
-    // billable output, so the turn must fail once, not be replayed.
+    // completion marker. The delta already reached the caller through the
+    // redactor, and the provider produced billable output, so the turn must
+    // fail once, not be replayed.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let served = Arc::new(AtomicUsize::new(0));
@@ -1475,9 +1475,10 @@ fn an_oauth_stream_that_emitted_a_delta_is_never_resent() {
         1,
         "provider output was received before the disconnect, so the turn must not be re-sent"
     );
-    assert!(
-        events.is_empty(),
-        "the held delta was never forwarded, so the caller saw nothing: {events:?}"
+    assert_eq!(
+        format!("{events:?}").matches("partial").count(),
+        1,
+        "the delta streamed one time: {events:?}"
     );
 }
 

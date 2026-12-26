@@ -699,6 +699,13 @@ impl Pricing {
         (!prices.is_empty()).then_some(CodexComparison { providers, prices })
     }
 
+    /// The output limit that the catalog gives for the provider's model.
+    pub(crate) fn output_limit(&self, provider: &ProviderConfig) -> Option<u64> {
+        let cached = self.cached.read().unwrap_or_else(|err| err.into_inner());
+        let (_, price) = cached.book.find(provider, &provider.model)?;
+        price.limit?.output.filter(|limit| *limit > 0)
+    }
+
     pub fn lookup(
         &self,
         overrides: &[PriceOverride],

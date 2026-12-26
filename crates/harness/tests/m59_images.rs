@@ -400,7 +400,7 @@ fn anthropic_and_gemini_encode_user_images() {
                     wire["messages"][0]["content"][1],
                     json!({"type":"image","source":{
                         "type":"base64","media_type":"image/png","data":IMAGE
-                    }})
+                    },"cache_control":{"type":"ephemeral"}})
                 );
             }
             ProviderProtocol::Gemini => {

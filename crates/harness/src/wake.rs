@@ -888,6 +888,7 @@ impl Controller {
         let local_only = settings.local_only || settings.offline;
         let adapter =
             ProviderAdapter::new_admitted(provider, credential, vec![tool_schema()], None)
+                .single_request()
                 .with_failover(
                     permit,
                     Failover {

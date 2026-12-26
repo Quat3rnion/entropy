@@ -413,7 +413,8 @@ impl Target {
             enabled: true,
             headers: Default::default(),
             request_timeout_secs: None,
-            max_retries: None,
+            // Sign-in services answer 429 and 529 often.
+            max_retries: Some(2),
             retry_base_delay_ms: None,
             reasoning_effort: Default::default(),
             tls_skip_verify: false,

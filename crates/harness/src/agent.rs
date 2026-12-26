@@ -183,6 +183,13 @@ pub enum ModelMessage {
     },
     /// Provider data of the assistant message that follows.
     Reply(Box<Reply>),
+    /// Changing context at its place in the history: facts, skills, the turn
+    /// meter or loaded guidance. Every later request carries it again, unchanged.
+    /// Compaction removes it, except when it is durable.
+    Context {
+        text: String,
+        durable: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +319,27 @@ pub trait ModelAdapter: Send {
     }
     /// Provider data of the last reply, taken once.
     fn take_reply(&self) -> Option<Reply> {
+        None
+    }
+    /// The last message of the next request is a note for that request only.
+    fn request_note(&self, _present: bool) {}
+    /// Output tokens of the next request. The prompt budget reserves them.
+    fn reply_budget(&self) -> Option<u64> {
+        None
+    }
+    /// Raise the output limit for the next request after a reply that reached
+    /// it. False when the model permits no larger limit.
+    fn raise_reply_budget(&self) -> bool {
+        false
+    }
+    /// The estimated size of the next prompt: a raise must leave room for it.
+    fn prompt_size(&self, _tokens: usize) {}
+    /// The turn meter must stay at its place in the history too.
+    fn keeps_meter(&self) -> bool {
+        false
+    }
+    /// A change of the request form that must be recorded, taken once.
+    fn take_fallback_notice(&self) -> Option<String> {
         None
     }
     /// A run waiting synchronously for tasks or approvals is not using inference.
@@ -1841,6 +1869,15 @@ impl AgentLoop {
                 let mut turn_complete = false;
                 let mut consecutive_cutoffs = 0;
                 let mut follow_ups = 0;
+                // The context that the history already holds.
+                let mut sent_facts: Option<String> = None;
+                let mut sent_skills = String::new();
+                let mut sent_meter: Option<String> = None;
+                // A raised output limit must not shorten sent results.
+                let mut result_floor = 0;
+                let mut chat_raised = false;
+                // The estimated size of the latest request.
+                let mut sent_tokens = 0;
                 // Both hold since the last operator message.
                 let mut tools_ran = false;
                 let mut nudged = false;
@@ -1969,6 +2006,7 @@ impl AgentLoop {
                             follow_ups = 0;
                             tools_ran = false;
                             nudged = false;
+                            chat_raised = false;
                             ended_as.set(None);
                         }
                     }
@@ -1999,14 +2037,21 @@ impl AgentLoop {
                     let phase_model = wiring.phase.zip(model.as_ref());
                     // A configured window reserves space for the reply. An
                     // estimated target controls compaction, not admission.
-                    let hard_budget = model
-                        .as_ref()
-                        .and_then(|(_, window, _)| *window)
-                        .map(|window| window.saturating_sub(reply_budget(Some(window))) as usize);
+                    let hard_budget =
+                        model
+                            .as_ref()
+                            .and_then(|(_, window, _)| *window)
+                            .map(|window| {
+                                let reply = adapter
+                                    .reply_budget()
+                                    .unwrap_or_else(|| reply_budget(Some(window)));
+                                window.saturating_sub(reply) as usize
+                            });
                     let adapter_budget = adapter.context_budget().or(options.context_budget);
                     let page_budget = hard_budget.or(adapter_budget);
-                    let result_limit =
-                        page_budget.map_or(48 * 1024, |budget| (budget / 8).min(48 * 1024));
+                    let result_limit = page_budget
+                        .map_or(48 * 1024, |budget| (budget / 8).min(48 * 1024))
+                        .max(result_floor);
                     tools.set_preview_limit(result_limit);
                     // Earlier results may come from history or a larger model.
                     // Only the model projection changes, not recorded output.
@@ -2034,12 +2079,11 @@ impl AgentLoop {
                             _ => {}
                         }
                     }
-                    // Reload on every inference, never persist operator facts to
-                    // history or summaries, and give this optional block the
-                    // lowest priority if the prompt needs to shrink. Facts and
-                    // skills travel as one trailing user message in this
-                    // request only, so the system prompt and the cached
-                    // history prefix stay identical across turns.
+                    // Reload on every inference. Facts and skills are data: they
+                    // join the history as context messages when they change and
+                    // stay there, so that no sent message ever changes. They
+                    // are never saved and compaction removes them. Facts have
+                    // the lowest priority if the prompt needs to shrink.
                     let fact_block = match &ctx.services.event_memory {
                         Some(view) => view.fact_context().ok(),
                         None => upkeep_scope.and_then(|(scope, profile)| {
@@ -2062,6 +2106,9 @@ impl AgentLoop {
                     let skill_tokens = (!skills.is_empty())
                         .then(|| text_tokens(&skills))
                         .unwrap_or(0);
+                    let mut new_facts = facts.clone().filter(|_| facts != sent_facts);
+                    let mut new_skills =
+                        (!skills.is_empty() && skills != sent_skills).then(|| skills.clone());
                     let tool_tokens = model.as_ref().map_or(0, |(_, _, size)| *size);
                     let framing = if model.is_some() { 8 } else { 0 };
                     let message_tokens = |messages: &[ModelMessage]| -> usize {
@@ -2094,14 +2141,26 @@ impl AgentLoop {
                             (!skills.is_empty()).then(|| text_tokens(&skills)),
                         );
                         if let Some(budget) = if retry_context { Some(0) } else { page_budget } {
-                            let extra = tool_tokens
-                                + skill_tokens
-                                + 8 * usize::from(!skills.is_empty())
-                                + facts.as_ref().map_or(0, |block| text_tokens(block) + 8)
-                                + footer_tokens;
-                            if let Some((before, after)) =
-                                working.compact_to(&messages, budget.saturating_sub(extra))
-                            {
+                            let size = |text: &Option<String>| {
+                                text.as_deref().map_or(0, |text| text_tokens(text) + 8)
+                            };
+                            let fixed = tool_tokens + footer_tokens;
+                            let kept = fixed + size(&new_facts) + size(&new_skills);
+                            // A compaction removes the sent copies, so all of
+                            // the current data goes again.
+                            let resent = fixed
+                                + size(&facts)
+                                + size(&(!skills.is_empty()).then(|| skills.clone()));
+                            if let Some((before, after)) = working.compact_to(
+                                &messages,
+                                budget.saturating_sub(kept),
+                                budget.saturating_sub(resent),
+                            ) {
+                                sent_facts = None;
+                                sent_skills.clear();
+                                sent_meter = None;
+                                new_facts = facts.clone();
+                                new_skills = (!skills.is_empty()).then(|| skills.clone());
                                 emit_trace(
                                     wiring.traces,
                                     &trace_id,
@@ -2118,17 +2177,18 @@ impl AgentLoop {
                             }
                         }
                     } else if let Some(budget) = if retry_context { Some(0) } else { page_budget } {
-                        let budget = budget.min(adapter_budget.unwrap_or(budget)).saturating_sub(
-                            tool_tokens
-                                + skill_tokens
-                                + framing * usize::from(!skills.is_empty())
-                                + footer_tokens,
-                        );
-                        let mut tokens = message_tokens(&messages);
-                        if facts
+                        let budget = budget
+                            .min(adapter_budget.unwrap_or(budget))
+                            .saturating_sub(tool_tokens + footer_tokens);
+                        let pending_skills = new_skills
+                            .as_deref()
+                            .map_or(0, |text| text_tokens(text) + framing);
+                        let mut tokens = message_tokens(&messages) + pending_skills;
+                        if new_facts
                             .as_ref()
                             .is_some_and(|block| tokens + text_tokens(block) + framing > budget)
                         {
+                            new_facts = None;
                             facts = None;
                         }
                         if tokens > budget {
@@ -2164,11 +2224,14 @@ impl AgentLoop {
                             let compact_messages: Vec<crate::compaction::CompactMessage> = messages
                                 .iter()
                                 .enumerate()
-                                // Provider items do not survive a compaction.
+                                // Provider items and context copies do not
+                                // survive a compaction. Guidance does.
                                 .filter(|(_, message)| {
                                     !matches!(
                                         message,
-                                        ModelMessage::System(_) | ModelMessage::Reply(_)
+                                        ModelMessage::System(_)
+                                            | ModelMessage::Reply(_)
+                                            | ModelMessage::Context { durable: false, .. }
                                     )
                                 })
                                 .map(|(index, message)| crate::compaction::CompactMessage {
@@ -2182,9 +2245,9 @@ impl AgentLoop {
                                             }
                                             .to_string()
                                         }
-                                        ModelMessage::User(_) | ModelMessage::UserImages { .. } => {
-                                            "user".to_string()
-                                        }
+                                        ModelMessage::User(_)
+                                        | ModelMessage::UserImages { .. }
+                                        | ModelMessage::Context { .. } => "user".to_string(),
                                         ModelMessage::ToolResult { .. } => "tool".to_string(),
                                         ModelMessage::System(_) => "system".to_string(),
                                         ModelMessage::Assistant { .. } => "assistant".to_string(),
@@ -2200,7 +2263,8 @@ impl AgentLoop {
                                                 .expect("replayed tool prefix")
                                                 .to_owned()
                                         }
-                                        ModelMessage::User(text) => text.clone(),
+                                        ModelMessage::User(text)
+                                        | ModelMessage::Context { text, .. } => text.clone(),
                                         ModelMessage::ToolResult { output, .. } => output.clone(),
                                         // Compaction drops call ids, so a kept
                                         // call is replayed as plain text, like
@@ -2232,6 +2296,7 @@ impl AgentLoop {
                                                 message,
                                                 ModelMessage::User(_)
                                                     | ModelMessage::UserImages { .. }
+                                                    | ModelMessage::Context { .. }
                                             )),
                                 })
                                 .collect();
@@ -2263,6 +2328,17 @@ impl AgentLoop {
                                         "{REPLAYED_TOOL_PREFIX}{}",
                                         kept.text
                                     )));
+                                } else if let Some(context) = kept
+                                    .id
+                                    .parse::<usize>()
+                                    .ok()
+                                    .and_then(|index| messages.get(index))
+                                    .filter(|message| {
+                                        matches!(message, ModelMessage::Context { .. })
+                                    })
+                                {
+                                    next_replayed.remove(&compacted.len());
+                                    compacted.push(context.clone());
                                 } else if kept.images > 0 {
                                     let index: usize =
                                         kept.id.parse().expect("compaction kept original index");
@@ -2305,6 +2381,14 @@ impl AgentLoop {
                                 }
                             }
                             if after < tokens {
+                                sent_facts = None;
+                                sent_skills.clear();
+                                sent_meter = None;
+                                new_skills = (!skills.is_empty()).then(|| skills.clone());
+                                new_facts = facts.clone().filter(|block| {
+                                    after + skill_tokens + text_tokens(block) + 2 * framing
+                                        <= budget
+                                });
                                 emit_trace(
                                     wiring.traces,
                                     &trace_id,
@@ -2326,29 +2410,40 @@ impl AgentLoop {
                         }
                     }
 
-                    // The request-only trailing note: facts, skills and the
-                    // meter footer in one user message. It is the only part
-                    // of the request that changes between turns; everything
-                    // before it stays byte-identical. Facts already lost
-                    // their place above when the prompt needed to shrink.
-                    let mut context_note: Option<ModelMessage> = None;
-                    {
-                        let mut text = String::new();
-                        if let Some(facts) = facts.as_deref() {
-                            text.push_str(facts);
-                            text.push('\n');
-                        }
-                        text.push_str(&skills);
-                        if let Some(footer) = &footer {
-                            if !text.is_empty() && !text.ends_with('\n') {
-                                text.push('\n');
+                    // Changed data joins the history. The meter stays there
+                    // too when the provider needs it; else it is a note of
+                    // this request only.
+                    let keeps_meter = adapter.keeps_meter();
+                    if first_task.is_none() {
+                        let data: Vec<&str> = [new_facts.as_deref(), new_skills.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        let data = data.join("\n");
+                        if !data.is_empty() {
+                            messages.push(ModelMessage::Context {
+                                text: data,
+                                durable: false,
+                            });
+                            if new_facts.is_some() {
+                                sent_facts = new_facts.take();
                             }
-                            text.push_str(footer);
+                            if let Some(skills) = new_skills.take() {
+                                sent_skills = skills;
+                            }
                         }
-                        if !text.is_empty() {
-                            context_note = Some(ModelMessage::User(text));
+                        if keeps_meter && footer.is_some() && footer != sent_meter {
+                            sent_meter.clone_from(&footer);
+                            messages.extend(footer.clone().map(|text| ModelMessage::Context {
+                                text,
+                                durable: false,
+                            }));
+                        }
+                        if let Some(working) = &mut working {
+                            working.sync(&messages, messages.len());
                         }
                     }
+                    let context_note = footer.filter(|_| !keeps_meter).map(ModelMessage::User);
 
                     let direct = first_task.is_some();
                     started = true;
@@ -2356,18 +2451,18 @@ impl AgentLoop {
                         ModelResponse::ToolCalls(vec![call])
                     } else {
                         // The request copy: the working projection when
-                        // present, otherwise the history. The trailing
-                        // context note is the only addition; the persisted
-                        // messages never change between turns.
+                        // present, otherwise the history, and the meter note.
                         let mut input = if let Some(working) = &working {
                             working.project(&messages)
                         } else {
                             messages.clone()
                         };
+                        adapter.request_note(context_note.is_some());
                         if let Some(note) = context_note {
                             input.push(note);
                         }
                         let estimated_input = message_tokens(&input) + tool_tokens;
+                        sent_tokens = estimated_input;
                         if let Some(limit) = hard_budget.filter(|limit| estimated_input > *limit) {
                             let error = AgentError::Tool(format!(
                                 "The input and tools do not fit the model context window: estimated {estimated_input} prompt tokens, limit {limit}. Shorten the input or narrow the tool requests."
@@ -2418,6 +2513,17 @@ impl AgentLoop {
                             .inspect_err(|_| {
                                 inference_errors += 1;
                             });
+                        if let Some(detail) = adapter.take_fallback_notice() {
+                            emit_trace(
+                                wiring.traces,
+                                &trace_id,
+                                &attempt_id,
+                                &agent_name,
+                                "provider.fallback",
+                                &detail,
+                                None,
+                            );
+                        }
                         if cancelled() {
                             return Ok(steps);
                         }
@@ -2483,9 +2589,21 @@ impl AgentLoop {
                                     .append(id, "assistant_interrupted", &text)
                                     .map_err(|e| AgentError::Tool(e.to_string()))?;
                             }
-                            // Chat also uses a session ID in ctx.card_id. Do
-                            // not authorize extra chat or scheduled requests.
-                            if wiring.usage_kind != UsageKind::Card {
+                            // The next attempt gets more room. A chat or
+                            // scheduled turn gets one such attempt, and only
+                            // when the model permits more. Chat also uses a
+                            // session ID in ctx.card_id.
+                            let card = wiring.usage_kind == UsageKind::Card;
+                            // The next prompt also holds the partial text and
+                            // the request to continue.
+                            adapter.prompt_size(
+                                sent_tokens + crate::compaction::estimate_tokens(&text) + 512,
+                            );
+                            let raised = (card || !chat_raised) && adapter.raise_reply_budget();
+                            if raised {
+                                result_floor = result_limit;
+                            }
+                            if !card && !raised {
                                 let error = AgentError::Tool("The model reached its output limit before finishing the response.".into());
                                 if corrections.failed(
                                     &options,
@@ -2500,6 +2618,7 @@ impl AgentLoop {
                             }
                             // An unlimited run must not spin on reasoning-only
                             // replies or the same incomplete tool arguments.
+                            chat_raised = true;
                             consecutive_cutoffs += 1;
                             if consecutive_cutoffs >= 3 {
                                 return Err(AgentError::Tool("The worker reached the model output limit three times without a complete turn. No partial tool calls were executed.".into()));
@@ -2522,6 +2641,7 @@ impl AgentLoop {
                         }
                         ModelResponse::Text(text) => {
                             consecutive_cutoffs = 0;
+                            result_floor = 0;
                             // Scripted adapters describe no reply.
                             let reply = adapter.take_reply();
                             let described = reply.is_some();
@@ -2708,6 +2828,7 @@ impl AgentLoop {
                         ModelResponse::ToolCalls(mut calls) => {
                             let mut prompt_for_outputs = false;
                             consecutive_cutoffs = 0;
+                            result_floor = 0;
                             follow_ups = 0;
                             let mut reply = adapter.take_reply().unwrap_or_default();
                             let sent_calls = (!reply.items.is_empty()).then(|| calls.clone());
@@ -3119,9 +3240,10 @@ impl AgentLoop {
                                     working.complete_tools(messages.len());
                                 }
                                 if !guidance.is_empty() {
-                                    messages.push(ModelMessage::User(format!(
-                                        "Repository guidance loaded after the run started:\n{guidance}"
-                                    )));
+                                    messages.push(ModelMessage::Context {
+ text: format!("Repository guidance loaded after the run started:\n{guidance}"),
+ durable: true,
+ });
                                     record_guidance_audit(session_scope, &guidance_paths);
                                     if let Some(working) = &mut working {
                                         working.guidance_appended(messages.len() - 1);
@@ -4088,9 +4210,10 @@ impl AgentLoop {
                                 }
                             }
                             if !guidance.is_empty() {
-                                messages.push(ModelMessage::User(format!(
-                                    "Repository guidance loaded after the run started:\n{guidance}"
-                                )));
+                                messages.push(ModelMessage::Context {
+ text: format!("Repository guidance loaded after the run started:\n{guidance}"),
+ durable: true,
+ });
                                 record_guidance_audit(session_scope, &guidance_paths);
                                 if let Some(working) = &mut working {
                                     working.guidance_appended(messages.len() - 1);

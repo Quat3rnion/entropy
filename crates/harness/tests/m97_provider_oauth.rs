@@ -212,6 +212,7 @@ fn new_sign_in_adds_the_authenticated_catalogue_without_a_default() {
     assert_eq!(providers()[0]["model"], "");
     assert_eq!(providers()[0]["models"], complete["models"]);
     assert_eq!(providers()[0]["model_source"], "provider");
+    assert_eq!(providers()[0]["max_retries"], 2);
     let provider_id = complete["provider_id"].as_str().unwrap();
     api.controller
         .auth

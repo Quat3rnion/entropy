@@ -1376,9 +1376,21 @@ fn drive(
     }
     match turn_end {
         TurnEnd::Completed(stop) => {
-            let _ = state
-                .sessions
-                .set_status(state.session_id, SessionStatus::Completed);
+            // Only `end_turn` is a finished turn.
+            let status = if stop == "end_turn" {
+                SessionStatus::Completed
+            } else {
+                let _ = state.sessions.append(
+                    state.session_id,
+                    "system",
+                    &format!(
+                        "The external agent stopped before it finished (stop reason: {}).",
+                        masked.text(&stop)
+                    ),
+                );
+                SessionStatus::Failed
+            };
+            let _ = state.sessions.set_status(state.session_id, status);
             Ok(TurnOutcome {
                 session_id: session.id.clone(),
                 stop_reason: stop,

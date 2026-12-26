@@ -208,9 +208,11 @@ impl Receipt {
             args_key,
             generated_id: call_id.trim().is_empty()
                 || call_id.starts_with("gemini-call-")
-                || call_id
-                    .strip_prefix("call-")
-                    .is_some_and(|i| i.parse::<u64>().is_ok()),
+                || call_id.strip_prefix("call-").is_some_and(|i| {
+                    i.parse::<u64>().is_ok()
+                        || i.strip_prefix('u')
+                            .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+                }),
         }
     }
 

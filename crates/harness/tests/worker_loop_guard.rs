@@ -197,7 +197,10 @@ fn a_length_stop_continues_the_worker_without_executing_partial_calls() {
         model.join().unwrap()
     });
     assert_eq!(requests.len(), 4);
-    assert_eq!(requests[0]["max_tokens"], 16384);
+    assert_eq!(requests[0]["max_tokens"], 65536);
+    // One cutoff raises the limit one time.
+    assert_eq!(requests[1]["max_tokens"], 131072);
+    assert_eq!(requests[2]["max_tokens"], 131072);
     assert_eq!(requests[0]["messages"][0], requests[1]["messages"][0]);
     assert!(requests[1]["messages"]
         .as_array()
