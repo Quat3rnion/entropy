@@ -19,4 +19,4 @@ See the complete [v0.1.0 release notes](https://github.com/Quat3rnion/entropy/bl
 
 For the limits of the experiment workflow, see the [v0.5.0 release notes](https://github.com/Quat3rnion/entropy/blob/main/docs/release-notes/v0.5.0.md).
 
-For the limits of the current pre-release, see the [v0.5.3 release notes](https://github.com/Quat3rnion/entropy/blob/main/docs/release-notes/v0.5.3.md#known-limits).
+For the limits of the current pre-release, see the [v0.5.4 release notes](https://github.com/Quat3rnion/entropy/blob/main/docs/release-notes/v0.5.4.md#known-limits).
