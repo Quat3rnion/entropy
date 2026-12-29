@@ -96,19 +96,109 @@ impl FirstToken {
     }
 }
 
+/// Recursively normalize a JSON Schema node so array properties always declare
+/// `items` and object nodes without `properties` declare an empty object map.
+fn normalize_schema_node(node: &mut Value) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    if obj.get("type").and_then(Value::as_str) == Some("array") && !obj.contains_key("items") {
+        obj.insert("items".into(), json!({"type": "string"}));
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("object")
+        && !obj.contains_key("properties")
+        && !obj.contains_key("additionalProperties")
+    {
+        obj.insert("properties".into(), json!({}));
+    }
+    if let Some(properties) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        for prop in properties.values_mut() {
+            normalize_schema_node(prop);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        normalize_schema_node(items);
+    }
+    for combiner in ["oneOf", "anyOf", "allOf"] {
+        if let Some(list) = obj.get_mut(combiner).and_then(Value::as_array_mut) {
+            for branch in list {
+                normalize_schema_node(branch);
+            }
+        }
+    }
+}
+
+/// Sanitize a JSON Schema for older Gemini `parameters` (OpenAPI 3.0 subset)
+/// or strict grammar engines that reject union types, `oneOf`, or validation
+/// keywords like `additionalProperties` / `default` / `maxLength`.
+fn sanitize_plain_schema(node: &Value) -> Value {
+    let Some(obj) = node.as_object() else {
+        return node.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (key, value) in obj {
+        match key.as_str() {
+            "additionalProperties"
+            | "default"
+            | "minItems"
+            | "maxItems"
+            | "maxLength"
+            | "minLength"
+            | "minimum"
+            | "maximum"
+            | "oneOf"
+            | "anyOf"
+            | "allOf" => continue,
+            "type" => {
+                if let Some(types) = value.as_array() {
+                    let chosen = if types.iter().any(|t| t == "string") {
+                        "string"
+                    } else {
+                        types.first().and_then(Value::as_str).unwrap_or("string")
+                    };
+                    out.insert(key.clone(), json!(chosen));
+                } else {
+                    out.insert(key.clone(), value.clone());
+                }
+            }
+            "properties" => {
+                if let Some(props) = value.as_object() {
+                    let sanitized: serde_json::Map<String, Value> = props
+                        .iter()
+                        .map(|(k, v)| (k.clone(), sanitize_plain_schema(v)))
+                        .collect();
+                    out.insert(key.clone(), Value::Object(sanitized));
+                }
+            }
+            "items" => {
+                out.insert(key.clone(), sanitize_plain_schema(value));
+            }
+            _ => {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if !out.contains_key("type") {
+        if out.contains_key("properties") {
+            out.insert("type".into(), json!("object"));
+        } else if out.contains_key("items") {
+            out.insert("type".into(), json!("array"));
+        } else {
+            out.insert("type".into(), json!("string"));
+        }
+    }
+    Value::Object(out)
+}
+
 /// Tool schemas in our neutral shape ({name, description, input_schema}) with
-/// array properties given an item type, which Gemini requires.
+/// nested array/object properties normalized for all providers.
 fn normalized(tools: &[Value]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
             let mut tool = tool.clone();
-            if let Some(properties) = tool["input_schema"]["properties"].as_object_mut() {
-                for property in properties.values_mut() {
-                    if property["type"] == "array" && property.get("items").is_none() {
-                        property["items"] = json!({"type": "string"});
-                    }
-                }
+            if let Some(schema) = tool.get_mut("input_schema") {
+                normalize_schema_node(schema);
             }
             tool
         })
@@ -126,11 +216,34 @@ fn system_text(messages: &[ModelMessage]) -> String {
         .join("\n\n")
 }
 
+/// Parse streamed/returned tool call arguments, unwrapping markdown code
+/// fences and double-encoded JSON strings that local models sometimes emit.
 fn parse_arguments(raw: &str) -> Value {
-    if raw.trim().is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return json!({});
     }
-    serde_json::from_str(raw).unwrap_or_else(|_| json!({ "_raw": raw }))
+    let candidate = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.trim().strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    match serde_json::from_str::<Value>(candidate) {
+        Ok(Value::String(inner)) => {
+            let inner_trimmed = inner.trim();
+            if inner_trimmed.starts_with('{') && inner_trimmed.ends_with('}') {
+                serde_json::from_str::<Value>(inner_trimmed)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({ "_raw": raw }))
+            } else {
+                json!({ "_raw": raw })
+            }
+        }
+        Ok(value) => value,
+        Err(_) => json!({ "_raw": raw }),
+    }
 }
 
 fn is_event_stream(response: &reqwest::Response) -> bool {
@@ -1943,9 +2056,14 @@ fn send_with_fallback(
     read_snippet(io, &mut response, &mut snippet);
     let text = String::from_utf8_lossy(&snippet).into_owned();
     let plain = io.wire.borrow().plain;
+    let no_stream_options = io.wire.borrow().no_stream_options;
+    let merge_roles = io.wire.borrow().merge_roles;
     let no_replay = io.no_replay.get();
     let restore = || {
-        io.wire.borrow_mut().plain = plain;
+        let mut wire = io.wire.borrow_mut();
+        wire.plain = plain;
+        wire.no_stream_options = no_stream_options;
+        wire.merge_roles = merge_roles;
         io.no_replay.set(no_replay);
     };
     let resend = |request: reqwest::RequestBuilder, body: &Value| {
@@ -1953,7 +2071,16 @@ fn send_with_fallback(
             .inspect_err(|_| restore())
     };
     let mut answer = None;
-    io.wire.borrow_mut().plain = true;
+    {
+        let mut wire = io.wire.borrow_mut();
+        wire.plain = true;
+        if names_stream_options(&text) {
+            wire.no_stream_options = true;
+        }
+        if names_role_alternation(&text) {
+            wire.merge_roles = true;
+        }
+    }
     let (request, earlier) = build();
     // When only the output limit differs, the refusal must name it. Any
     // other bad request is not sent again.
@@ -2008,9 +2135,28 @@ fn names_limit(refusal: &str) -> bool {
     .any(|name| refusal.contains(name))
 }
 
+fn names_stream_options(refusal: &str) -> bool {
+    refusal.to_ascii_lowercase().contains("stream_options")
+}
+
+fn names_role_alternation(refusal: &str) -> bool {
+    let lower = refusal.to_ascii_lowercase();
+    [
+        "roles must alternate",
+        "must alternate",
+        "consecutive user",
+        "consecutive assistant",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 /// The request field that a refusal names, when it names one that is not a
 /// limit. Only such a refusal holds for later turns.
 fn refused_field(refusal: &str) -> Option<String> {
+    if names_role_alternation(refusal) {
+        return Some("role_alternation".to_owned());
+    }
     [
         "cache_control",
         "prompt_cache_key",
@@ -2020,6 +2166,7 @@ fn refused_field(refusal: &str) -> Option<String> {
         "reasoning.encrypted_content",
         "reasoning_content",
         "reasoning_details",
+        "stream_options",
         "'strict'",
         ".strict",
     ]
@@ -2127,6 +2274,30 @@ fn apply_provider_headers(
         })
 }
 
+/// Merge consecutive plain-text `user` messages for local OpenAI-compatible
+/// servers whose Jinja chat template strictly requires alternating roles.
+fn coalesce_openai_user_roles(messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for message in messages {
+        if message["role"] == "user" && message["content"].is_string() {
+            if let Some(last) = out
+                .last_mut()
+                .filter(|prev| prev["role"] == "user" && prev["content"].is_string())
+            {
+                let mut combined = last["content"].as_str().unwrap_or_default().to_owned();
+                if !combined.is_empty() {
+                    combined.push_str("\n\n");
+                }
+                combined.push_str(message["content"].as_str().unwrap_or_default());
+                last["content"] = json!(combined);
+                continue;
+            }
+        }
+        out.push(message);
+    }
+    out
+}
+
 fn openai(
     io: &RequestIo<'_>,
     provider: &ProviderConfig,
@@ -2145,6 +2316,9 @@ fn openai(
         let key = (!io.no_replay.get() && !crate::provider_config::host_is(endpoint, "openai.com"))
             .then_some(key.as_str());
         let mut converted = openai_messages(messages, key).0;
+        if state.merge_roles {
+            converted = coalesce_openai_user_roles(converted);
+        }
         if !state.plain
             && !state.one_shot
             && io.response_limit.is_none()
@@ -2157,8 +2331,10 @@ fn openai(
             "messages": converted,
             "max_tokens": if io.response_limit.is_some() { 2048 } else { state.budget(provider) },
             "stream": true,
-            "stream_options": {"include_usage": true},
         });
+        if !state.no_stream_options {
+            body["stream_options"] = json!({"include_usage": true});
+        }
         if let Some(format) = &io.response_format {
             // Local structured triage shares the output budget with reasoning.
             body["max_tokens"] = json!(4096);
@@ -2389,10 +2565,24 @@ fn openai(
         details.clear();
         reasoning.clear();
     }
-    // A tool call written as text is not a call: ask again.
+    // A tool call written as text (XML tags emitted by local models when
+    // native tool formatting slips) is not a final answer: ask again.
+    let trimmed_reply = completion
+        .text
+        .trim_end()
+        .trim_end_matches("```")
+        .trim_end();
     let written_call = !tools.is_empty()
         && calls.is_empty()
-        && completion.text.trim_end().ends_with("</tool_call>");
+        && [
+            "</tool_call>",
+            "</tool_calls>",
+            "</function>",
+            "</invoke>",
+            "<|tool_call_end|>",
+        ]
+        .iter()
+        .any(|tag| trimmed_reply.ends_with(tag));
     let stop = if refused || finish == "content_filter" {
         StopKind::Refused
     } else if written_call
@@ -3419,7 +3609,11 @@ fn gemini(
                         "name": tool["name"],
                         "description": tool["description"],
                     });
-                    function[schema] = tool["input_schema"].clone();
+                    function[schema] = if state.plain {
+                        sanitize_plain_schema(&tool["input_schema"])
+                    } else {
+                        tool["input_schema"].clone()
+                    };
                     function
                 })
                 .collect::<Vec<_>>()}]);

@@ -4330,6 +4330,11 @@ impl ToolRegistry {
         checkpoint: Option<DeferredCheckpoint<'_>>,
     ) -> Result<ToolResult, ToolError> {
         use crate::tool_call_policy as policy;
+        if args.get("_raw").is_some() {
+            return Err(ToolError::BadArguments(format!(
+                "invalid JSON in arguments for {name}: could not parse as a JSON object. Resend valid JSON object arguments matching the tool schema."
+            )));
+        }
         let args = &*crate::tool_args::normalize(name, args);
         policy::registry_gate(name, args, ctx, run)?;
         #[cfg(test)]
@@ -5165,7 +5170,7 @@ pub fn schema(name: &str) -> Option<Value> {
                 "rewrite": {"type": "string", "description": "Replacement pattern (rewrite action)"},
                 "lang": {"type": "string", "description": "Language: rs, ts, py, go, ..."},
                 "glob": {"type": "string", "description": "File filter, e.g. *.rs"},
-                "paths": {"type": "array", "description": "Relative paths or directories; defaults to the workspace"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Relative paths or directories; defaults to the workspace"},
                 "apply": {"type": "boolean", "description": "rewrite only: apply the previewed change"}
             }),
             json!(["action", "pattern"]),

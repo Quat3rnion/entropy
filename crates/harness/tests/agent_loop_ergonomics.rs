@@ -636,3 +636,446 @@ fn context_edit_strips_thinking_blocks_from_later_anthropic_turns() {
         "thinking blocks after a condensed entry must be stripped: {final_msgs}"
     );
 }
+
+#[test]
+fn chat_system_prompt_avoids_duplicate_coordination_and_empty_skills_line() {
+    use harness::controller::Controller;
+
+    let (base, seen) = serve_json(vec![(
+        200,
+        json!({"choices": [{"message": {"content": "Hello!"}, "finish_reason": "stop"}]}),
+    )]);
+    let dir = Controller::scratch("ergo-chat-prompt-dedup");
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap().id;
+    controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let reply = controller.chat(&project, None, "Hi", None, None).unwrap();
+    assert_eq!(reply.text, "Hello!", "{:?}", reply.error);
+
+    let requests = seen.lock().unwrap();
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(
+        system
+            .matches("primary path for agent coordination")
+            .count(),
+        1,
+        "coordination rule must appear once in chat, not duplicated: {system}"
+    );
+    assert!(
+        !system.contains("Skills available: ."),
+        "empty skills list must not leave a dangling sentence: {system}"
+    );
+    // Tool schemas must be sorted deterministically by name for KV prefix caching.
+    let names: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(
+        names, sorted,
+        "tool schemas must be deterministically sorted"
+    );
+}
+
+#[test]
+fn restricted_worker_prompt_only_mentions_permitted_tools_and_network_policy() {
+    use harness::agents::{AgentDefinition, AgentScope};
+
+    struct Capture(Arc<Mutex<String>>);
+    impl ModelAdapter for Capture {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            if let Some(ModelMessage::System(text)) = messages.first() {
+                *self.0.lock().unwrap() = text.clone();
+            }
+            Ok(ModelResponse::Text("done".into()))
+        }
+    }
+
+    let repo = DisposableRepo::new("ergo-restricted-prompt");
+    let captured = Arc::new(Mutex::new(String::new()));
+    let agent = AgentDefinition {
+        name: "reader".into(),
+        scope: AgentScope::Project("p1".into()),
+        soul_md: "Read-only assistant.".into(),
+        system_prompt: "Inspect files.".into(),
+        model: String::new(),
+        planner_model: None,
+        editor_model: None,
+        tool_allow: vec!["read".into(), "glob".into()],
+    };
+    let mut ctx = context(&repo);
+    ctx.services.messaging = Some(Arc::new(
+        harness::messaging::Messaging::open_in_memory().unwrap(),
+    ));
+    let loop_ = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(Capture(captured.clone()))]),
+        ToolRegistry::builtins(),
+    );
+    loop_
+        .run_with(
+            "inspect",
+            ProjectPolicy {
+                inference: InferenceRoute::Scripted,
+                local_only: true,
+                offline: true,
+            },
+            &ctx,
+            RunOptions {
+                agent: Some(&agent),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    let system = captured.lock().unwrap();
+    assert!(system.contains("Network policy: offline"), "{system}");
+    assert!(system.contains("read returns up to 2000"), "{system}");
+    assert!(
+        !system.contains("managed_shell is confined"),
+        "denied managed_shell must not be promised: {system}"
+    );
+    assert!(
+        !system.contains("attributed_edit prefers"),
+        "denied attributed_edit must not be promised: {system}"
+    );
+    assert!(
+        !system.contains("primary path for agent coordination"),
+        "denied agent_message must not be promised: {system}"
+    );
+}
+
+#[test]
+fn local_openai_recovers_from_stream_options_and_role_alternation_refusals() {
+    // 1. Server rejects stream_options with 400 -> adapter retries without it and remembers.
+    let (base, seen) = serve_json(vec![
+        (
+            400,
+            json!({"error": {"message": "Unknown parameter: stream_options"}}),
+        ),
+        (
+            200,
+            json!({"choices": [{"message": {"content": "first ok"}, "finish_reason": "stop"}]}),
+        ),
+        (
+            200,
+            json!({"choices": [{"message": {"content": "second ok"}, "finish_reason": "stop"}]}),
+        ),
+    ]);
+    let provider = ProviderStore::open_in_memory()
+        .unwrap()
+        .create_with_protocol(
+            "local-llama",
+            ProviderKind::Local,
+            "qwen3",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let adapter = ProviderAdapter::new(provider, None, vec![], None);
+    assert_eq!(
+        adapter.infer(&[ModelMessage::User("hi".into())]).unwrap(),
+        ModelResponse::Text("first ok".into())
+    );
+    assert_eq!(
+        adapter
+            .infer(&[ModelMessage::User("again".into())])
+            .unwrap(),
+        ModelResponse::Text("second ok".into())
+    );
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].get("stream_options").is_some());
+    assert!(requests[1].get("stream_options").is_none());
+    assert!(requests[2].get("stream_options").is_none());
+
+    // 2. Strict Jinja template rejects consecutive user roles -> adapter coalesces and succeeds.
+    let (base, seen) = serve_json(vec![
+        (
+            400,
+            json!({"error": {"message": "Conversation roles must alternate user/assistant/user/assistant"}}),
+        ),
+        (
+            200,
+            json!({"choices": [{"message": {"content": "merged ok"}, "finish_reason": "stop"}]}),
+        ),
+    ]);
+    let provider = ProviderStore::open_in_memory()
+        .unwrap()
+        .create_with_protocol(
+            "local-mistral",
+            ProviderKind::Local,
+            "mistral",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let adapter = ProviderAdapter::new(provider, None, vec![], None);
+    let messages = vec![
+        ModelMessage::System("Be brief.".into()),
+        ModelMessage::User("first part".into()),
+        ModelMessage::Context {
+            text: "fact block".into(),
+            durable: false,
+        },
+        ModelMessage::User("[meter] turn 1".into()),
+    ];
+    assert_eq!(
+        adapter.infer(&messages).unwrap(),
+        ModelResponse::Text("merged ok".into())
+    );
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let retried = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(
+        retried.len(),
+        2,
+        "system + one coalesced user: {retried:#?}"
+    );
+    assert_eq!(retried[1]["role"], "user");
+    let combined = retried[1]["content"].as_str().unwrap();
+    assert!(
+        combined.contains("first part")
+            && combined.contains("fact block")
+            && combined.contains("[meter] turn 1")
+    );
+}
+
+#[test]
+fn local_models_double_encoded_fenced_and_stringified_tool_args_work_and_bad_json_explains_itself()
+{
+    let repo = DisposableRepo::new("ergo-local-tool-args");
+    repo.write("lines.txt", "line1\nline2\nline3\nline4\n");
+
+    let (base, seen) = serve_json(vec![
+        // 1. Double-encoded JSON string + stringified integer offset/limit.
+        (
+            200,
+            json!({"choices": [{"message": {"tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "arguments": "\"{\\\"path\\\": \\\"lines.txt\\\", \\\"offset\\\": \\\"2\\\", \\\"limit\\\": \\\"1\\\"}\""
+                }
+            }]}, "finish_reason": "tool_calls"}]}),
+        ),
+        // 2. Markdown-fenced JSON + stringified boolean replace_all.
+        (
+            200,
+            json!({"choices": [{"message": {"tool_calls": [{
+                "id": "c2",
+                "type": "function",
+                "function": {
+                    "name": "attributed_edit",
+                    "arguments": "```json\n{\"path\":\"lines.txt\",\"old_string\":\"line\",\"new_string\":\"row\",\"replace_all\":\"true\"}\n```"
+                }
+            }]}, "finish_reason": "tool_calls"}]}),
+        ),
+        // 3. Truly broken JSON -> model gets an explicit invalid JSON message.
+        (
+            200,
+            json!({"choices": [{"message": {"tool_calls": [{
+                "id": "c3",
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "arguments": "{\"path\": broken"
+                }
+            }]}, "finish_reason": "tool_calls"}]}),
+        ),
+        // 4. Prefilled `<think>` (only closing `</think>`) separates reasoning from answer.
+        (
+            200,
+            json!({"choices": [{"message": {"content": "internal thought\n</think>\n\nAll done."}, "finish_reason": "stop"}]}),
+        ),
+    ]);
+    let provider = ProviderStore::open_in_memory()
+        .unwrap()
+        .create_with_protocol(
+            "local-qwen",
+            ProviderKind::Local,
+            "qwen3",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let adapter = ProviderAdapter::new(provider, None, vec![], None);
+    let record = adapter.record();
+    let steps = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(adapter)]),
+        ToolRegistry::builtins(),
+    )
+    .run("read and edit", ProjectPolicy::local(), &context(&repo))
+    .unwrap();
+
+    assert_eq!(steps.len(), 3);
+    assert!(
+        steps[0].result.output.contains("3\tline3") && !steps[0].result.output.contains("line1"),
+        "stringified offset=2 limit=1 must read line 3 only: {}",
+        steps[0].result.output
+    );
+    assert_eq!(repo.read("lines.txt"), "row1\nrow2\nrow3\nrow4\n");
+    assert!(
+        steps[2]
+            .result
+            .output
+            .contains("invalid JSON in arguments for read"),
+        "broken JSON must explain that arguments were invalid JSON: {}",
+        steps[2].result.output
+    );
+    let rec = record.lock().unwrap();
+    assert_eq!(rec.last_text, "All done.");
+    assert_eq!(rec.thinking, "internal thought");
+    assert_eq!(seen.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn leaked_xml_tool_call_gets_targeted_nudge_and_recovers() {
+    let repo = DisposableRepo::new("ergo-leaked-xml-tool");
+    let (base, seen) = serve_json(vec![
+        (
+            200,
+            json!({"choices": [{"message": {"content": "<function=read>{\"path\":\"a.txt\"}</function>"}, "finish_reason": "stop"}]}),
+        ),
+        (
+            200,
+            json!({"choices": [{"message": {"content": "Final plain answer."}, "finish_reason": "stop"}]}),
+        ),
+    ]);
+    let provider = ProviderStore::open_in_memory()
+        .unwrap()
+        .create_with_protocol(
+            "local-qwen",
+            ProviderKind::Local,
+            "qwen3",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let adapter = ProviderAdapter::new(
+        provider,
+        None,
+        vec![json!({"name": "read", "description": "Read", "input_schema": {"type": "object"}})],
+        None,
+    );
+    let sessions = harness::sessions::SessionRegistry::open_in_memory().unwrap();
+    let session = sessions.create("worker", "proj", "go").unwrap();
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(adapter)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "go",
+        ProjectPolicy::local(),
+        &context(&repo),
+        RunOptions {
+            sessions: Some(&sessions),
+            session_id: Some(&session.id),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let nudge = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        nudge.contains("native tool-calling interface"),
+        "expected targeted XML tool-call nudge: {nudge}"
+    );
+    // Raw leaked XML must not appear in assistant_progress transcript rows.
+    let transcript = sessions.transcript(&session.id).unwrap();
+    assert!(
+        !transcript
+            .iter()
+            .any(|row| row.role == "assistant_progress" && row.text.contains("<function=")),
+        "{transcript:?}"
+    );
+}
+
+#[test]
+fn gemini_plain_fallback_sanitizes_union_and_oneof_schemas_and_probe_reads_local_windows() {
+    // 1. Local model context window discovery fields.
+    assert_eq!(
+        harness::chat_model::context_window_of(
+            &json!({"loaded_context_length": 32768, "max_context_length": 131072})
+        ),
+        Some(32768)
+    );
+    assert_eq!(
+        harness::chat_model::context_window_of(&json!({"meta": {"n_ctx_train": 65536}})),
+        Some(65536)
+    );
+    assert_eq!(
+        harness::chat_model::context_window_of(&json!({"n_ctx": 16384, "n_ctx_train": 131072})),
+        Some(16384)
+    );
+
+    // 2. Gemini fallback from parametersJsonSchema -> parameters sanitizes unsupported JSON Schema keywords.
+    let (base, seen) = serve_json(vec![
+        (
+            400,
+            json!({"error": {"message": "Unknown field parametersJsonSchema"}}),
+        ),
+        (
+            200,
+            json!({"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}),
+        ),
+    ]);
+    let provider = ProviderStore::open_in_memory()
+        .unwrap()
+        .create_with_protocol(
+            "gemini",
+            ProviderKind::Local,
+            "gemini-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::Gemini,
+        )
+        .unwrap();
+    let tools = vec![
+        harness::tools::schema("forge_status").unwrap(),
+        harness::tools::schema("schedule").unwrap(),
+        harness::tools::schema("ast").unwrap(),
+    ];
+    let adapter = ProviderAdapter::new(provider, None, tools, None);
+    adapter.infer(&[ModelMessage::User("hi".into())]).unwrap();
+
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let decls = requests[1]["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap();
+    // forge_status.pr union ["integer", "string"] -> scalar "string"
+    assert_eq!(decls[0]["parameters"]["properties"]["pr"]["type"], "string");
+    // schedule.target had oneOf -> stripped and typed cleanly
+    assert!(decls[1]["parameters"]["properties"]["target"]
+        .get("oneOf")
+        .is_none());
+    assert!(decls[1]["parameters"]["properties"]["target"]["type"].is_string());
+    // ast.paths array has items
+    assert_eq!(
+        decls[2]["parameters"]["properties"]["paths"]["items"]["type"],
+        "string"
+    );
+}

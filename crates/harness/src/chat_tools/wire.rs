@@ -28,6 +28,10 @@ pub(crate) struct Wire {
     pub raised: bool,
     /// Estimated size of the prompt of a raised request.
     pub prompt: u64,
+    /// Omit `stream_options` for OpenAI-compatible servers that reject it.
+    pub no_stream_options: bool,
+    /// Coalesce adjacent same-role text messages for strict local Jinja templates.
+    pub merge_roles: bool,
 }
 
 impl Wire {

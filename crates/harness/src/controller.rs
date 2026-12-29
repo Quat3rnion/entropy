@@ -3815,9 +3815,18 @@ impl Controller {
                     } else {
                         ENTROPY_GUIDE
                     };
+                    let skills_line = if skills.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Skills available: {}.", skills.join(", "))
+                    };
+                    let interactions = if native_input.is_some() {
+                        format!("\n{CHAT_INTERACTIONS}")
+                    } else {
+                        String::new()
+                    };
                     let system = format!(
-                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. {memory_tip} skills you create need operator approval. Skills available: {}.\n{guide}\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.\n{CHAT_INTERACTIONS}\n{memory_context}{skill_context}",
-                        skills.join(", ")
+                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. {memory_tip} skills you create need operator approval.{skills_line}\n{guide}\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.{interactions}\n{memory_context}{skill_context}"
                     );
                     match self.providers.admit_model_credential(&provider, true) {
                         Ok(credential) => {

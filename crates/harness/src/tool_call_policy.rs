@@ -390,6 +390,14 @@ pub(crate) fn visible_tools(
         }
         visible.push(schema);
     }
+    // Sort deterministically by tool name so prompt/KV caches across hosted
+    // and local servers never miss due to non-deterministic tool ordering.
+    visible.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(b["name"].as_str().unwrap_or_default())
+    });
     Ok(visible)
 }
 
@@ -1638,27 +1646,40 @@ mod tests {
         let host = PlatformCapabilities::linux_for_test();
         let phone = PlatformCapabilities::android_for_test();
         let cases = [
-            (host, false, false, &[][..], candidates.clone()),
+            (
+                host,
+                false,
+                false,
+                &[][..],
+                vec![
+                    "ast",
+                    "grep",
+                    "managed_shell",
+                    "plugin_settings",
+                    "read",
+                    "web_fetch",
+                ],
+            ),
             (
                 host,
                 true,
                 false,
                 &[][..],
-                vec!["read", "grep", "ast", "web_fetch", "plugin_settings"],
+                vec!["ast", "grep", "plugin_settings", "read", "web_fetch"],
             ),
             (
                 host,
                 true,
                 true,
                 &[][..],
-                vec!["read", "grep", "ast", "plugin_settings"],
+                vec!["ast", "grep", "plugin_settings", "read"],
             ),
             (
                 phone,
                 true,
                 false,
                 &[][..],
-                vec!["read", "grep", "web_fetch", "plugin_settings"],
+                vec!["grep", "plugin_settings", "read", "web_fetch"],
             ),
             (phone, true, true, &["read".to_owned()][..], vec!["read"]),
         ];

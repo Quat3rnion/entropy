@@ -64,6 +64,7 @@ pub(crate) fn normalize<'a>(tool: &str, args: &'a Value) -> Cow<'a, Value> {
         return Cow::Borrowed(args);
     };
     let mut out = object.clone();
+    coerce_schema_scalars(tool, &mut out);
     for key in optional(tool) {
         if out
             .get(*key)
@@ -87,6 +88,52 @@ pub(crate) fn normalize<'a>(tool: &str, args: &'a Value) -> Cow<'a, Value> {
         Cow::Borrowed(args)
     } else {
         Cow::Owned(Value::Object(out))
+    }
+}
+
+/// Local models frequently serialize integer, number, or boolean tool
+/// arguments as JSON strings (e.g. `"offset": "200"`, `"replace_all": "true"`).
+/// Coerce those strictly according to the tool's declared JSON Schema so tools
+/// never silently fall back to defaults like `offset = 0`.
+fn coerce_schema_scalars(tool: &str, args: &mut Map<String, Value>) {
+    let Some(schema) = crate::tools::schema(tool) else {
+        return;
+    };
+    let Some(properties) = schema["input_schema"]["properties"].as_object() else {
+        return;
+    };
+    for (key, value) in args.iter_mut() {
+        let Some(raw) = value.as_str() else {
+            continue;
+        };
+        let Some(prop_type) = properties.get(key).and_then(|prop| prop["type"].as_str()) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        match prop_type {
+            "integer" => {
+                if let Ok(n) = trimmed.parse::<i64>() {
+                    *value = Value::Number(n.into());
+                } else if let Ok(n) = trimmed.parse::<u64>() {
+                    *value = Value::Number(n.into());
+                }
+            }
+            "number" => {
+                if let Ok(n) = trimmed.parse::<f64>() {
+                    if let Some(num) = serde_json::Number::from_f64(n) {
+                        *value = Value::Number(num);
+                    }
+                }
+            }
+            "boolean" => {
+                if trimmed.eq_ignore_ascii_case("true") {
+                    *value = Value::Bool(true);
+                } else if trimmed.eq_ignore_ascii_case("false") {
+                    *value = Value::Bool(false);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

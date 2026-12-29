@@ -1051,6 +1051,20 @@ impl<'a> Accumulator<'a> {
         for event in self.splitter.finish() {
             self.push(event);
         }
+        // Some local reasoning templates (e.g. Qwen3/DeepSeek-R1/Nemotron)
+        // prefill `<think>\n` in the prompt so the generated completion
+        // contains only a closing `</think>` tag. Separate that prefilled
+        // chain-of-thought from the final answer text.
+        if let Some((prefix, rest)) = self.text.rsplit_once(ThinkSplitter::CLOSE) {
+            let prefix = prefix.trim();
+            if !prefix.is_empty() {
+                if !self.thinking.is_empty() {
+                    self.thinking.push('\n');
+                }
+                self.thinking.push_str(prefix);
+            }
+            self.text = rest.to_owned();
+        }
         Completion {
             text: self.text.trim_start().to_string(),
             thinking: self.thinking.trim().to_string(),
@@ -1157,12 +1171,17 @@ pub struct ProviderProbe {
 /// differently; nothing is guessed when none is present.
 pub fn context_window_of(row: &Value) -> Option<u64> {
     [
+        &row["loaded_context_length"],
         &row["context_length"],
         &row["context_window"],
+        &row["max_context_length"],
         &row["max_model_len"],
         &row["max_input_tokens"],
         &row["inputTokenLimit"],
+        &row["n_ctx"],
         &row["meta"]["n_ctx"],
+        &row["meta"]["n_ctx_train"],
+        &row["n_ctx_train"],
         &row["top_provider"]["context_length"],
     ]
     .into_iter()
