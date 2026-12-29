@@ -239,11 +239,19 @@ pub fn compact(
             "Created a structured recap from message text without a model."
         }
         Method::Soft => {
+            let mut dropped: Vec<&CompactMessage> = Vec::new();
             let mut skip = messages
                 .iter()
                 .filter(|message| !message.protected)
                 .count()
                 .saturating_sub(RECENT_MESSAGES);
+            for message in messages {
+                if !message.protected && skip > 0 {
+                    dropped.push(message);
+                    skip -= 1;
+                }
+            }
+            let mut skip = dropped.len();
             result.retain(|_| {
                 if skip == 0 {
                     true
@@ -263,7 +271,7 @@ pub fn compact(
                     );
                 }
             }
-            result.summary = Some(soft_summary(messages, focus));
+            result.summary = Some(soft_summary(messages, &dropped, focus));
             "Created a mechanical summary and kept up to four recent unprotected messages."
         }
         Method::Shake => unreachable!("Shake is handled by delegation"),
@@ -289,7 +297,11 @@ fn summary_header(title: &str, focus: Option<&str>) -> String {
     }
 }
 
-fn soft_summary(messages: &[CompactMessage], focus: Option<&str>) -> String {
+fn soft_summary(
+    messages: &[CompactMessage],
+    dropped: &[&CompactMessage],
+    focus: Option<&str>,
+) -> String {
     let mut summary = summary_header("Context summary", focus);
     match messages {
         [] => summary.push_str("\nNo messages."),
@@ -307,6 +319,58 @@ fn soft_summary(messages: &[CompactMessage], focus: Option<&str>) -> String {
                 prefix(&first.text, SUMMARY_EXCERPT_BYTES),
                 prefix(&last.text, SUMMARY_EXCERPT_BYTES)
             );
+        }
+    }
+    let mut highlights: Vec<String> = Vec::new();
+    const MAX_HIGHLIGHTS: usize = 8;
+    const HIGHLIGHT_BYTES: usize = 160;
+    for message in dropped {
+        let first_line = message
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty());
+        let item = match message.role.as_str() {
+            "assistant" => {
+                // Capture tool calls and brief assistant progress lines.
+                let calls: Vec<&str> = message
+                    .text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| line.starts_with("[tool call] "))
+                    .collect();
+                if !calls.is_empty() {
+                    Some(calls.join("; "))
+                } else {
+                    first_line.map(|line| format!("assistant: {line}"))
+                }
+            }
+            "tool" | "tool_result" => first_line.and_then(|line| {
+                if line.starts_with("recorded ")
+                    || line.starts_with("error:")
+                    || line.starts_with("exit ")
+                {
+                    Some(format!("tool: {line}"))
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        if let Some(item) = item {
+            let clipped = prefix(&item, HIGHLIGHT_BYTES).to_owned();
+            if highlights.last().is_none_or(|prev| prev != &clipped) {
+                if highlights.len() == MAX_HIGHLIGHTS {
+                    highlights.remove(0);
+                }
+                highlights.push(clipped);
+            }
+        }
+    }
+    if !highlights.is_empty() {
+        let _ = write!(summary, "\nDropped activity ({} messages):", dropped.len());
+        for item in highlights {
+            let _ = write!(summary, "\n- {item}");
         }
     }
     summary

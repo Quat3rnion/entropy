@@ -146,22 +146,109 @@ fn provider_context_refusal(error: &AgentError) -> bool {
         return false;
     };
     let message = message.to_ascii_lowercase();
-    let Some((status, detail)) = message
+    let after_prefix = message
         .strip_prefix("model request failed: http ")
-        .and_then(|message| message.split_once(':'))
-    else {
+        .or_else(|| {
+            message
+                .split_once(": model request failed: http ")
+                .map(|(_, rest)| rest)
+        });
+    let Some((status, detail)) = after_prefix.and_then(|rest| rest.split_once(':')) else {
         return false;
     };
-    matches!(status, "400" | "413" | "422")
+    matches!(status.trim(), "400" | "413" | "422")
         && [
             "context_length_exceeded",
             "maximum context length",
             "prompt is too long",
             "prompt too long",
             "prompt does not fit",
+            "input is too long",
+            "exceeds the maximum number of tokens",
+            "too many tokens",
+            "exceed_context_size_error",
         ]
         .iter()
         .any(|marker| detail.contains(marker))
+}
+
+/// True when two calls in a batch touch the same file path and at least one
+/// writes to the workspace (e.g. two edits to the same file, or an edit and a
+/// read of the same file). Such batches must run serially to avoid base
+/// revision races.
+fn parallel_path_conflict(calls: &[ToolCall], tools: &ToolRegistry) -> bool {
+    let mut touched: HashMap<&str, bool> = HashMap::new();
+    for call in calls {
+        let writes = tools.may_write_workspace(&call.name, &call.arguments);
+        if let Some(path) = call.arguments["path"]
+            .as_str()
+            .filter(|p| !p.trim().is_empty())
+        {
+            let normalized = path.trim().trim_start_matches("./");
+            if let Some(&prev_writes) = touched.get(normalized) {
+                if writes || prev_writes {
+                    return true;
+                }
+            } else {
+                touched.insert(normalized, writes);
+            }
+        }
+    }
+    false
+}
+
+/// Actionable error returned to the model when it calls an unknown tool name,
+/// suggesting the matching real tool when permitted and listing only visible
+/// tools for this run.
+fn missing_tool_feedback(
+    name: &str,
+    run: &RunContext<'_>,
+    tools: &ToolRegistry,
+    editor: Option<&crate::editor_chat::Editor<'_>>,
+) -> String {
+    let schemas: Vec<_> = tools
+        .names()
+        .into_iter()
+        .filter_map(crate::tools::schema)
+        .collect();
+    let visible: Vec<String> = tool_call_policy::visible_tools(run, schemas, editor, true, true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|schema| schema["name"].as_str().map(str::to_owned))
+        .collect();
+    let has = |tool: &str| visible.iter().any(|item| item == tool);
+    let hint = match name {
+        "write" | "write_file" | "create_file" | "edit" | "edit_file" | "str_replace"
+        | "str_replace_editor" | "apply_patch" | "patch"
+            if has("attributed_edit") =>
+        {
+            Some("Use attributed_edit with path and after for a new file, or path and old_string/new_string for an existing file. Nothing was written.")
+        }
+        "bash" | "shell" | "sh" | "exec" | "run_command" | "execute" if has("managed_shell") => {
+            Some("Use managed_shell to run shell commands.")
+        }
+        "read_file" | "view_file" | "cat" | "open_file" if has("read") => {
+            Some("Use read with a checkout-relative path.")
+        }
+        "ls" | "list_dir" | "list_files" | "find" | "find_files" if has("glob") => {
+            Some("Use glob with a checkout-relative pattern.")
+        }
+        "search" | "ripgrep" | "rg" | "find_in_files" | "grep_search" if has("grep") => {
+            Some("Use grep to search file contents.")
+        }
+        "run_tests" if has("tests") => Some("Use tests to run the test suite."),
+        _ => None,
+    };
+    if let Some(hint) = hint {
+        format!("error: {name} is unavailable. {hint}")
+    } else if visible.is_empty() {
+        format!("error: missing tool: {name}. No tools are available in this run.")
+    } else {
+        format!(
+            "error: missing tool: {name}. Available tools: {}.",
+            visible.join(", ")
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1890,6 +1977,7 @@ impl AgentLoop {
                 let mut started = false;
                 let mut checkpoint = options.checkpoint;
                 let mut retry_context = false;
+                let mut retry_context_from: Option<(usize, AgentError)> = None;
                 // Loop guard state: the signature of the previous tool call and
                 // how many consecutive identical calls followed it. A successful
                 // workspace write breaks the run, because the next identical
@@ -2356,6 +2444,31 @@ impl AgentLoop {
                                     compacted.push(ModelMessage::User(kept.text.clone()));
                                 }
                             }
+                            // During an emergency context-refusal retry, if
+                            // soft compaction could not drop older turns (for
+                            // example only the recent window remains), shrink
+                            // replayed tool results further so the retry can
+                            // actually fit the provider's window.
+                            if retry_context && message_tokens(&compacted) >= tokens {
+                                const EMERGENCY_TOOL_BYTES: usize = 4 * 1024;
+                                for &index in &next_replayed_tools {
+                                    if let Some(ModelMessage::User(text)) = compacted.get_mut(index)
+                                    {
+                                        if let Some(body) = text.strip_prefix(REPLAYED_TOOL_PREFIX)
+                                        {
+                                            if body.len() > EMERGENCY_TOOL_BYTES {
+                                                *text = format!(
+                                                    "{REPLAYED_TOOL_PREFIX}{}",
+                                                    crate::compaction::bound_tool_text(
+                                                        body,
+                                                        EMERGENCY_TOOL_BYTES,
+                                                    )
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             let mut after = message_tokens(&compacted);
                             if let Some(summary) = &result.summary {
                                 let text = format!("[context summary] {summary}");
@@ -2468,6 +2581,22 @@ impl AgentLoop {
                             input.push(note);
                         }
                         let estimated_input = message_tokens(&input) + tool_tokens;
+                        if let Some((previous_tokens, prior_error)) = retry_context_from.take() {
+                            if estimated_input >= previous_tokens {
+                                retry_context = false;
+                                if corrections.failed(
+                                    &options,
+                                    session_scope,
+                                    cancellation.as_ref(),
+                                    &prior_error,
+                                )? {
+                                    adapter.take_partial();
+                                    turn_complete = true;
+                                    continue;
+                                }
+                                return Err(prior_error);
+                            }
+                        }
                         sent_tokens = estimated_input;
                         if let Some(limit) = hard_budget.filter(|limit| estimated_input > *limit) {
                             let error = AgentError::Tool(format!(
@@ -2536,11 +2665,9 @@ impl AgentLoop {
                         if interrupt().is_some() {
                             continue;
                         }
-                        if !retry_context
-                            && hard_budget.is_none()
-                            && result.as_ref().is_err_and(provider_context_refusal)
-                        {
+                        if !retry_context && result.as_ref().is_err_and(provider_context_refusal) {
                             retry_context = true;
+                            retry_context_from = Some((sent_tokens, result.unwrap_err()));
                             continue;
                         }
                         retry_context = false;
@@ -2942,6 +3069,7 @@ impl AgentLoop {
                             let batched = calls.len() > 1;
                             let parallel = !plan_read_only
                                 && batched
+                                && !parallel_path_conflict(&calls, &self.tools)
                                 && wiring
                                     .plugins
                                     .is_none_or(|store| !store.has_control_hooks())
@@ -2957,6 +3085,16 @@ impl AgentLoop {
                                         && self
                                             .tools
                                             .may_write_workspace(&call.name, &call.arguments)
+                                    {
+                                        return false;
+                                    }
+                                    // Stateful shell/terminal/build commands race on shared
+                                    // terminal state, workspace snapshots and build locks.
+                                    if matches!(
+                                        call.name.as_str(),
+                                        "managed_shell" | "tests" | "diagnostics" | "terminal"
+                                    ) || (call.name == "ast"
+                                        && call.arguments["action"] == "rewrite")
                                     {
                                         return false;
                                     }
@@ -3003,10 +3141,19 @@ impl AgentLoop {
                                 });
                             if parallel {
                                 // A batch runs at once; the one-call-at-a-time
-                                // streak the loop guard counts does not apply.
+                                // streak the loop guard counts does not apply,
+                                // while the denied-write streak only resets on
+                                // an actual attributed workspace edit.
                                 recent.clear();
-                                denied_writes = 0;
-                                previous_denial.clear();
+                                if let (Some(lifecycle), Some(run_id)) =
+                                    (wiring.lifecycle, wiring.run_id)
+                                {
+                                    let _ = lifecycle.heartbeat(
+                                        run_id,
+                                        &format!("before {} parallel calls", calls.len()),
+                                        None,
+                                    );
+                                }
                                 if options.editor.is_some() {
                                     for call in &calls {
                                         notify(
@@ -3131,6 +3278,7 @@ impl AgentLoop {
                                 let mut guidance = String::new();
                                 let mut guidance_paths: Vec<String> = Vec::new();
                                 let mut spending_pause = None;
+                                let mut terminal_error: Option<AgentError> = None;
                                 for (call, (outcome, paths, notices, model_preview)) in
                                     calls.iter().zip(outcomes)
                                 {
@@ -3155,6 +3303,16 @@ impl AgentLoop {
                                                 revision: None,
                                             }
                                         }
+                                        Err(crate::tools::ToolError::Missing(_)) => ToolResult {
+                                            output: missing_tool_feedback(
+                                                &call.name,
+                                                context,
+                                                &self.tools,
+                                                options.editor,
+                                            ),
+                                            log_handle: None,
+                                            revision: None,
+                                        },
                                         Err(error)
                                             if options.tool_errors_to_model
                                                 || error.recoverable() =>
@@ -3166,12 +3324,27 @@ impl AgentLoop {
                                             }
                                         }
                                         Err(error) => {
-                                            return Err(AgentError::Tool(error.to_string()))
+                                            let output = format!("error: {error}");
+                                            terminal_error.get_or_insert_with(|| {
+                                                AgentError::Tool(error.to_string())
+                                            });
+                                            ToolResult {
+                                                output,
+                                                log_handle: None,
+                                                revision: None,
+                                            }
                                         }
                                     };
                                     if let Some(gate) = &mut completion {
                                         gate.observe(call, &result.output);
                                     }
+                                    plugin_event(
+                                        PluginHook::ToolResult,
+                                        serde_json::json!({
+                                            "tool": call.name, "output": result.output,
+                                            "agent": agent_name
+                                        }),
+                                    );
                                     let step = Step {
                                         tool: Some(call.name.clone()),
                                         result,
@@ -3238,6 +3411,15 @@ impl AgentLoop {
                                 if let Some(reason) = spending_pause {
                                     return Err(AgentError::SpendingPaused(reason));
                                 }
+                                if let Some(error) = terminal_error {
+                                    return Err(error);
+                                }
+                                let now = ctx.workspace.edit_count();
+                                if now != edits {
+                                    edits = now;
+                                    denied_writes = 0;
+                                    previous_denial.clear();
+                                }
                                 append_tool_images(
                                     &mut messages,
                                     &mut tool_image_positions,
@@ -3245,6 +3427,13 @@ impl AgentLoop {
                                 );
                                 if let Some(working) = &mut working {
                                     working.complete_tools(messages.len());
+                                }
+                                if !direct && !plan_read_only {
+                                    if let Some(note) = completion.as_mut().and_then(|gate| {
+                                        gate.inspection_checkpoint(ctx, inspecting)
+                                    }) {
+                                        messages.push(ModelMessage::User(note));
+                                    }
                                 }
                                 if !guidance.is_empty() {
                                     messages.push(ModelMessage::Context {
@@ -3920,22 +4109,23 @@ impl AgentLoop {
                                                 &call,
                                                 &recorded_calls,
                                                 &result,
-                                                None, requests as u64);
+                                                None,
+                                                requests as u64,
+                                            );
                                             return Err(AgentError::ForgePending(wait));
                                         }
                                         // Never translate or execute the unknown call. The
                                         // replacement must pass normal authorization itself.
-                                        Err(crate::tools::ToolError::Missing(_))
-                                            if matches!(call.name.as_str(), "write" | "write_file")
-                                                && !plan_read_only
-                                                && completion.as_ref().is_some_and(completion::Gate::can_edit_files) =>
-                                        {
-                                            ToolResult {
-                                                output: format!("error: {} is unavailable. Use attributed_edit with path and after for a new file, or path and old_string/new_string for an existing file. Nothing was written.", call.name),
-                                                log_handle: None,
-                                                revision: None,
-                                            }
-                                        }
+                                        Err(crate::tools::ToolError::Missing(_)) => ToolResult {
+                                            output: missing_tool_feedback(
+                                                &call.name,
+                                                context,
+                                                &self.tools,
+                                                options.editor,
+                                            ),
+                                            log_handle: None,
+                                            revision: None,
+                                        },
                                         Err(error)
                                             if options.tool_errors_to_model
                                                 || error.recoverable()

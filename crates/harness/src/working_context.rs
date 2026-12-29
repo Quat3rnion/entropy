@@ -348,12 +348,15 @@ impl WorkingContext {
             if index == shown && self.next < raw.len() {
                 return Err(bad("pending tool calls and results are protected"));
             }
-            let entry = self
+            let entry_pos = self
                 .entries
-                .iter_mut()
-                .filter(|entry| entry.role != CONTEXT)
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.role != CONTEXT)
                 .nth(index)
+                .map(|(pos, _)| pos)
                 .ok_or_else(|| bad("unknown context entry"))?;
+            let entry = &self.entries[entry_pos];
             if Self::protected(self.inherited_end, self.latest_user, &self.guidance, entry) {
                 return Err(bad("context entry is protected"));
             }
@@ -394,7 +397,15 @@ impl WorkingContext {
                 before_tokens,
                 after_tokens,
             })?;
-            entry.state = next;
+            self.entries[entry_pos].state = next;
+            // Dropping or condensing an earlier entry alters the prefix seen by
+            // providers; strip replayed thinking/reasoning items on all later
+            // entries so providers like Anthropic do not reject the next request.
+            if matches!(action, Action::Drop | Action::Condense) {
+                for later in &mut self.entries[entry_pos..] {
+                    later.bare = true;
+                }
+            }
             json!({"action": action, "id": id, "before_tokens": before_tokens, "after_tokens": after_tokens})
         };
         Ok(ToolResult {
@@ -445,5 +456,52 @@ mod replay_tests {
         assert!(!sent
             .iter()
             .any(|message| matches!(message, ModelMessage::Reply(_))));
+    }
+
+    #[test]
+    fn context_edit_drop_and_condense_strip_later_replay_items() {
+        let turn = |id: &str, out: &str| {
+            [
+                ModelMessage::Reply(Box::new(Reply::default())),
+                ModelMessage::Assistant {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: id.into(),
+                        name: "read".into(),
+                        arguments: json!({}),
+                    }],
+                },
+                ModelMessage::ToolResult {
+                    id: id.into(),
+                    output: out.into(),
+                },
+            ]
+        };
+        let mut raw = vec![ModelMessage::User("goal".into())];
+        let mut context = WorkingContext::new(0, true);
+        context.sync(&raw, raw.len());
+        raw.extend(turn("t1", &"hello world ".repeat(40)));
+        context.complete_tools(raw.len());
+        raw.extend(turn("t2", "second result"));
+        context.complete_tools(raw.len());
+
+        // Entry 1 is protected user goal; entry 2 is t1; entry 3 is t2.
+        context
+            .call(
+                &raw,
+                "context_edit",
+                &json!({"id": 2, "action": "condense", "text": "read t1"}),
+                "worker",
+                Some("ses-1"),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let sent = context.project(&raw);
+        assert!(
+            !sent
+                .iter()
+                .any(|message| matches!(message, ModelMessage::Reply(_))),
+            "condensing an earlier entry must strip later Reply items: {sent:?}"
+        );
     }
 }

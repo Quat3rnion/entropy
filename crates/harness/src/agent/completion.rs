@@ -127,42 +127,79 @@ impl Gate {
         }
         self.ran_commands |= call.name == "managed_shell"
             || (call.name == crate::root_access::TOOL && crate::root_access::ran_well(output));
-        if call.name != "read" {
+        if call.name == "read" {
+            let Some(path) = call.arguments["path"].as_str() else {
+                return;
+            };
+            let lines = self
+                .inspected
+                .entry(normalize_path(path).to_owned())
+                .or_default();
+            for row in output.lines() {
+                let Some((number, source)) = row.split_once('\t') else {
+                    continue;
+                };
+                if let Ok(n) = number.trim().parse::<usize>() {
+                    if n > 0 && !source.trim().is_empty() {
+                        lines.insert(n);
+                    }
+                }
+            }
             return;
         }
-        let Some(path) = call.arguments["path"].as_str() else {
-            return;
-        };
-        let lines = self.inspected.entry(path.to_owned()).or_default();
-        for row in output.lines() {
-            let Some((number, source)) = row.split_once('\t') else {
-                continue;
-            };
-            if let Ok(n) = number.trim().parse::<usize>() {
-                if n > 0 && !source.trim().is_empty() {
-                    lines.insert(n);
+        if call.name == "grep" {
+            for row in output.lines() {
+                let trimmed = row.trim();
+                if trimmed.is_empty() || trimmed.starts_with('[') {
+                    continue;
+                }
+                let Some((path, rest)) = trimmed.split_once(':') else {
+                    continue;
+                };
+                let Some((number, source)) = rest.split_once(':') else {
+                    continue;
+                };
+                if let Ok(n) = number.trim().parse::<usize>() {
+                    if n > 0 && !source.trim().is_empty() {
+                        self.inspected
+                            .entry(normalize_path(path).to_owned())
+                            .or_default()
+                            .insert(n);
+                    }
                 }
             }
         }
     }
 
     fn evidenced(&self, text: &str) -> bool {
-        let Some((location, reason)) = text
-            .trim()
-            .strip_prefix("NO_CHANGE: ")
-            .and_then(|claim| claim.split_once(" - "))
-        else {
-            return false;
-        };
-        let Some((path, line)) = location.rsplit_once(':') else {
-            return false;
-        };
-        reason.split_whitespace().count() >= 3
-            && line.parse::<usize>().is_ok_and(|n| {
-                self.inspected
-                    .get(path)
-                    .is_some_and(|lines| lines.contains(&n))
-            })
+        text.lines().any(|raw_line| {
+            let line = strip_markdown_prefix(raw_line);
+            let Some((location, reason)) = line
+                .strip_prefix("NO_CHANGE")
+                .map(|rest| rest.trim_start_matches(['*', '`', ' ']))
+                .and_then(|rest| rest.strip_prefix(':'))
+                .map(|rest| rest.trim_start_matches(['*', '`', ' ']))
+                .and_then(|claim| claim.split_once(" - "))
+            else {
+                return false;
+            };
+            let Some((path, line_spec)) = location.trim().rsplit_once(':') else {
+                return false;
+            };
+            let path = normalize_path(path.trim().trim_matches(['*', '`']));
+            let line_num = line_spec
+                .trim()
+                .trim_matches(['*', '`'])
+                .split('-')
+                .next()
+                .and_then(|n| n.parse::<usize>().ok());
+            reason.split_whitespace().count() >= 3
+                && line_num.is_some_and(|n| {
+                    self.inspected
+                        .get(path)
+                        .is_some_and(|lines| lines.contains(&n))
+                })
+        })
     }
 
     pub(super) fn accept(
@@ -187,13 +224,18 @@ impl Gate {
             // This is a scope statement, not a verdict. The verifier and
             // independent reviewer must still check the sealed candidate.
             if self.checks.len() > 1 {
-                let mut lines = text.lines().map(str::trim);
+                let normalized_lines: Vec<&str> = text.lines().map(strip_markdown_prefix).collect();
                 for index in 1..=self.checks.len() {
-                    let prefix = format!("IMPLEMENTED {index}:");
-                    if !lines.any(|line| {
-                        line.strip_prefix(&prefix)
-                            .is_some_and(|s| !s.trim().is_empty())
-                    }) {
+                    let prefix = format!("IMPLEMENTED {index}");
+                    let found = normalized_lines.iter().any(|line| {
+                        line.strip_prefix(&prefix).is_some_and(|rest| {
+                            let rest = rest.trim_start_matches(['*', '`', ' ']);
+                            rest.strip_prefix(':').is_some_and(|evidence| {
+                                !evidence.trim_matches(['*', '`', ' ']).is_empty()
+                            })
+                        })
+                    });
+                    if !found {
                         let edits = ctx.workspace.edit_count();
                         if self.handoff_edits == Some(edits) {
                             return Err(AgentError::IncompleteHandoff);
@@ -231,18 +273,162 @@ impl Gate {
     }
 }
 
-/// The action a worker waits for when it ends with `BLOCKED: <action>`.
-pub(crate) fn blocker(answer: &str) -> Option<&str> {
-    let action = answer
-        .trim()
-        .trim_start_matches('*')
-        .strip_prefix("BLOCKED:")?;
-    let action = action.trim_start_matches('*').trim();
+fn normalize_path(path: &str) -> &str {
+    let mut path = path.trim();
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    path
+}
+
+fn strip_markdown_prefix(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        let prev = s;
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("• "))
+            .or_else(|| s.strip_prefix("> "))
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        // Strip leading markdown emphasis or code ticks around prefixes.
+        if let Some(rest) = s.strip_prefix("**").or_else(|| s.strip_prefix("__")) {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('*').or_else(|| s.strip_prefix('`')) {
+            s = rest.trim_start();
+            continue;
+        }
+        // Strip numbered list markers like `1. ` or `2) `.
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            let after_digits = &s[digits..];
+            if let Some(rest) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+            {
+                s = rest.trim_start();
+                continue;
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    s
+}
+
+fn blocker_line(line: &str) -> Option<&str> {
+    let s = strip_markdown_prefix(line);
+    let rest = s.strip_prefix("BLOCKED")?;
+    let rest = rest.trim_start_matches(['*', '`', ' ']);
+    let action = rest
+        .strip_prefix(':')?
+        .trim_start_matches(['*', '`'])
+        .trim();
     (!action.is_empty()).then_some(action)
 }
 
+/// The action a worker waits for when it ends with `BLOCKED: <action>`.
+pub(crate) fn blocker(answer: &str) -> Option<&str> {
+    if let Some(action) = blocker_line(answer) {
+        return Some(action);
+    }
+    let last = answer.lines().rev().find(|line| !line.trim().is_empty())?;
+    blocker_line(last)
+}
+
 fn command_claim(text: &str) -> bool {
-    text.trim()
-        .strip_prefix("NO_CHANGE: commands - ")
-        .is_some_and(|reason| reason.split_whitespace().count() >= 3)
+    text.lines().any(|raw_line| {
+        strip_markdown_prefix(raw_line)
+            .strip_prefix("NO_CHANGE")
+            .map(|rest| rest.trim_start_matches(['*', '`', ' ']))
+            .and_then(|rest| rest.strip_prefix(':'))
+            .map(|rest| rest.trim_start_matches(['*', '`', ' ']))
+            .and_then(|rest| rest.strip_prefix("commands - "))
+            .is_some_and(|reason| reason.split_whitespace().count() >= 3)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::DisposableRepo;
+    use crate::run_context::{RunContext, RunIdentity};
+    use crate::run_wiring::RunWiring;
+    use crate::tools::ToolServices;
+    use std::sync::Arc;
+
+    #[test]
+    fn blocker_recognizes_leading_or_trailing_markdown_lines() {
+        assert_eq!(blocker("BLOCKED: need API key"), Some("need API key"));
+        assert_eq!(
+            blocker("Checked the staging config and found missing creds.\n\n- **BLOCKED:** provide staging token"),
+            Some("provide staging token")
+        );
+        assert_eq!(blocker("Everything completed cleanly."), None);
+    }
+
+    #[test]
+    fn gate_accepts_markdown_implemented_lines_in_any_order_and_grep_no_change() {
+        let repo = DisposableRepo::new("completion-gate-md");
+        repo.write("app.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+        let ctx = ToolContext {
+            root: repo.root.clone(),
+            workspace: Arc::new(crate::workspace::Workspace::new(repo.root.clone())),
+            card_id: "card-1".into(),
+            owner: "worker".into(),
+            services: ToolServices::default(),
+            board: None,
+            journal: None,
+        };
+        let checks = vec!["First check".to_string(), "Second check".to_string()];
+        let identity = RunIdentity::of(&ctx, "worker", None);
+        let run = RunContext::card(identity, None, false, &[], &[]).with_wiring(RunWiring {
+            acceptance_checks: &checks,
+            ..RunWiring::default()
+        });
+        let tools = ToolRegistry::builtins();
+        let mut gate = Gate::new(&run, &tools).unwrap();
+
+        // Observe a grep match and verify ./path:line NO_CHANGE claim succeeds.
+        gate.observe(
+            &ToolCall {
+                id: "g1".into(),
+                name: "grep".into(),
+                arguments: serde_json::json!({"pattern": "add"}),
+            },
+            "[1 match in 1 file]\napp.rs:1:pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        );
+        let claim = Mutex::new(None);
+        assert!(gate
+            .accept(
+                &ctx,
+                "- **NO_CHANGE:** `./app.rs:1-1` - The add function already sums a and b.",
+                &claim,
+            )
+            .unwrap());
+        assert!(claim.lock().unwrap().is_some());
+
+        // Apply an edit and check markdown-formatted out-of-order IMPLEMENTED lines.
+        ctx.workspace
+            .edit(
+                "card-1",
+                "app.rs",
+                "worker",
+                "pub fn add(a: i32, b: i32) -> i32 { a + b + 0 }\n",
+            )
+            .unwrap();
+        assert!(gate
+            .accept(
+                &ctx,
+                "Summary of work:\n- **IMPLEMENTED 2:** verified second check in tests.\n- **IMPLEMENTED 1:** updated app.rs.\n",
+                &claim,
+            )
+            .unwrap());
+    }
 }

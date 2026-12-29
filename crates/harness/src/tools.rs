@@ -1306,33 +1306,44 @@ impl Builtin {
                             "new_string is required when old_string is given".to_string(),
                         )
                     })?;
+                    if old.is_empty() && !current.is_empty() {
+                        return Err(ToolError::BadArguments(
+                            "old_string must not be empty; omit old_string and pass after to replace the whole file"
+                                .to_string(),
+                        ));
+                    }
                     let replace_all = args["replace_all"].as_bool().unwrap_or(false);
-                    let occurrences = current.matches(old).count();
+                    let match_positions: Vec<usize> =
+                        current.match_indices(old).map(|(pos, _)| pos).collect();
+                    let occurrences = match_positions.len();
                     if occurrences == 0 {
-                        // Self-correction: show the closest line so the model
-                        // can retry with the exact text.
-                        let hint = current
-                            .lines()
-                            .find(|line| {
-                                let old_words: Vec<&str> = old.split_whitespace().collect();
-                                !old_words.is_empty()
-                                    && old_words.iter().any(|word| {
-                                        // Without the last character, if one is left.
-                                        let cut =
-                                            word.char_indices().next_back().map_or(0, |c| c.0);
-                                        line.contains(if cut == 0 { word } else { &word[..cut] })
-                                    })
-                            })
-                            .unwrap_or("");
+                        // Self-correction: show the closest matching line with
+                        // its 1-based line number so the model can retry with
+                        // exact text.
                         return Err(ToolError::Workspace(format!(
-                            "old_string was not found in {path}. Closest line: {hint}"
+                            "old_string was not found in {path}. {}",
+                            closest_line_hint(&current, old)
                         )));
                     }
                     if occurrences > 1 && !replace_all {
-                        let first = current.find(old).unwrap_or(0);
-                        let line = current[..first].lines().count() + 1;
+                        let line_numbers: Vec<usize> = match_positions
+                            .iter()
+                            .take(5)
+                            .map(|&pos| current[..pos].bytes().filter(|&b| b == b'\n').count() + 1)
+                            .collect();
+                        let first_line = line_numbers[0];
+                        let lines_summary = line_numbers
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let more = if occurrences > line_numbers.len() {
+                            ", ..."
+                        } else {
+                            ""
+                        };
                         return Err(ToolError::Workspace(format!(
-                            "old_string matched {occurrences} times in {path}. Give more surrounding text or pass replace_all: true (first match near line {line})"
+                            "old_string matched {occurrences} times in {path}. Give more surrounding text or pass replace_all: true (first match near line {first_line}; lines {lines_summary}{more})"
                         )));
                     }
                     if replace_all {
@@ -1383,34 +1394,15 @@ impl Builtin {
                 // Sequential edits by the same owner stay valid: move the
                 // claim's base to the content this card just recorded.
                 let _ = ctx.workspace.rebase(path, &ctx.owner);
-                // A bounded unified diff helps the model verify the change.
-                let before_lines: Vec<&str> = current.lines().collect();
-                let after_lines: Vec<&str> = edited.lines().collect();
-                let mut shown = 0usize;
-                let mut diff = String::new();
-                for line in before_lines.iter() {
-                    if !after_lines.contains(line) && shown < 40 {
-                        diff.push_str(&format!("- {line}\n"));
-                        shown += 1;
-                    }
-                }
-                shown = 0;
-                for line in after_lines.iter() {
-                    if !before_lines.contains(line) && shown < 40 {
-                        diff.push_str(&format!("+ {line}\n"));
-                        shown += 1;
-                    }
-                }
+                // A bounded line diff with line numbers helps the model verify
+                // the exact change (including duplicate, blank or moved lines).
+                let diff = format_edit_diff(&current, &edited);
                 Ok(ToolResult {
                     output: format!(
                         "recorded {} at revision {}\n{}{}",
                         delta.path,
                         delta.result_revision,
-                        if diff.is_empty() {
-                            "(no textual change)"
-                        } else {
-                            &diff
-                        },
+                        diff,
                         format_notice
                             .map(|notice| format!("\n{notice}"))
                             .unwrap_or_default()
@@ -3906,13 +3898,187 @@ fn walk(root: &PathBuf) -> Vec<PathBuf> {
     out
 }
 
-fn read_error(path: &str, err: std::io::Error) -> ToolError {
-    if err.kind() == std::io::ErrorKind::NotFound {
-        ToolError::BadArguments(format!(
-            "file not found: {path}. Use glob to locate the file."
-        ))
+fn closest_line_hint(current: &str, old: &str) -> String {
+    let crlf_note = if old.contains("\r\n") && !current.contains("\r\n") {
+        " (old_string uses CRLF line endings while the file uses LF)"
+    } else if !old.contains("\r\n") && current.contains("\r\n") && old.contains('\n') {
+        " (file uses CRLF line endings while old_string uses LF)"
     } else {
-        ToolError::Io(format!("read {path}: {err}"))
+        ""
+    };
+    let anchor = old
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_else(|| old.trim());
+    if anchor.is_empty() {
+        return format!("Closest line: (none){crlf_note}");
+    }
+    let anchor_tokens: Vec<&str> = anchor
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| tok.len() >= 2)
+        .collect();
+    let anchor_ws: Vec<&str> = anchor.split_whitespace().collect();
+    let mut best: Option<(usize, bool, usize, &str)> = None;
+    for (index, line) in current.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (score, ws_diff) = if trimmed == anchor {
+            (1000, true)
+        } else if !anchor_ws.is_empty() && trimmed.split_whitespace().eq(anchor_ws.iter().copied())
+        {
+            (900, true)
+        } else if trimmed.contains(anchor) || anchor.contains(trimmed) {
+            let shorter = trimmed.len().min(anchor.len());
+            let longer = trimmed.len().max(anchor.len()).max(1);
+            (500 + (shorter * 300) / longer, false)
+        } else if !anchor_tokens.is_empty() {
+            let matched = anchor_tokens
+                .iter()
+                .filter(|tok| trimmed.contains(**tok))
+                .count();
+            if matched == 0 {
+                continue;
+            }
+            ((matched * 400) / anchor_tokens.len(), false)
+        } else {
+            continue;
+        };
+        if best.is_none_or(|(best_score, _, _, _)| score > best_score) {
+            best = Some((score, ws_diff, index + 1, line));
+        }
+    }
+    match best {
+        Some((_, ws_diff, line_no, line)) => {
+            let ws_note = if ws_diff {
+                " (indentation or whitespace differs)"
+            } else {
+                ""
+            };
+            format!("Closest line (line {line_no}): {line}{ws_note}{crlf_note}")
+        }
+        None => format!("Closest line: (none){crlf_note}"),
+    }
+}
+
+fn format_edit_diff(before: &str, after: &str) -> String {
+    if before == after {
+        return "(no textual change)".to_owned();
+    }
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    if old_lines == new_lines {
+        return "(line endings or trailing newline changed)".to_owned();
+    }
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix + prefix < old_lines.len()
+        && suffix + prefix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+
+    const MAX_DIFF_LINES: usize = 80;
+    let mut out = format!(
+        "@@ -{},{} +{},{} @@\n",
+        prefix + 1,
+        old_mid.len(),
+        prefix + 1,
+        new_mid.len()
+    );
+    let mut shown = 0usize;
+    let mut omitted = 0usize;
+
+    let mut push_line = |line: String| {
+        if shown < MAX_DIFF_LINES {
+            out.push_str(&line);
+            out.push('\n');
+            shown += 1;
+        } else {
+            omitted += 1;
+        }
+    };
+
+    if old_mid.len().saturating_mul(new_mid.len()) <= 200_000 {
+        // Exact LCS over the changed span so duplicate, blank and moved lines
+        // are always reported accurately.
+        let m = old_mid.len();
+        let n = new_mid.len();
+        let mut dp = vec![0u32; (m + 1) * (n + 1)];
+        let stride = n + 1;
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * stride + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
+        let mut i = 0;
+        let mut j = 0;
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                push_line(format!("  {}", old_mid[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                push_line(format!("- {}", old_mid[i]));
+                i += 1;
+            } else {
+                push_line(format!("+ {}", new_mid[j]));
+                j += 1;
+            }
+        }
+        while i < m {
+            push_line(format!("- {}", old_mid[i]));
+            i += 1;
+        }
+        while j < n {
+            push_line(format!("+ {}", new_mid[j]));
+            j += 1;
+        }
+        drop(push_line);
+    } else {
+        for line in old_mid.iter().take(40) {
+            push_line(format!("- {line}"));
+        }
+        for line in new_mid.iter().take(40) {
+            push_line(format!("+ {line}"));
+        }
+        drop(push_line);
+        omitted += old_mid.len().saturating_sub(40) + new_mid.len().saturating_sub(40);
+    }
+
+    if omitted > 0 {
+        out.push_str(&format!("... ({omitted} more diff lines omitted)\n"));
+    }
+    out
+}
+
+fn read_error(path: &str, err: std::io::Error) -> ToolError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => ToolError::BadArguments(format!(
+            "file not found: {path}. Use glob to locate the file."
+        )),
+        std::io::ErrorKind::InvalidData => ToolError::BadArguments(format!(
+            "cannot read {path}: file is binary or not valid UTF-8"
+        )),
+        std::io::ErrorKind::IsADirectory => {
+            ToolError::BadArguments(format!("{path} is a directory. Use glob to list files."))
+        }
+        _ => ToolError::Io(format!("read {path}: {err}")),
     }
 }
 
@@ -3938,7 +4104,15 @@ fn workspace_path(
             ToolError::Io(format!("read {relative}: {err}"))
         }
     })?;
-    if file != root.join(path) || !file.is_file() {
+    if file != root.join(path) {
+        return Err(ToolError::BadArguments("path escapes the workspace".into()));
+    }
+    if file.is_dir() {
+        return Err(ToolError::BadArguments(format!(
+            "{relative} is a directory. Use glob to list files."
+        )));
+    }
+    if !file.is_file() {
         return Err(ToolError::BadArguments("path escapes the workspace".into()));
     }
     // Under a Managed workspace policy the allowlists narrow this root:
@@ -3998,8 +4172,9 @@ fn byte_page(
     while end > start && continuation(end) {
         end -= 1;
     }
-    let text = std::str::from_utf8(&buf[start..end])
-        .map_err(|_| ToolError::Io("byte range is not valid UTF-8".into()))?;
+    let text = std::str::from_utf8(&buf[start..end]).map_err(|_| {
+        ToolError::BadArguments("byte range is not valid UTF-8 (file may be binary)".into())
+    })?;
     Ok(ToolResult {
         output: format_byte_page(path, text, base + start as u64, total, preview_limit)?,
         log_handle: None,

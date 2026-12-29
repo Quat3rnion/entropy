@@ -190,6 +190,35 @@ fn effort_refusal(level: &str, body: &[u8], secret: Option<&str>) -> Option<Stri
     })
 }
 
+/// A refusal that names the context window or prompt length, reduced to a
+/// canonical message so the agent loop can compact and retry once without
+/// echoing any raw provider error body.
+fn context_length_refusal(status: u16, body: &[u8]) -> Option<String> {
+    if !matches!(status, 400 | 413 | 422) {
+        return None;
+    }
+    let text =
+        String::from_utf8_lossy(&body[..body.len().min(ERROR_SNIPPET_BYTES)]).to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "maximum context length",
+        "prompt is too long",
+        "prompt too long",
+        "prompt does not fit",
+        "input is too long",
+        "exceeds the maximum number of tokens",
+        "too many tokens",
+        "exceed_context_size_error",
+        "request too large",
+        "token count exceeds",
+        "context window exceeded",
+        "exceeds context",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+    .then(|| format!("HTTP {status}: context_length_exceeded"))
+}
+
 fn request_status_error(
     io: &RequestIo<'_>,
     mut response: reqwest::Response,
@@ -219,7 +248,7 @@ fn request_status_error(
     // Errors may echo credentials or input. Inspect only a short prefix for
     // classification, never include it in the resulting error.
     let mut snippet = io.peeked.take();
-    if matches!(status, 400 | 402 | 403 | 429) || status >= 500 {
+    if matches!(status, 400 | 402 | 403 | 413 | 422 | 429) || status >= 500 {
         read_snippet(io, &mut response, &mut snippet);
     }
     let message = format!("HTTP {status}");
@@ -291,6 +320,7 @@ fn request_status_error(
                 .then(|| io.effort.borrow().clone())
                 .flatten()
                 .and_then(|level| effort_refusal(&level, &snippet, secret))
+                .or_else(|| context_length_refusal(status, &snippet))
                 .unwrap_or(message),
         ),
     }
@@ -347,6 +377,9 @@ fn stream_failure(error: &Value, data: &str, secret: Option<&str>) -> ChatModelE
         .as_u64()
         .and_then(|code| u16::try_from(code).ok())
         .filter(|code| (400..600).contains(code));
+    if let Some(message) = context_length_refusal(status.unwrap_or(400), data.as_bytes()) {
+        return ChatModelError::Http(message);
+    }
     match classify_failure(status, &redact_error(data.as_bytes(), secret)) {
         FailureKind::Quota | FailureKind::QuotaRejected => ChatModelError::Quota {
             partial: true,
@@ -3266,6 +3299,22 @@ fn anthropic_non_stop(message: &Value) -> bool {
 
 // ---------------------------------------------------------------- Gemini --
 
+/// Gemini requires alternating `user` and `model` turns; merge adjacent
+/// same-role contents (e.g. tool results followed by injected context or notes)
+/// by extending the previous entry's `parts`.
+fn push_gemini_turn(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    if let Some(last) = contents.last_mut().filter(|item| item["role"] == role) {
+        if let Some(existing) = last["parts"].as_array_mut() {
+            existing.extend(parts);
+            return;
+        }
+    }
+    contents.push(json!({"role": role, "parts": parts}));
+}
+
 fn gemini(
     io: &RequestIo<'_>,
     provider: &ProviderConfig,
@@ -3296,7 +3345,7 @@ fn gemini(
                     .filter(|reply| reply.key == key && !reply.items.is_empty());
             }
             ModelMessage::User(text) | ModelMessage::Context { text, .. } => {
-                contents.push(json!({"role": "user", "parts": [{"text": text}]}))
+                push_gemini_turn(&mut contents, "user", vec![json!({"text": text})]);
             }
             ModelMessage::UserImages { text, images } => {
                 let mut parts = vec![json!({"text":text})];
@@ -3305,7 +3354,7 @@ fn gemini(
                         "inlineData":{"mimeType":image.mime,"data":image.data_base64}
                     })
                 }));
-                contents.push(json!({"role":"user","parts":parts}));
+                push_gemini_turn(&mut contents, "user", parts);
             }
             ModelMessage::Assistant { text, tool_calls } => {
                 if let Some(reply) = replay.take() {
@@ -3318,7 +3367,7 @@ fn gemini(
                             .iter()
                             .filter_map(|part| part["functionCall"]["id"].as_str()),
                     );
-                    contents.push(json!({"role": "model", "parts": reply.items}));
+                    push_gemini_turn(&mut contents, "model", reply.items.clone());
                     continue;
                 }
                 let mut parts = Vec::new();
@@ -3330,9 +3379,7 @@ fn gemini(
                     let args = wire::object_arguments(&call.arguments);
                     parts.push(json!({"functionCall": {"name": call.name, "args": args}}));
                 }
-                if !parts.is_empty() {
-                    contents.push(json!({"role": "model", "parts": parts}));
-                }
+                push_gemini_turn(&mut contents, "model", parts);
             }
             ModelMessage::ToolResult { id, output } => {
                 let mut response = json!({
@@ -3343,15 +3390,7 @@ fn gemini(
                     response["id"] = json!(id);
                 }
                 let part = json!({"functionResponse": response});
-                // All results of one step go in one content.
-                match contents
-                    .last_mut()
-                    .filter(|content| content["parts"][0]["functionResponse"].is_object())
-                    .and_then(|content| content["parts"].as_array_mut())
-                {
-                    Some(parts) => parts.push(part),
-                    None => contents.push(json!({"role": "user", "parts": [part]})),
-                }
+                push_gemini_turn(&mut contents, "user", vec![part]);
             }
         }
     }
