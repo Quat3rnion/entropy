@@ -78,6 +78,7 @@ class MainActivity : TauriActivity() {
   private val updates = AppUpdateState()
   private var updateRoot = false
   private var updateDialog: AlertDialog? = null
+  private var sshDialog: AlertDialog? = null
   private var panel: WebView? = null
   private var controller: URI? = null
   private var phoneToken: String? = null
@@ -440,6 +441,18 @@ class MainActivity : TauriActivity() {
       .setOnMenuItemClickListener { showAppUpdates(); true }
     popup.menu.add("Push notifications").setOnMenuItemClickListener {
       AndroidPush.get(this).menu(this,activeOrigin()); true
+    }
+    popup.menu.add("SSH connections").setOnMenuItemClickListener {
+      val base = controller
+      val current = panel
+      val phone = if (isPhone()) phoneToken else null
+      if (base != null && current != null && active && visible && updateRoot &&
+          !current.settings.blockNetworkLoads && isControllerRoot(base, current.url) && (!isPhone() || phone != null)) {
+        sshDialog = SshSetup(this, base, phone, updateWorker).show { sshDialog = null }
+      } else {
+        Toast.makeText(this, "Open the controller and sign in first.", Toast.LENGTH_LONG).show()
+      }
+      true
     }
     popup.show()
   }
@@ -805,6 +818,7 @@ class MainActivity : TauriActivity() {
     handler.removeCallbacks(poll)
     updateRoot = false
     updates.reset()
+    sshDialog?.dismiss()
     updateDialog?.dismiss()
     panel?.let {
       panelContainer?.removeView(it)
@@ -827,6 +841,7 @@ class MainActivity : TauriActivity() {
     scanner = null
     stopSearch()
     active = false
+    sshDialog?.dismiss()
     updateDialog?.dismiss()
     refreshUpdateState()
     handler.removeCallbacks(poll)
@@ -874,6 +889,7 @@ class MainActivity : TauriActivity() {
   private fun setUpdateRoot(view: WebView, root: Boolean) {
     if (panel !== view) return
     updateRoot = root
+    if (!root) sshDialog?.dismiss()
     refreshUpdateState()
   }
 

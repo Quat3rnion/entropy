@@ -18,21 +18,33 @@ const repo = async t => { const r = await call('GET', `/git/overview?project=${P
 const tab = (t, name) => t.page.locator('#git-' + name);
 // Mocked tests give the project a directory in the loaded project list, so the page asks the (mocked) git routes. Without it the page knows
 // there is no checkout and asks nothing, which is right on a host like the live one and is tested on its own below.
-const withDir = t => fake(t.page).route(['GET /api/projects'], async r => { const list = await (await r.fetch()).json(); return json(r, list.map(p => ({...p, directory: p.directory || '/srv/mock-checkout'}))); });
+const withDir = t => fake(t.page).route(['GET /api/projects'], async r => { const list = await (await r.fetch()).json(); return json(r, list.map(p => ({...p, directory: p.directory || '/srv/mock-checkout', ssh_location: null}))); });
 const at = new Date(Date.now() - 3600e3).toISOString();
 const ROW = (sha, parents, o = {}) => ({sha: sha.padEnd(40, '0'), short_sha: sha.slice(0, 7), parents: parents.map(p => p.padEnd(40, '0')), subject: `Commit ${sha}`, author: 'Ana', email: 'ana@example.invalid', at, refs: [], files_changed: 1, insertions: 2, deletions: 1, ...o});
 
 module.exports = suite('git', [
+  {name: 'SSH Git reads the remote checkout when the local directory is null', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
+    const directory = '/home/dev/my app', overview = await repo(t);
+    await fake(t.page).json('GET /api/projects', t.data.projects.map(p => ({...p, directory: null, ssh_location: {profile_id: 'ssh-builder', directory}})));
+    await fake(t.page).json('GET /api/git/overview', overview);
+    await git(t);
+    const status = t.page.locator('[data-git-status]');
+    await status.locator('[data-git-branch]').waitFor({timeout: 4000});
+    assert.equal(await status.locator('[data-git-branch]').innerText(), overview.status.branch);
+    assert.match(await status.innerText(), /SSH.*\/home\/dev\/my app/);
+    await noOverflow(t); await t.shot(`ssh-git-${t.vpName}.png`);
+  }},
   // ================= no directory =================
   {name: 'git: Git is a main view before GitLab; with no enrolled directory it says so, says what to do, and links to Project location', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
     await fake(t.page).route(['GET /api/git/overview'], r => json(r, {error: 'the project has no enrolled directory'}, 400)); await git(t);
     const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim()));
-    assert.deepEqual(tabs.slice(tabs.indexOf('Files'), tabs.indexOf('Forge') + 1), ['Files', 'Terminal', 'Git', 'Forge']);
+    const start = tabs.indexOf('Files');
+    assert.deepEqual(tabs.slice(start, start + 4), ['Files', 'Terminal', 'Git', 'Forge']);
     const e = t.page.locator('[data-git-nodir]'); await e.waitFor(); assert.match(await e.innerText(), /No project directory[\s\S]*Project location[\s\S]*this project has no directory/); assert.equal(await t.page.locator('#git-timeline').count(), 0, 'tabs shown with no checkout');
     await t.shot(`git-nodir-${t.vpName}.png`); await noOverflow(t); await e.getByRole('button', {name: 'Open Project location'}).click(); await t.page.waitForTimeout(300); assert.ok(await t.page.getByRole('heading', {name: /Project location|Creating a project/}).first().isVisible());
   }},
   {name: 'git: when the loaded project list says no directory is enrolled, no git request is made; Ask the controller again asks and shows its answer', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const gets = []; await fake(t.page).route(['GET /api/projects'], async r => { const res = await r.fetch(); const list = await res.json(); return json(r, list.map(p => ({...p, directory: null}))); });
+    const gets = []; await fake(t.page).route(['GET /api/projects'], async r => { const res = await r.fetch(); const list = await res.json(); return json(r, list.map(p => ({...p, directory: null, ssh_location: null}))); });
     await fake(t.page).route(['GET /api/git/overview'], r => { gets.push(r.request().url()); return json(r, {error: 'the project has no enrolled directory'}, 400); });
     await t.open(); await t.page.waitForTimeout(600); await t.go('git'); await t.page.locator('[data-git-nodir]').waitFor(); assert.match(await t.page.locator('[data-git-error]').innerText(), /git was not asked/);
     await t.page.waitForTimeout(400); assert.equal(gets.length, 0, 'git was asked: ' + gets.join()); await t.shot(`git-nodir-list-${t.vpName}.png`); await noOverflow(t);

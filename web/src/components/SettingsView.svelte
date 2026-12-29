@@ -24,6 +24,7 @@
   import Combo from './Combo.svelte';
   import Receipts from './Receipts.svelte';
   import ProjectLocation from './ProjectLocation.svelte';
+  import SshProfiles from './SshProfiles.svelte';
   import ProjectPlanMode from './ProjectPlanMode.svelte';
   import ProjectAutoTriage from './ProjectAutoTriage.svelte';
   import ProjectAutoDispatch from './ProjectAutoDispatch.svelte';
@@ -139,6 +140,8 @@
     if (!ok) policyError = `${outcomeUnknown(ui.failure) ? 'Result not known.' : 'Policy not saved.'} ${ui.failure}`;
   }
   let relocate = $state('');
+  const locationKey = $derived(JSON.stringify([ui.project, current?.directory, current?.ssh_location]));
+  $effect(() => { void locationKey; relocate = ''; });
   let enrollment = $state();
   const lat = $derived(ui.health?.error ? 'bad' : level(ui.health?.ms, THRESHOLDS.latencyMs));
   const plain = typeof location !== 'undefined' && location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
@@ -286,8 +289,8 @@
           {:else}
             {#if ui.projectsError}<p class="note warn" role="status">The project list could not be refreshed ({ui.projectsError}).{current ? ' The directory below is from the last list received.' : ''}</p>{/if}
             <ProjectLocation project={current} />
+            {#if current && !current.ssh_location && ui.health?.platform !== 'android_local'}
             <p class="hint">A path on the controller host.<InfoNote topic="the project location">The directory is on the controller host. Git remote names and URLs come from that checkout. They do not set the project's publication policy.</InfoNote></p>
-            {#if ui.health?.platform !== 'android_local'}
             <form class="form narrow" onsubmit={e => { e.preventDefault(); enrollment?.review(); }}>
               <PathField projectImport disabled={!!need('GET', '/fs/project-roots')} label={current?.directory ? 'Replace the project directory on the controller host' : 'Import a directory on the controller host'} bind:value={relocate} hint="Choose a Git checkout or a plain folder. A folder needs no Git." />
               {#key JSON.stringify([ui.project, relocate, current?.directory])}
@@ -299,6 +302,20 @@
           {/if}
         </div>
       </section>
+      {#if current && ui.health?.platform !== 'android_local'}
+        <section class="panel" aria-labelledby="ssh-profiles-h">
+          <header><h2 id="ssh-profiles-h">SSH profiles</h2></header>
+          <div class="body">
+            {#if ui.auth.principal?.id && ['admin', 'owner'].includes(ui.auth.principal.role)}
+              {#key JSON.stringify([locationKey, ui.auth.principal.id])}
+                <SshProfiles project={current.id} {current} />
+              {/key}
+            {:else}
+              <p class="hint">Sign in as an admin or owner to manage SSH profiles.</p>
+            {/if}
+          </div>
+        </section>
+      {/if}
       <section class="panel" aria-labelledby="pe-h">
         <header><h2 id="pe-h">Creating a project</h2></header>
         <div class="body"><p class="hint">Create or import projects on the Projects page.<InfoNote topic="creating projects" data-create-elsewhere>Choose New or Import on the <b>Projects page</b> (Work group, or All projects in the left sidebar). This page only changes where the open project's checkout is.</InfoNote></p>

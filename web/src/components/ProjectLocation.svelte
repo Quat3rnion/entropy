@@ -9,6 +9,11 @@
 
 {#if !project}
   <p class="hint">The project location is unknown. No location record is available from the controller.</p>
+{:else if project.ssh_location}
+  <dl class="kv loc" class:short>
+    <dt>SSH directory</dt><dd><code class="mono wrap-any" title={loc.directory}>{short ? shortPath(loc.directory, 26) : loc.directory}</code></dd>
+  </dl>
+  {#if !short}<p class="hint">Files and Terminal use the remote SSH account. An admin or owner can change the checkout under SSH profiles.</p>{/if}
 {:else if !loc.enrolled}
   <p class="hint"><span class="badge plain">no directory</span> {short ? '' : 'Import a checkout to use Git and Files.'}</p>
 {:else}

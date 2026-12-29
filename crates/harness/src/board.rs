@@ -122,6 +122,42 @@ pub struct Project {
     /// Checkout-relative files or glob patterns for repository guidance.
     #[serde(default)]
     pub instructions: Vec<String>,
+    /// Remote checkout on an SSH host. While it is set, `directory` is
+    /// NULL: the controller holds no local path for this project and never
+    /// stores a remote path in `directory`.
+    #[serde(default)]
+    pub ssh_location: Option<SshLocation>,
+}
+
+/// One remote checkout location. `profile_id` is an opaque reference to a
+/// profile defined elsewhere; the board never resolves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshLocation {
+    pub profile_id: String,
+    pub directory: String,
+}
+
+/// The checkout state one guarded transition was read against: the local
+/// directory and the SSH remote the caller last saw. Both are compared
+/// inside the transition transaction, so a stale simultaneous local/SSH
+/// switch can never land. Paired with [`LocationTarget`] in
+/// [`Board::transition_ssh_location`].
+#[derive(Debug, Clone)]
+pub struct LocationExpectation {
+    /// The local `directory` the caller last saw; NULL while the project
+    /// is enrolled on an SSH remote.
+    pub directory: Option<String>,
+    /// The SSH location the caller last saw; `None` expects no remote.
+    pub ssh_location: Option<SshLocation>,
+}
+
+/// The new checkout state of a guarded transition.
+#[derive(Debug, Clone)]
+pub enum LocationTarget {
+    /// Enroll the remote checkout; the local directory becomes NULL.
+    Ssh(SshLocation),
+    /// Clear the remote enrollment; no local directory is invented.
+    Detach,
 }
 
 fn project_instructions(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<String>> {
@@ -129,6 +165,12 @@ fn project_instructions(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<String>
         .map(|payload| serde_json::from_str(&payload).map_err(|_| rusqlite::Error::InvalidQuery))
         .transpose()
         .map(Option::unwrap_or_default)
+}
+
+fn project_ssh_location(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SshLocation>> {
+    row.get::<_, Option<String>>(7)?
+        .map(|payload| serde_json::from_str(&payload).map_err(|_| rusqlite::Error::InvalidQuery))
+        .transpose()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +404,8 @@ pub enum BoardError {
     ReviewConflict(String),
     ReviewForbidden(String),
     PlanConflict(String),
+    LocationConflict(String),
+    ProjectBusy(String),
     Corrupt(String),
     Io(String),
 }
@@ -392,9 +436,11 @@ impl fmt::Display for BoardError {
                 )
             }
             Self::InvalidCompletionMetadata(msg) => write!(f, "invalid completion metadata: {msg}"),
-            Self::ReviewConflict(msg) | Self::ReviewForbidden(msg) | Self::PlanConflict(msg) => {
-                f.write_str(msg)
-            }
+            Self::ReviewConflict(msg)
+            | Self::ReviewForbidden(msg)
+            | Self::PlanConflict(msg)
+            | Self::LocationConflict(msg)
+            | Self::ProjectBusy(msg) => f.write_str(msg),
             Self::Corrupt(msg) => write!(f, "corrupt board: {msg}"),
             Self::Io(msg) => write!(f, "board error: {msg}"),
         }
@@ -555,6 +601,7 @@ impl Board {
             "instructions",
             "worker_settings",
             "formatter_settings",
+            "ssh_location",
         ] {
             let exists = conn
                 .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = ?1")
@@ -657,7 +704,7 @@ impl Board {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, directory, git_url, default_branch, instructions
+                "SELECT id, name, created_at, directory, git_url, default_branch, instructions, ssh_location
                  FROM projects ORDER BY created_at",
             )
             .map_err(|e| BoardError::Io(e.to_string()))?;
@@ -672,6 +719,7 @@ impl Board {
                     git_url: row.get(4)?,
                     default_branch: row.get(5)?,
                     instructions: project_instructions(row)?,
+                    ssh_location: project_ssh_location(row)?,
                 })
             })
             .map_err(|e| BoardError::Io(e.to_string()))?;
@@ -732,6 +780,7 @@ impl Board {
             git_url: None,
             default_branch: None,
             instructions: Vec::new(),
+            ssh_location: None,
         };
         conn.execute(
             "INSERT INTO projects (id, name, created_at) VALUES (?1, ?2, ?3)",
@@ -749,7 +798,7 @@ impl Board {
     pub(crate) fn project_in(conn: &Connection, id: &str) -> Result<Project, BoardError> {
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, directory, git_url, default_branch, instructions
+                "SELECT id, name, created_at, directory, git_url, default_branch, instructions, ssh_location
                  FROM projects WHERE id = ?1",
             )
             .map_err(|e| BoardError::Io(e.to_string()))?;
@@ -763,6 +812,7 @@ impl Board {
                 git_url: row.get(4)?,
                 default_branch: row.get(5)?,
                 instructions: project_instructions(row)?,
+                ssh_location: project_ssh_location(row)?,
             })
         })
         .map_err(|_| BoardError::NotFound(id.to_string()))
@@ -1074,6 +1124,8 @@ impl Board {
     }
 
     /// Associate a project with a working directory and optional SSH remote.
+    /// A project enrolled on an SSH remote has no local checkout; writing a
+    /// local directory here would bypass that state, so it is refused.
     pub fn set_project_location(
         &self,
         id: &str,
@@ -1083,6 +1135,19 @@ impl Board {
     ) -> Result<Project, BoardError> {
         let _location = self.lock_project_locations()?;
         let conn = self.lock()?;
+        let ssh: Option<Option<String>> = conn
+            .query_row(
+                "SELECT ssh_location FROM projects WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        if ssh.flatten().is_some() {
+            return Err(BoardError::LocationConflict(
+                "This project is enrolled on an SSH remote. Detach it or relocate the remote location instead of setting a local directory.".into(),
+            ));
+        }
         let changed = conn
             .execute(
                 "UPDATE projects SET directory = ?1, git_url = ?2, default_branch = ?3 WHERE id = ?4",
@@ -1096,6 +1161,287 @@ impl Board {
             .map_err(|e| BoardError::Io(e.to_string()))?;
         drop(conn);
         self.project(id)
+    }
+
+    /// Enroll the project checkout on a remote SSH host. The local
+    /// `directory` becomes NULL and the remote path is stored only in
+    /// `ssh_location`. Fails while the project has an active run.
+    pub fn attach_ssh_location(
+        &self,
+        id: &str,
+        location: &SshLocation,
+    ) -> Result<Project, BoardError> {
+        let _guard = self.lock_project_locations()?;
+        {
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(board_io)?;
+            Self::require_project_idle_in(&tx, id)?;
+            match Self::ssh_state_in(&tx, id)? {
+                None => return Err(BoardError::NotFound(id.to_string())),
+                Some(Some(_)) => {
+                    return Err(BoardError::LocationConflict(
+                        "This project is already enrolled on an SSH remote. Relocate the remote location instead.".into(),
+                    ));
+                }
+                Some(None) => {}
+            }
+            let payload =
+                serde_json::to_string(location).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+            tx.execute(
+                "UPDATE projects SET ssh_location = ?1, directory = NULL WHERE id = ?2",
+                params![payload, id],
+            )
+            .map_err(board_io)?;
+            Self::event_static(
+                &tx,
+                id,
+                "project.ssh_attached",
+                &format!("{}:{}", location.profile_id, location.directory),
+            )
+            .map_err(|e| BoardError::Io(e))?;
+            tx.commit().map_err(board_io)?;
+        }
+        self.project(id)
+    }
+
+    /// Clear the SSH enrollment. The project keeps no local checkout until
+    /// one is enrolled. Fails while the project has an active run.
+    pub fn detach_ssh_location(&self, id: &str) -> Result<Project, BoardError> {
+        let _guard = self.lock_project_locations()?;
+        {
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(board_io)?;
+            Self::require_project_idle_in(&tx, id)?;
+            match Self::ssh_state_in(&tx, id)? {
+                None => return Err(BoardError::NotFound(id.to_string())),
+                Some(Some(current)) => {
+                    tx.execute(
+                        "UPDATE projects SET ssh_location = NULL WHERE id = ?1",
+                        params![id],
+                    )
+                    .map_err(board_io)?;
+                    Self::event_static(
+                        &tx,
+                        id,
+                        "project.ssh_detached",
+                        &format!("{}:{}", current.profile_id, current.directory),
+                    )
+                    .map_err(|e| BoardError::Io(e))?;
+                }
+                Some(None) => {
+                    return Err(BoardError::LocationConflict(
+                        "This project has no SSH remote to detach.".into(),
+                    ));
+                }
+            }
+            tx.commit().map_err(board_io)?;
+        }
+        self.project(id)
+    }
+
+    /// Move an SSH project to another remote location. Admin authorization
+    /// belongs to the caller; this method requires the current location to
+    /// match `expected` and the project to be idle. Cards, events and
+    /// history are preserved and nothing is copied.
+    pub fn relocate_ssh_location(
+        &self,
+        id: &str,
+        expected: &SshLocation,
+        next: &SshLocation,
+    ) -> Result<Project, BoardError> {
+        let _guard = self.lock_project_locations()?;
+        {
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(board_io)?;
+            Self::require_project_idle_in(&tx, id)?;
+            match Self::ssh_state_in(&tx, id)? {
+                None => return Err(BoardError::NotFound(id.to_string())),
+                Some(Some(current)) if current == *expected => {}
+                Some(Some(_)) => {
+                    return Err(BoardError::LocationConflict(
+                        "The remote location changed since it was read. Reload it before relocating.".into(),
+                    ));
+                }
+                Some(None) => {
+                    return Err(BoardError::LocationConflict(
+                        "This project has no SSH remote to relocate.".into(),
+                    ));
+                }
+            }
+            let payload =
+                serde_json::to_string(next).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+            tx.execute(
+                "UPDATE projects SET ssh_location = ?1 WHERE id = ?2",
+                params![payload, id],
+            )
+            .map_err(board_io)?;
+            Self::event_static(
+                &tx,
+                id,
+                "project.ssh_relocated",
+                &format!(
+                    "{}:{} -> {}:{}",
+                    expected.profile_id, expected.directory, next.profile_id, next.directory
+                ),
+            )
+            .map_err(|e| BoardError::Io(e))?;
+            tx.commit().map_err(board_io)?;
+        }
+        self.project(id)
+    }
+
+    /// One atomic compare-and-set of the project checkout location: inside
+    /// a single immediate transaction the idle guard, the exact expected
+    /// local directory and the exact expected SSH location are verified
+    /// before the write. Cards, events and history are preserved and
+    /// nothing is copied.
+    pub fn transition_ssh_location(
+        &self,
+        id: &str,
+        expected: &LocationExpectation,
+        target: LocationTarget,
+    ) -> Result<Project, BoardError> {
+        let _guard = self.lock_project_locations()?;
+        {
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(board_io)?;
+            Self::require_project_idle_in(&tx, id)?;
+            let row: Option<(Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT directory, ssh_location FROM projects WHERE id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| BoardError::Io(e.to_string()))?;
+            let Some((directory, ssh_payload)) = row else {
+                return Err(BoardError::NotFound(id.to_string()));
+            };
+            let current: Option<SshLocation> = match ssh_payload {
+                Some(payload) => serde_json::from_str(&payload)
+                    .map_err(|_| BoardError::Corrupt("ssh_location does not parse".into()))?,
+                None => None,
+            };
+            if directory != expected.directory {
+                return Err(BoardError::LocationConflict(
+                    "The local checkout changed since it was read. Reload it before changing the location.".into(),
+                ));
+            }
+            if current != expected.ssh_location {
+                return Err(BoardError::LocationConflict(
+                    "The remote location changed since it was read. Reload it before relocating."
+                        .into(),
+                ));
+            }
+            match (&target, current) {
+                (LocationTarget::Detach, Some(current)) => {
+                    tx.execute(
+                        "UPDATE projects SET ssh_location = NULL WHERE id = ?1",
+                        params![id],
+                    )
+                    .map_err(board_io)?;
+                    Self::event_static(
+                        &tx,
+                        id,
+                        "project.ssh_detached",
+                        &format!("{}:{}", current.profile_id, current.directory),
+                    )
+                    .map_err(|e| BoardError::Io(e))?;
+                }
+                (LocationTarget::Detach, None) => {
+                    return Err(BoardError::LocationConflict(
+                        "This project has no SSH remote to detach.".into(),
+                    ));
+                }
+                (LocationTarget::Ssh(next), _) => {
+                    let payload = serde_json::to_string(next)
+                        .map_err(|e| BoardError::Corrupt(e.to_string()))?;
+                    let event = if expected.ssh_location.is_some() {
+                        "project.ssh_relocated"
+                    } else {
+                        "project.ssh_attached"
+                    };
+                    let detail = match &expected.ssh_location {
+                        Some(previous) => format!(
+                            "{}:{} -> {}:{}",
+                            previous.profile_id,
+                            previous.directory,
+                            next.profile_id,
+                            next.directory
+                        ),
+                        None => format!("{}:{}", next.profile_id, next.directory),
+                    };
+                    tx.execute(
+                        "UPDATE projects SET ssh_location = ?1, directory = NULL WHERE id = ?2",
+                        params![payload, id],
+                    )
+                    .map_err(board_io)?;
+                    Self::event_static(&tx, id, event, &detail).map_err(|e| BoardError::Io(e))?;
+                }
+            }
+            tx.commit().map_err(board_io)?;
+        }
+        self.project(id)
+    }
+
+    /// `Ok(None)` is no such project; `Some(None)` is a project without an
+    /// SSH remote; `Some(Some(_))` is the enrolled remote location.
+    fn ssh_state_in(
+        conn: &Connection,
+        id: &str,
+    ) -> Result<Option<Option<SshLocation>>, BoardError> {
+        let row: Option<Option<String>> = conn
+            .query_row(
+                "SELECT ssh_location FROM projects WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        match row {
+            None => Ok(None),
+            Some(None) => Ok(Some(None)),
+            Some(Some(payload)) => serde_json::from_str(&payload)
+                .map(Some)
+                .map_err(|_| BoardError::Corrupt("ssh_location does not parse".into())),
+        }
+    }
+
+    /// True while any card of the project runs or holds an unfinished
+    /// attempt. A location transition must not race a live worker.
+    fn require_project_idle_in(conn: &Connection, project_id: &str) -> Result<(), BoardError> {
+        let running: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cards WHERE project_id = ?1 AND status = 'running'",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .map_err(board_io)?;
+        let unfinished: i64 = if running > 0 {
+            running
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM attempts a JOIN cards c ON c.id = a.card_id
+                 WHERE c.project_id = ?1 AND json_extract(a.payload, '$.finished_at') IS NULL",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .map_err(board_io)?
+        };
+        if unfinished > 0 {
+            return Err(BoardError::ProjectBusy(format!(
+                "Project {project_id} has an active run. Wait for it to finish before changing the checkout location."
+            )));
+        }
+        Ok(())
     }
 
     /// Serialize enrollment with operations that check the recorded location

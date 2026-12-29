@@ -44,6 +44,10 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub directory: Option<String>,
+    /// The enrolled SSH remote location; null for a local project. Present
+    /// only on controllers that know the SSH workspace surface.
+    #[serde(default)]
+    pub ssh_location: Option<SshLocation>,
     pub git_url: Option<String>,
     pub default_branch: Option<String>,
 }
@@ -341,6 +345,136 @@ pub struct TrajectoryFilters {
     pub model: Option<String>,
     pub dry_run: bool,
     pub include_user_model: bool,
+}
+
+/// A confirmed or candidate Ed25519 host key as the controller returns it:
+/// the wire key in `ssh-ed25519 <base64>` form and its `SHA256:` fingerprint.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SshHostKeyPin {
+    pub key: String,
+    pub fingerprint: String,
+}
+
+/// One agent-only identity: `key_ref` is the `SHA256:` fingerprint of the
+/// public key. Serialize because enrollment input carries the same shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshAgentKey {
+    pub key_ref: String,
+    pub public_key: String,
+}
+
+/// One enrolled SSH connection profile. Key material never travels here:
+/// references and public keys only.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SshProfile {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub alias: String,
+    pub address: String,
+    pub user: String,
+    pub port: u16,
+    pub key_refs: Vec<String>,
+    pub agent_keys: Vec<SshAgentKey>,
+    pub jump: Option<String>,
+    pub pin: Option<SshHostKeyPin>,
+    pub candidate: Option<SshHostKeyPin>,
+}
+
+/// Agent-only profiles send an explicit empty installed-key list.
+#[derive(Debug, Serialize)]
+pub struct NewSshProfile<'a> {
+    pub project_id: &'a str,
+    pub name: &'a str,
+    pub alias: &'a str,
+    pub address: &'a str,
+    pub user: &'a str,
+    pub port: u16,
+    pub key_refs: &'a [String],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub agent_keys: &'a [SshAgentKey],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jump: Option<&'a str>,
+}
+
+/// Result of generating a dedicated controller key pair.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SshGeneratedKey {
+    pub key_ref: String,
+    pub public_key: String,
+    pub fingerprint: String,
+}
+
+/// A Linux helper architecture label. Unknown future labels degrade to
+/// `Unknown` instead of failing the whole response.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub enum SshHelperArch {
+    X86_64,
+    Aarch64,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The durable record of one installed helper, as provision returns it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SshInstallation {
+    pub project_id: String,
+    pub profile_id: String,
+    pub host_fingerprint: String,
+    pub arch: SshHelperArch,
+    pub digest: String,
+    pub remote_path: String,
+    pub installed_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SshEntryKind {
+    Directory,
+    File,
+    Symlink,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One remote directory entry from the browse surface.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SshBrowseEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: SshEntryKind,
+    pub size: u64,
+    pub modified: Option<String>,
+}
+
+/// The canonical directory plus its entries and checkout flag.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SshBrowseResult {
+    pub directory: String,
+    pub entries: Vec<SshBrowseEntry>,
+    pub checkout: bool,
+}
+
+/// The enrolled SSH remote location of a project. Serialize because the
+/// guarded location transition echoes the last seen location back.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SshLocation {
+    pub profile_id: String,
+    pub directory: String,
+}
+
+/// One guarded project location transition: attach, relocate or detach.
+/// Supply a profile plus a directory to attach or relocate; supply neither
+/// to detach. The `expected_*` fields carry the last seen state, or null
+/// for the first attach.
+#[derive(Debug, Serialize)]
+pub struct SshLocationChange<'a> {
+    pub project: &'a str,
+    pub profile_id: Option<&'a str>,
+    pub directory: Option<&'a str>,
+    pub approved: bool,
+    pub expected_directory: Option<&'a str>,
+    pub expected_ssh_location: Option<&'a SshLocation>,
 }
 
 impl Client {
@@ -723,6 +857,147 @@ impl Client {
             .request(Method::POST, &["export", "trajectories"], Some(filters))
             .await?;
         Ok(ResponseBody(response))
+    }
+
+    /// SSH profiles enrolled for one project. The project query parameter
+    /// is required by the catalogue; an unknown project is a 404.
+    pub async fn ssh_profiles(&self, project: &str) -> Result<Vec<SshProfile>, Error> {
+        self.get_with_query(&["ssh", "profiles"], &[("project", project)])
+            .await
+    }
+
+    /// Enroll one connection profile. Key material never leaves the
+    /// controller; only references and public keys are sent.
+    pub async fn new_ssh_profile(&self, input: &NewSshProfile<'_>) -> Result<SshProfile, Error> {
+        self.post(&["ssh", "profiles"], input).await
+    }
+
+    /// Scan one profile's host: the controller records the observed
+    /// candidate and never trusts a caller-supplied key.
+    pub async fn scan_ssh_profile(
+        &self,
+        project: &str,
+        profile: &str,
+    ) -> Result<SshProfile, Error> {
+        self.post(
+            &["ssh", "profiles", profile, "scan"],
+            &json!({"project": project}),
+        )
+        .await
+    }
+
+    /// Confirm the scanned candidate by the exact `SHA256:` fingerprint
+    /// the operator read.
+    pub async fn confirm_ssh_profile(
+        &self,
+        project: &str,
+        profile: &str,
+        fingerprint: &str,
+    ) -> Result<SshProfile, Error> {
+        self.post(
+            &["ssh", "profiles", profile, "confirm"],
+            &json!({"project": project, "fingerprint": fingerprint}),
+        )
+        .await
+    }
+
+    /// Generate a dedicated controller key pair. The route takes no body.
+    pub async fn generate_ssh_key(&self) -> Result<SshGeneratedKey, Error> {
+        self.request(Method::POST, &["ssh", "keys", "generate"], None::<&Value>)
+            .await?
+            .json()
+            .await
+            .map_err(|_| Error::Wire("expected generated key"))
+    }
+
+    /// Installed controller key references (names only), sorted.
+    pub async fn installed_ssh_keys(&self) -> Result<Vec<String>, Error> {
+        self.get(&["ssh", "keys"]).await
+    }
+
+    /// Trusted controller SSH agent identities; empty when no agent runs.
+    pub async fn ssh_agent_keys(&self) -> Result<Vec<SshAgentKey>, Error> {
+        self.get(&["ssh", "agent-keys"]).await
+    }
+
+    /// The explicit, approved install of the trusted adjacent helper for
+    /// one profile. Only `approved: true` installs.
+    pub async fn provision_ssh_workspace(
+        &self,
+        project: &str,
+        profile: &str,
+        approved: bool,
+    ) -> Result<SshInstallation, Error> {
+        self.post(
+            &["ssh", "provision"],
+            &json!({"project": project, "profile_id": profile, "approved": approved}),
+        )
+        .await
+    }
+
+    /// List one remote directory over the helper session. An empty
+    /// `directory` starts at the remote home.
+    pub async fn browse_ssh_workspace(
+        &self,
+        project: &str,
+        profile: &str,
+        directory: &str,
+    ) -> Result<SshBrowseResult, Error> {
+        self.post(
+            &["ssh", "browse"],
+            &json!({"project": project, "profile_id": profile, "directory": directory}),
+        )
+        .await
+    }
+
+    /// One guarded project location transition: attach, relocate or
+    /// detach. The expected fields carry the last seen state so a stale
+    /// read is refused instead of clobbered.
+    pub async fn set_ssh_location(&self, change: &SshLocationChange<'_>) -> Result<Project, Error> {
+        self.post(&["ssh", "location"], change).await
+    }
+
+    /// GET with an encoded query string. Segment validation and the
+    /// success-status rule match `request`; only the query differs.
+    async fn get_with_query<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        query: &[(&str, &str)],
+    ) -> Result<T, Error> {
+        let mut url = self.base.clone();
+        {
+            let mut segments = url.path_segments_mut().map_err(|_| Error::Configuration)?;
+            segments.pop_if_empty().push("api");
+            for segment in path {
+                if segment.is_empty()
+                    || segment.contains(['/', '\\'])
+                    || matches!(*segment, "." | "..")
+                {
+                    return Err(Error::Configuration);
+                }
+                segments.push(segment);
+            }
+        }
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in query {
+                pairs.append_pair(name, value);
+            }
+        }
+        let response = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|_| Error::Transport)?;
+        if !response.status().is_success() {
+            return Err(Error::Http(response.status().as_u16()));
+        }
+        response
+            .json()
+            .await
+            .map_err(|_| Error::Wire("expected JSON"))
     }
 }
 

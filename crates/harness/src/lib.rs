@@ -197,6 +197,7 @@ pub mod publish_worker;
 mod recipes;
 pub mod registry_index;
 mod releases;
+pub mod remote_helper;
 #[doc(hidden)]
 pub mod repo_map;
 mod resource_guard;
@@ -221,6 +222,7 @@ mod skills_hub;
 pub mod slash_commands;
 #[doc(hidden)]
 pub mod spending;
+pub mod ssh_projects;
 pub mod state_tools;
 mod stats;
 #[doc(hidden)]

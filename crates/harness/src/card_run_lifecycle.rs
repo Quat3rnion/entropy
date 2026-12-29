@@ -9,6 +9,7 @@ mod service_proof;
 pub(crate) use service_proof::with_test_host;
 pub(crate) use service_proof::{prove_at_start, record_instance, settle_record, Host};
 pub(crate) mod split_base;
+mod ssh;
 mod state;
 
 pub(crate) use admission::{admit_request, permit};
@@ -21,6 +22,7 @@ pub(crate) use execute::{
 };
 pub use execute::{run_card, CardRunOutcome, CardRunPolicy};
 pub(crate) use handoff::handoff_publication;
+pub use ssh::SshBridge;
 pub(crate) use state::{
     close_in, confined_in, directory_in, initialize, initialize_run_record, open_in,
     project_dispatch_failure_in, project_unknown_in, record_directory_in, record_session_in,

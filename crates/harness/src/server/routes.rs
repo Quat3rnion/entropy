@@ -400,7 +400,7 @@ pub(super) use outer::{
     Compaction, Concurrency, Environment, EventMemory, Extensions, Forge, Fs, Git, Hosts,
     Interactions, Knowledge, Lsp, Mcp, Memory, Messages, ModelRoutes, Notifications, Permissions,
     Plans, Plugins, Pricing, Profiles, Projects, Providers, Queue, Recipes, Registry, Review, Runs,
-    Schedules, SessionNaming, Sessions, SkillsHub, System, Terminal, Tools,
+    Schedules, SessionNaming, Sessions, SkillsHub, Ssh, System, Terminal, Tools,
 };
 
 // The Strict-cookie auth helpers used the raw path; normal JSON routes
@@ -503,6 +503,7 @@ fn ordinary() -> impl Iterator<Item = &'static Route> {
         MESSAGING,
         inner::ROUTES,
         Hosts::ROUTES,
+        Ssh::ROUTES,
         Recipes::ROUTES,
         Profiles::ROUTES,
         EventMemory::ROUTES,

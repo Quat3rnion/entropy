@@ -29,7 +29,7 @@
     }).catch(e => { if (current) rootsError = e.message; });
     return () => { current = false; };
   });
-  const rows = $derived(projectRows().rows);
+  const rows = $derived(ui.projects ? projectRows().rows.filter(row => !row.ssh_location) : []);
   let enrollment = $state();
   // The directory that enrollment into an existing project replaces. The confirmation step names it.
   const replaces = $derived(mode === 'enroll' && which === 'existing' && target ? (rows.find(r => r.id === target)?.directory ?? '') : '');
@@ -38,7 +38,7 @@
   const needsName = $derived(mode === 'create' || mode === 'clone' || (mode === 'enroll' && which === 'new'));
   const ready = $derived(platformKnown && !ui.busy && (!needsName || name.trim())
     && (mode === 'enroll' || !requiredRole) && (mode !== 'create' || phone || folder.path)
-    && (mode !== 'clone' || (url.trim() && !urlBad)) && (mode !== 'enroll' || (dir && (which === 'new' || target))));
+    && (mode !== 'clone' || (url.trim() && !urlBad)) && (mode !== 'enroll' || (dir && (which === 'new' || rows.some(row => row.id === target)))));
   const uid = Math.random().toString(36).slice(2, 7);
   let token = $state(''), username = $state(''), credentialError = $state(''), saving = $state(false);
 
@@ -71,6 +71,7 @@
     if (ok) { name = url = dir = ''; target = ''; }
   }
   async function enroll(options) {
+    if (!ready) return;
     const ok = which === 'new'
       ? await createAndLocate(name, dir, options, project => { target = project.id; which = 'existing'; })
       : await locateProject(target, dir, rows.find(r => r.id === target)?.name, options);
@@ -99,7 +100,7 @@
       </div>
       {#if which === 'existing'}
         <Combo label="Destination project" bind:value={target} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError}
-          error={ui.projectsError && !rows.length ? ui.projectsError : ''} empty="The controller has no projects. Use New project, or create one first." placeholder="Search projects" />
+          error={ui.projectsError && !rows.length ? ui.projectsError : ''} empty={ui.projects?.length ? 'SSH projects use Project location in Control Center.' : 'The controller has no projects. Use New project, or create one first.'} placeholder="Search projects" />
         {#if replaces}<p class="hint" data-enroll-replace-hint>This project already has a directory. You must confirm before replacing it.</p>{/if}
       {/if}
     {/if}

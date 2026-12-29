@@ -80,6 +80,12 @@ elif ! git describe --always --dirty > "$PREFIX/VERSION" 2>/dev/null; then
   printf 'unknown\n' > "$PREFIX/VERSION"
 fi
 cp -a "$panel/." "$PREFIX/web/"
+# The release tarball ships the verified SSH helper tree next to the
+# controller; install it when present. A source build has no helpers.
+if [ -d "$ROOT/bin/ssh-helpers" ]; then
+  install -d "$PREFIX/bin/ssh-helpers"
+  cp -a "$ROOT/bin/ssh-helpers/." "$PREFIX/bin/ssh-helpers/"
+fi
 
 if [ "${ENTROPY_SKIP_SYSTEM:-0}" != "1" ]; then
   if command -v useradd >/dev/null 2>&1 && ! id "$USER" >/dev/null 2>&1; then

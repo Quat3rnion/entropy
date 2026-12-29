@@ -86,6 +86,18 @@ impl Cancellation {
         Self(signals, None, None)
     }
 
+    /// A detached token plus the signals that stop it, for a caller that
+    /// manages its own cancellation without a session registry (the remote
+    /// helper's job runner).
+    pub(crate) fn detached_controlled() -> (Self, Arc<crate::sessions::SessionSignals>) {
+        let signals = Arc::new(crate::sessions::SessionSignals {
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            steering: std::sync::atomic::AtomicBool::new(false),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        });
+        (Self(signals.clone(), None, None), signals)
+    }
+
     pub(crate) fn with_deadline(mut self, deadline: Option<Deadline>) -> Self {
         self.2 = deadline;
         self

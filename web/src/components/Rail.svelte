@@ -88,10 +88,11 @@
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <ul class="plain proj-list" id="rail-project-list" aria-label="Projects" bind:this={listEl} onkeydown={projectKeys}>
           {#each shownProjects as r (r.id)}
+            {@const folder = r.ssh_location?.directory ?? r.directory}
             <li><button class="proj-item" data-project={r.id} aria-current={r.id === ui.project ? 'true' : undefined} tabindex={r.id === tabStop ? 0 : -1} onclick={() => choose(r)}
-              title={`${r.id}${r.directory ? '\n' + r.directory : '\nno directory'}${r.git_url ? '\n' + remoteLabel(r.git_url) : ''}`}>
+              title={`${r.id}${folder ? '\n' + folder : '\nno directory'}${r.git_url ? '\n' + remoteLabel(r.git_url) : ''}`}>
               <span class="pi-top"><span class="pi-name">{label(r)}</span>{#if r.id === ui.project}<span class="badge pi-cur" data-tone="info"><span class="shape" aria-hidden="true"></span>Current</span>{/if}</span>
-              <span class="pi-sub truncate"><code>{shortId(r.id)}</code> <span class="mono">{r.directory ? shortPath(r.directory, 30) : plist.source === 'controller' ? 'no directory' : 'location unknown'}</span></span>
+              <span class="pi-sub truncate"><code>{shortId(r.id)}</code> <span class="mono">{r.ssh_location ? 'SSH ' : ''}{folder ? shortPath(folder, 30) : plist.source === 'controller' ? 'no directory' : 'location unknown'}</span></span>
               {#if r.git_url}<span class="pi-sub truncate">{remoteLabel(r.git_url)}</span>{/if}
             </button></li>
           {:else}<li class="hint" style="padding: var(--s-2)">No project matches "{pq}". <button class="link" onclick={() => (pq = '')}>Clear the search</button></li>{/each}

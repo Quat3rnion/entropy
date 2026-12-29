@@ -2,6 +2,10 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {gitQuery, rawSafe, shaSafe, pathSafe, isNoDirectory, enrolledDirectory, branchNameProblem, statusView, refLabel, refKind, layoutGraph, cursorExact, mergeCommits, commitView, diffKind, splitPatch, groupBranches, cardOfBranch, branchOptions, stashRef, withPositions, indexMismatch, overridePayload, dirtyRefusal, commitStat, patchPaths, DIFF_FOLD, foldDiff} from '../src/lib/git.js';
 
+test('an SSH checkout is enrolled even without a controller directory', () => {
+  assert.equal(enrolledDirectory([{id: 'p', directory: null, ssh_location: {profile_id: 'builder', directory: '/home/dev/app'}}], 'p'), '/home/dev/app');
+});
+
 test('queries are encoded and skip empty values; unsafe values are detected', () => {
   assert.equal(gitQuery({project: 'p', limit: 40, since: '', first_parent: 1, branch: 'feature/x'}), '?project=p&limit=40&first_parent=1&branch=feature/x');
   assert.equal(gitQuery({project: 'p', branch: 'feature/c++'}), '?project=p&branch=feature/c%2B%2B');

@@ -20,6 +20,7 @@ mod acp;
 mod experiments;
 #[cfg(test)]
 mod m100_tui;
+mod ssh;
 mod tui;
 
 #[derive(Parser)]
@@ -46,6 +47,111 @@ enum Cmd {
     },
     /// Show the harness version.
     Version,
+    /// List SSH connection profiles of one project.
+    SshProfiles {
+        #[arg(long)]
+        project: String,
+    },
+    /// Enroll a new SSH connection profile for a project. Identities are
+    /// selected by installed key reference or by agent fingerprint; no key
+    /// material is ever entered by hand.
+    SshProfileNew {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        alias: String,
+        #[arg(long)]
+        address: String,
+        #[arg(long)]
+        user: String,
+        #[arg(long)]
+        port: u16,
+        #[arg(long, value_delimiter = ',')]
+        key_ref: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        agent_key: Vec<String>,
+        #[arg(long)]
+        jump: Option<String>,
+    },
+    /// Scan a profile's host key and record it as a candidate.
+    SshScan {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        profile: String,
+    },
+    /// Confirm the exact scanned host key fingerprint of a profile.
+    SshConfirm {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        fingerprint: String,
+    },
+    /// Generate a dedicated controller-managed SSH key pair.
+    SshKeygen,
+    /// List installed controller SSH key references.
+    SshKeys,
+    /// List the trusted controller SSH agent identities (fingerprint and
+    /// public part only).
+    SshAgentKeys,
+    /// Install the controller SSH helper on a profile's host, explicitly
+    /// approved.
+    SshProvision {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        approved: bool,
+    },
+    /// Browse one directory of a profile's host; an empty directory means
+    /// the remote home.
+    SshBrowse {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        profile: String,
+        #[arg(long, default_value = "")]
+        directory: String,
+    },
+    /// Create one remote checkout (clone or init) under an existing remote
+    /// parent directory, explicitly approved.
+    SshCheckout {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        directory: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        approved: bool,
+    },
+    /// Attach or relocate a project's SSH checkout, guarded by the expected
+    /// current location and explicitly approved.
+    SshLocation {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        directory: String,
+        #[arg(long)]
+        expected_directory: Option<String>,
+        #[arg(long, default_value = "null")]
+        expected_ssh_location: String,
+        #[arg(long)]
+        approved: bool,
+    },
     /// List defined agents and the global orchestrator.
     Agents {
         #[arg(long)]
@@ -489,6 +595,126 @@ fn main() {
             }
         }
         Cmd::Version => println!("entropy {}", env!("CARGO_PKG_VERSION")),
+        Cmd::SshProfiles { project } => run_client(async move {
+            let value = ssh::list_profiles(&project).await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
+        Cmd::SshProfileNew {
+            project,
+            name,
+            alias,
+            address,
+            user,
+            port,
+            key_ref,
+            agent_key,
+            jump,
+        } => run_client(async move {
+            let args = ssh::NewProfileArgs {
+                project: &project,
+                name: &name,
+                alias: &alias,
+                address: &address,
+                user: &user,
+                port,
+                key_refs: &key_ref,
+                agent_key_fingerprints: &agent_key,
+                jump: jump.as_deref(),
+            };
+            let value = ssh::new_profile(&args).await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
+        Cmd::SshScan { project, profile } => run_client(async move {
+            let value = ssh::scan(&project, &profile).await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
+        Cmd::SshConfirm {
+            project,
+            profile,
+            fingerprint,
+        } => run_client(async move {
+            let value = ssh::confirm(&project, &profile, &fingerprint).await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
+        Cmd::SshKeygen => run_client(async move {
+            let value = ssh::generate_key().await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
+        Cmd::SshKeys => run_client(async move {
+            let value = ssh::list_keys().await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
+        Cmd::SshAgentKeys => run_client(async move {
+            let value = ssh::list_agent_keys().await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
+        Cmd::SshProvision {
+            project,
+            profile,
+            approved,
+        } => run_client(async move {
+            let value = ssh::provision(&project, &profile, approved).await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
+        Cmd::SshBrowse {
+            project,
+            profile,
+            directory,
+        } => run_client(async move {
+            let value = ssh::browse(&project, &profile, &directory).await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
+        Cmd::SshCheckout {
+            project,
+            profile,
+            directory,
+            action,
+            name,
+            url,
+            approved,
+        } => run_client(async move {
+            let value = ssh::checkout(
+                &project,
+                &profile,
+                &directory,
+                &action,
+                &name,
+                url.as_deref(),
+                approved,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
+        Cmd::SshLocation {
+            project,
+            profile,
+            directory,
+            expected_directory,
+            expected_ssh_location,
+            approved,
+        } => run_client(async move {
+            let value = ssh::set_location(
+                &project,
+                &profile,
+                &directory,
+                expected_directory.as_deref(),
+                &expected_ssh_location,
+                approved,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }),
         Cmd::Agents { dir } => {
             let controller = open_readonly(&dir, 1);
             let agents = controller.agents.list().unwrap_or_default();

@@ -59,29 +59,33 @@ struct Panel {
     snapshot_trusted: Rc<Cell<bool>>,
 }
 
+pub(crate) async fn session_cookie(config: &Config, cookies: &CookieManager) -> Option<String> {
+    let mut url = config.url().clone();
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(["api", "foreground", "registrations"]);
+    let jar = cookies.cookies_future(url.as_str()).await.ok()?;
+    let mut matches = jar.into_iter().filter_map(|mut c| {
+        if c.name().as_deref() != Some("entropy_session") {
+            return None;
+        }
+        Some(
+            (c.is_http_only()
+                && c.domain().as_deref() == url.host_str()
+                && c.path().as_deref() == Some("/"))
+            .then(|| c.value().map(|v| v.to_string()))
+            .flatten()
+            .filter(|v| !v.is_empty()),
+        )
+    });
+    let first = matches.next()??;
+    matches.next().is_none().then_some(first)
+}
+
 impl Panel {
     async fn cookie(&self) -> Option<String> {
-        let mut url = self.config.url().clone();
-        url.path_segments_mut()
-            .ok()?
-            .pop_if_empty()
-            .extend(["api", "foreground", "registrations"]);
-        let jar = self.cookies.cookies_future(url.as_str()).await.ok()?;
-        let mut matches = jar.into_iter().filter_map(|mut c| {
-            if c.name().as_deref() != Some("entropy_session") {
-                return None;
-            }
-            Some(
-                (c.is_http_only()
-                    && c.domain().as_deref() == url.host_str()
-                    && c.path().as_deref() == Some("/"))
-                .then(|| c.value().map(|v| v.to_string()))
-                .flatten()
-                .filter(|v| !v.is_empty()),
-            )
-        });
-        let first = matches.next()??;
-        matches.next().is_none().then_some(first)
+        session_cookie(&self.config, &self.cookies).await
     }
 
     fn label(&self, text: &str, count: Option<usize>) {

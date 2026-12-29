@@ -30,6 +30,55 @@ group! {
 }
 
 group! {
+    Ssh, |api, call, op| api.handle_ssh(op, call),
+    GetProfiles {
+        ("GET", "/api/ssh/profiles", Admin, NoBody, "200", "SshProfile[]"; signed_in; query ["project"]),
+    }
+    PostProfiles {
+        ("POST", "/api/ssh/profiles", Admin, Json("SshNewProfile"), "201", "SshProfile"; signed_in; max_body_bytes [16384]),
+    }
+    PostProfilesIdScan {
+        ("POST", "/api/ssh/profiles/{id}/scan", Admin, Json("SshScanRequest"), "200", "SshProfile"; signed_in; max_body_bytes [4096]),
+    }
+    PostProfilesIdConfirm {
+        ("POST", "/api/ssh/profiles/{id}/confirm", Admin, Json("SshConfirmRequest"), "200", "SshProfile"; signed_in; max_body_bytes [4096]),
+    }
+    PostKeysGenerate {
+        ("POST", "/api/ssh/keys/generate", Admin, NoBody, "201", "SshGeneratedKey"; signed_in; max_body_bytes [0]),
+    }
+    GetKeys {
+        ("GET", "/api/ssh/keys", Admin, NoBody, "200", "SshKeyName[]"; signed_in),
+    }
+    GetAgentKeys {
+        ("GET", "/api/ssh/agent-keys", Admin, NoBody, "200", "SshAgentKey[]"; signed_in),
+    }
+    PostProvision {
+        ("POST", "/api/ssh/provision", Admin, Json("SshProvisionRequest"), "200", "SshInstallation"; signed_in; max_body_bytes [4096]),
+    }
+    PostBrowse {
+        ("POST", "/api/ssh/browse", Admin, Json("SshBrowseRequest"), "200", "SshBrowseResult"; signed_in; max_body_bytes [16384]),
+    }
+    PostCheckout {
+        ("POST", "/api/ssh/checkout", Admin, Json("SshCheckoutRequest"), "200", "SshCheckoutResult"; signed_in; max_body_bytes [16384]),
+    }
+    PostLocation {
+        ("POST", "/api/ssh/location", Admin, Json("SshLocationRequest"), "200", "Project"; signed_in; max_body_bytes [4096]),
+    }
+    GetGitCredentials {
+        ("GET", "/api/ssh/git-credentials", Admin, NoBody, "200", "SshGitCredential[]"; signed_in; query ["project"]),
+    }
+    PostGitCredentials {
+        ("POST", "/api/ssh/git-credentials", Admin, Json("SshNewGitCredential"), "201", "SshGitCredential"; signed_in; max_body_bytes [16384]),
+    }
+    PostGitCredentialsIdApprovePush {
+        ("POST", "/api/ssh/git-credentials/{id}/approve-push", Admin, NoBody, "200", "SshGitCredential"; signed_in; max_body_bytes [0]),
+    }
+    DeleteGitCredentialsId {
+        ("DELETE", "/api/ssh/git-credentials/{id}", Admin, NoBody, "200", "SshGitCredentialRevoked"; signed_in),
+    }
+}
+
+group! {
     Hosts, |api, call, op| api.handle_hosts(op, call.body, &call.parts[2..]),
     GetHosts {
         ("GET", "/api/hosts", Viewer),

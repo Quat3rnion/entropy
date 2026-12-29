@@ -353,6 +353,7 @@ mod tests {
             name: "Test project".into(),
             created_at: chrono::Utc::now(),
             directory: None,
+            ssh_location: None,
             git_url: Some(url.into()),
             default_branch: Some("main".into()),
             instructions: Vec::new(),
@@ -457,6 +458,7 @@ mod tests {
             git_url: Some("git@codeberg.org:owner/repository.git".into()),
             default_branch: Some("main".into()),
             instructions: Vec::new(),
+            ssh_location: None,
         };
         assert!(Destination::from_project(&project).is_none());
         assert!(Pull::from_project(&project, &serde_json::json!(1)).is_err());
@@ -484,6 +486,7 @@ mod tests {
             git_url: None,
             default_branch: Some("main".into()),
             instructions: Vec::new(),
+            ssh_location: None,
         };
         repo.git_ok(&["remote", "add", "origin", "https://github.com/org/repo.git"]);
         assert_eq!(github_remote(&project).as_deref(), Some("org/repo"));

@@ -22,11 +22,13 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), BoardError> {
          CREATE INDEX IF NOT EXISTS auto_dispatch_integration_events
              ON events(card_id, seq)
              WHERE kind IN ('auto_dispatch.integration_waiting','auto_dispatch.integration_ready');
-         CREATE TRIGGER IF NOT EXISTS auto_triage_project_changed AFTER UPDATE ON projects
+         DROP TRIGGER IF EXISTS auto_triage_project_changed;
+         CREATE TRIGGER auto_triage_project_changed AFTER UPDATE ON projects
          WHEN OLD.directory IS NOT NEW.directory OR OLD.git_url IS NOT NEW.git_url
            OR OLD.default_branch IS NOT NEW.default_branch OR OLD.instructions IS NOT NEW.instructions
            OR OLD.worker_settings IS NOT NEW.worker_settings
            OR OLD.formatter_settings IS NOT NEW.formatter_settings
+           OR OLD.ssh_location IS NOT NEW.ssh_location
          BEGIN
             UPDATE auto_triage_claims SET invalidated=1 WHERE project_id=NEW.id AND result IS NULL;
          END;

@@ -57,8 +57,12 @@ mod schedules;
 mod sessions;
 mod settings;
 mod skills_hub;
+mod ssh_checkout;
+mod ssh_git_credentials;
+mod ssh_projects;
+mod ssh_workspace;
 mod system;
-mod terminals;
+pub(crate) mod terminals;
 pub(crate) mod tool_catalogue;
 mod tools;
 mod trajectories;
@@ -185,6 +189,12 @@ pub struct Api {
     terminals: terminals::Sessions,
     editor_requests: crate::editor_chat::Requests,
     provider_sign_ins: Arc<crate::provider_oauth::Attempts>,
+    /// Repository-scoped Git credential grant store, opened once on first
+    /// use with the controller's encrypted secret store (see
+    /// server/ssh_git_credentials.rs).
+    ssh_git_credentials: std::sync::OnceLock<
+        Result<crate::ssh_projects::git_credentials::GitCredentialStore, String>,
+    >,
     polled_reads: load::Gate,
     password_checks: load::Gate,
     sign_in_delay: load::Throttle,
@@ -230,6 +240,7 @@ impl Api {
             terminals: Default::default(),
             editor_requests: Default::default(),
             provider_sign_ins: Default::default(),
+            ssh_git_credentials: std::sync::OnceLock::new(),
             polled_reads: load::Gate::new(load::POLLED_READS),
             password_checks: load::Gate::new(load::PASSWORD_CHECKS),
             sign_in_delay: Default::default(),
@@ -1606,6 +1617,7 @@ impl Api {
         self.require_auth
             || self.controller.auth.required().unwrap_or(true)
             || self.controller.hosts.enrolled().unwrap_or(true)
+            || self.ssh_profiles_enrolled().unwrap_or(true)
     }
 
     /// The session and role check every route shares, streamed or not.
@@ -1817,6 +1829,13 @@ impl Api {
                     return (
                         409,
                         json!({"error":"Sign-in stays on while hosts are enrolled."}).to_string(),
+                    );
+                }
+                if !required && self.ssh_profiles_enrolled().unwrap_or(true) {
+                    return (
+                        409,
+                        json!({"error":"Sign-in stays on while SSH profiles are enrolled."})
+                            .to_string(),
                     );
                 }
                 if !required && auth.has_owner().unwrap_or(true) {

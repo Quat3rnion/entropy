@@ -27,11 +27,13 @@ pub(super) fn initialize(db: &Connection) -> Result<(), BoardError> {
          CREATE TABLE IF NOT EXISTS auto_review_project_epoch (
            project_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL
          );
-         CREATE TRIGGER IF NOT EXISTS auto_review_settings_changed AFTER UPDATE ON projects
+         DROP TRIGGER IF EXISTS auto_review_settings_changed;
+         CREATE TRIGGER auto_review_settings_changed AFTER UPDATE ON projects
          WHEN OLD.directory IS NOT NEW.directory OR OLD.git_url IS NOT NEW.git_url
            OR OLD.default_branch IS NOT NEW.default_branch OR OLD.instructions IS NOT NEW.instructions
            OR OLD.worker_settings IS NOT NEW.worker_settings
            OR OLD.formatter_settings IS NOT NEW.formatter_settings
+           OR OLD.ssh_location IS NOT NEW.ssh_location
          BEGIN
            INSERT INTO auto_review_project_epoch VALUES (NEW.id, 1)
              ON CONFLICT(project_id) DO UPDATE SET epoch=epoch+1;

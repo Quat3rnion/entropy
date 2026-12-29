@@ -11,11 +11,13 @@
   import {ui, projectLabel, projectRows, goTo} from '../lib/store.svelte.js';
   import {api} from '../lib/api.js';
   import {gitQuery, statusView, isNoDirectory, isNotRepo, enrolledDirectory, NO_DIRECTORY} from '../lib/git.js';
-  let status = $state(null), err = $state(''), tab = $state('timeline'), forProject = '', token = 0, reload = $state(0);
+  let status = $state(null), err = $state(''), tab = $state('timeline'), token = 0, reload = $state(0);
   const st = $derived(statusView(status));
   import {pageSummary} from '../lib/pageSummary.svelte.js';
   pageSummary('git', () => st.known ? {tab, branch: st.branch, head: st.head, sync: st.sync, uncommitted: st.dirty} : {});
   const dir = $derived(enrolledDirectory(projectRows().rows, ui.project));
+  const ssh = $derived(ui.projects?.find(p => p.id === ui.project)?.ssh_location);
+  const checkout = $derived(JSON.stringify([ui.project, ssh?.profile_id, dir]));
   const noDir = $derived(isNoDirectory(err)), notRepo = $derived(isNotRepo(err));
   const tabs = [{id: 'timeline', label: 'Timeline'}, {id: 'branches', label: 'Branches'}, {id: 'stashes', label: 'Stashes'}];
   export async function refresh(force = false) {
@@ -29,22 +31,26 @@
   const changed = () => refresh();
   const reloadAll = async () => { reload++; await refresh(true); };
   // Read again when the project changes, or when its loaded record gains or loses a directory.
-  let forDir;
-  $effect(() => { const p = ui.project, d = dir; if (p && (p !== forProject || d !== forDir)) { forProject = p; forDir = d; status = null; err = ''; untrack(() => refresh()); } });
+  $effect(() => {
+    void checkout;
+    status = null; err = '';
+    untrack(() => refresh());
+  });
 </script>
 
 {#if !ui.project}
   <NoProject text="Git uses the checkout of one project." />
 {:else}
 <div class="stack" data-git>
-  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Git</h2><InfoNote topic="the Git view" data-view-note>The checkout of {projectLabel(ui.project)}. The controller runs git on its host. Deleting a branch refuses unmerged work, and removing a card worktree refuses uncommitted files. Dropping a stash discards it, so Drop asks you to confirm first.</InfoNote></div>
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Git</h2><InfoNote topic="the Git view" data-view-note>The checkout of {projectLabel(ui.project)}. Git runs on the {ssh ? 'remote SSH host' : 'controller host'}. Deleting a branch refuses unmerged work, and removing a card worktree refuses uncommitted files. Dropping a stash discards it, so Drop asks you to confirm first.</InfoNote></div>
 
   <section class="panel" aria-labelledby="gs-h" data-git-status>
     <header><h2 id="gs-h">Working copy</h2><button class="btn small" onclick={reloadAll} data-git-refresh>Refresh</button></header>
     <div class="body">
-      {#if err && noDir}
+      {#if ssh}<p class="hint wrap-any">Remote SSH checkout <code>{dir}</code></p>{/if}
+      {#if err && noDir && !ssh}
         <div class="empty left" data-git-nodir><h3>No project directory</h3>
-          <p>Git needs the project's checkout on the controller host. Open <b>Control Center, Project location</b> and import the checkout.</p>
+          <p>Git needs a checkout. Open <b>Control Center, Project location</b> to import a local directory or choose an SSH checkout.</p>
           <div class="cluster"><button class="btn small primary" onclick={() => goTo('settings:location')} data-git-goto-location>Open Project location</button></div>
           <p class="hint xs" data-git-error>{err.startsWith('the project list') ? 'The project list from the controller has no directory for this project, so git was not asked.' : 'The controller said this project has no directory.'}</p>
           <div class="cluster"><button class="btn small" onclick={reloadAll} data-git-recheck>Ask the controller again</button></div></div>
@@ -64,7 +70,7 @@
   {#if !err && st.known}
     <div class="toolbar"><Tabs {tabs} bind:value={tab} label="Git views" idPrefix="git" /></div>
     <div id="git-panel" role="tabpanel" aria-labelledby="git-{tab}">
-      {#key `${ui.project}|${reload}`}
+      {#key `${checkout}|${reload}`}
         {#if tab === 'timeline'}<GitTimeline project={ui.project} />
         {:else if tab === 'branches'}<GitBranches project={ui.project} status={st} onchanged={changed} />
         {:else}<GitStashes project={ui.project} status={st} onchanged={changed} />{/if}

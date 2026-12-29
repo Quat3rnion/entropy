@@ -1473,9 +1473,10 @@ impl Controller {
                     let accepted = self.board.ready_scheduled_card(&card.id).and_then(|_| {
                         self.active_profile(&card.project_id, &card.owner_profile)?;
                         let project = self.board.project(&card.project_id)?;
-                        if !self
-                            .workspace_root(&project)?
-                            .is_some_and(|path| path.is_dir())
+                        if project.ssh_location.is_none()
+                            && !self
+                                .workspace_root(&project)?
+                                .is_some_and(|path| path.is_dir())
                         {
                             return Err(AdmissionRefusal::permanent(
                                 "the project has no enrolled directory",

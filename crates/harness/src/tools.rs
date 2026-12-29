@@ -159,6 +159,11 @@ pub struct ToolServices<'a> {
     pub docs: Option<Arc<crate::docs_cache::DocsStore>>,
     /// Stored secrets, used only to mask credentials in doc text.
     pub secrets: Option<Arc<SecretStore>>,
+    /// The remote tool bridge for a card run whose project lives on an SSH
+    /// remote (see card_run_lifecycle/ssh.rs). When present, workspace tools
+    /// execute on the remote host through the helper protocol; there is no
+    /// local fallback. `None` for every local run.
+    pub remote: Option<Arc<crate::card_run_lifecycle::SshBridge>>,
 }
 
 pub struct ToolContext<'a> {
@@ -4416,6 +4421,14 @@ impl ToolRegistry {
         policy::check_assignment(run, name, args, builtin.may_write_workspace(args), false)?;
         if builtin == Builtin::ResourceRun {
             policy::check_assignment(run, "managed_shell", args, true, false)?;
+        }
+        // An SSH card run executes its workspace tools on the remote host
+        // through the helper protocol; there is no local fallback (see
+        // card_run_lifecycle/ssh.rs). Every other tool stays controller-side.
+        if let Some(remote) = ctx.services.remote.as_ref() {
+            if remote.handles(name) {
+                return remote.call(name, args);
+            }
         }
         if let Builtin::BoardWrite(tool) = builtin {
             return crate::board_tools::call(tool, args, ctx, run, call_id);

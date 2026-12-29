@@ -3,6 +3,16 @@ import test from 'node:test';
 import {sshUrlProblem, directoryProblem, shortPath, shortMiddle, remoteLabel, locationOf, newProjectFolder, projectSetupError} from '../src/lib/format.js';
 import {projectList} from '../src/lib/prefs.js';
 
+test('SSH locations survive the project list without becoming controller-local paths', () => {
+  const ssh_location = {profile_id: 'host-b', directory: '/home/dev/app'};
+  const [row] = projectList([{id: 'p', name: 'Remote', directory: null, ssh_location}], []).rows;
+  assert.equal(row.directory, null);
+  assert.deepEqual(row.ssh_location, ssh_location);
+  assert.equal(locationOf(row).directory, '/home/dev/app');
+  assert.equal(locationOf(row).enrolled, true);
+  assert.match(projectOptions([row])[0].sub, /SSH.*\/home\/dev\/app/);
+});
+
 test('New previews exactly one child of a writable project root', () => {
   const root = {path: '/projects', can_create: true};
   assert.equal(newProjectFolder(root, '  My project ').path, '/projects/My project');

@@ -904,6 +904,7 @@ mod tests {
             name: "merged".into(),
             created_at: chrono::Utc::now(),
             directory: repo.root.to_str().map(str::to_owned),
+            ssh_location: None,
             git_url: Some("ssh://git@git.space.home:2222/group/app.git".into()),
             default_branch: Some("main".into()),
             instructions: Vec::new(),

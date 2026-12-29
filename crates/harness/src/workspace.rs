@@ -160,6 +160,73 @@ impl Workspace {
         self.record_edit(card_id, path, owner, after, expected, None)
     }
 
+    /// Record an attributed edit whose new content was already applied on a
+    /// remote host (an SSH workspace), so there is no local file to write and
+    /// no local base to read. The caller supplies the base revision captured
+    /// from the remote read; the claim and delta are recorded in memory so a
+    /// handoff can still replay the change into a clean checkout. Sequential
+    /// edits by the same owner move the claim base to the new content, exactly
+    /// as [`Workspace::rebase`] does locally.
+    pub(crate) fn record_remote(
+        &self,
+        card_id: &str,
+        path: &str,
+        owner: &str,
+        after: &str,
+        base_revision: &Revision,
+    ) -> Result<Delta, AttributionError> {
+        // First touch wins: an unclaimed path is claimed with the supplied
+        // base, so a remote card can edit a file it never touched locally.
+        if self.claim_state(path)?.is_none() {
+            self.store.insert(&FileClaim {
+                path: path.to_string(),
+                owner: owner.to_string(),
+                generation: 0,
+                base_revision: base_revision.clone(),
+            })?;
+        }
+        let claim = self
+            .claim_state(path)?
+            .ok_or_else(|| ClaimError::NotFound(path.to_string()))?;
+        if claim.owner != owner {
+            return Err(AttributionError::Ambiguous {
+                path: path.to_string(),
+                reason: format!("claim owner is {} but edit came from {owner}", claim.owner),
+            });
+        }
+        let result_revision = crate::types::revision_of(after.as_bytes());
+        let delta = Delta {
+            card_id: card_id.to_string(),
+            path: path.to_string(),
+            owner: owner.to_string(),
+            claim_generation: claim.generation,
+            base_revision: base_revision.clone(),
+            result_revision: result_revision.clone(),
+            after: after.to_string(),
+            recorded_at: chrono::Utc::now(),
+        };
+        {
+            let mut log = self
+                .log
+                .lock()
+                .map_err(|e| AttributionError::Claim(ClaimError::Io(format!("log lock: {e}"))))?;
+            log.push_remote(delta.clone());
+        }
+        // A same-owner follow-up edit must not be refused as stale: advance the
+        // claim base to the content this card just produced remotely.
+        self.store.cas(
+            path,
+            claim.generation,
+            FileClaim {
+                path: path.to_string(),
+                owner: owner.to_string(),
+                generation: claim.generation,
+                base_revision: result_revision,
+            },
+        )?;
+        Ok(delta)
+    }
+
     /// Include formatting in the delta for a workspace command that has
     /// already written its output. Check both snapshots before replacing it.
     pub(crate) fn record_worker_edit(

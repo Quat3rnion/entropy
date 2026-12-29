@@ -427,7 +427,7 @@ export function remoteLabel(url) {
 
 // The state of a project's location, from the API record only.
 export function locationOf(p) {
-  const directory = p?.directory ?? null, remote = p?.git_url ?? null, branch = p?.default_branch ?? null;
+  const directory = p?.ssh_location?.directory ?? p?.directory ?? null, remote = p?.git_url ?? null, branch = p?.default_branch ?? null;
   return {directory, remote, branch, enrolled: !!directory, cloned: !!remote};
 }
 
@@ -442,7 +442,10 @@ export function filterOptions(options, query) {
   });
 }
 
-export const projectOptions = rows => (rows ?? []).map(p => ({value: p.id, label: p.name || shortId(p.id), sub: `${shortId(p.id)}${p.directory ? ' | ' + shortPath(p.directory, 34) : ' | no directory'}`, keywords: `${p.directory ?? ''} ${p.git_url ?? ''}`}));
+export const projectOptions = rows => (rows ?? []).map(p => {
+  const {directory} = locationOf(p);
+  return {value: p.id, label: p.name || shortId(p.id), sub: `${shortId(p.id)} | ${p.ssh_location ? 'SSH ' : ''}${directory ? shortPath(directory, 34) : 'no directory'}`, keywords: `${directory ?? ''} ${p.git_url ?? ''}`};
+});
 export const cardOptions = cards => (cards ?? []).map(c => ({value: c.id, label: c.title, sub: `${shortId(c.id)} | ${c.status}`, keywords: c.status}));
 export const sessionLabel = s => s.title || s.goal || s.agent || shortId(s.id);
 export const sessionOptions = list => (list ?? []).map(s => ({value: s.id, label: sessionLabel(s), sub: `${s.agent} | ${s.status} | ${shortId(s.id)}`, keywords: `${s.goal ?? ''} ${s.agent} ${s.status}`}));
@@ -691,7 +694,7 @@ export const maskedCount = text => (String(text ?? '').match(/\[redacted[^\]]*\]
 export function filterProjects(rows, query) {
   const words = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return rows ?? [];
-  return (rows ?? []).filter(r => { const hay = [r.name, r.id, shortId(r.id), r.directory, r.git_url].filter(Boolean).join('\n').toLowerCase(); return words.every(w => hay.includes(w)); });
+  return (rows ?? []).filter(r => { const hay = [r.name, r.id, shortId(r.id), locationOf(r).directory, r.git_url].filter(Boolean).join('\n').toLowerCase(); return words.every(w => hay.includes(w)); });
 }
 
 // Whether a worker reports on a running card (M7.25). `live`: an open run exists for the card. `orphan`: no open run, so nothing

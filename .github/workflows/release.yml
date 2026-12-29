@@ -83,9 +83,39 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-yaml
           bash scripts/check-github-workflows.sh
 
-  linux:
+  linux-helper-arm64:
     if: github.event_name == 'push'
     needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build the aarch64 SSH helper
+        run: bash scripts/release-ssh-helper.sh aarch64 out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ssh-helper-aarch64
+          path: out/bin/ssh-helpers/aarch64
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  linux:
+    if: github.event_name == 'push'
+    needs: [prepare, linux-helper-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -116,9 +146,19 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ssh-helper-aarch64
+          path: helper-aarch64
+      - name: Stage the SSH helpers for both architectures
+        run: |
+          bash scripts/release-ssh-helper.sh x86_64 helper-tree
+          install -d helper-tree/bin/ssh-helpers
+          cp -a helper-aarch64 helper-tree/bin/ssh-helpers/aarch64
       - name: Build the tarball and AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
+          ENTROPY_SSH_HELPERS: ${{ github.workspace }}/helper-tree
         run: |
           export ENTROPY_TAURI_CLI="$PWD/tools/ci/node_modules/@tauri-apps/cli/tauri.js"
           bash scripts/release-tarball.sh out

@@ -99,6 +99,35 @@ impl Api {
                 if !(1..=1000).contains(&input.cols) || !(1..=1000).contains(&input.rows) {
                     return bad("cols and rows must be between 1 and 1000.");
                 }
+                if let Ok(Some(location)) = self.ssh_location(&input.project) {
+                    // A remote shell is guarded by a real signed-in Admin or
+                    // Owner session; the loopback proof never stands in.
+                    if let Err(refusal) = self.require_ssh_admin(call) {
+                        return refusal;
+                    }
+                    let project = input.project.clone();
+                    let outcome = self.with_ssh_root(&project, |client, root| {
+                        let session = client.open_terminal(root, input.cols, input.rows)?;
+                        if let Err(message) = self.terminals.bind_remote(
+                            &session,
+                            &owner,
+                            &project,
+                            &location.profile_id,
+                            &location.directory,
+                        ) {
+                            client.close_terminal(&session)?;
+                            return Err(crate::remote_helper::HelperError::new(
+                                "overloaded",
+                                message,
+                            ));
+                        }
+                        Ok(session)
+                    });
+                    return match outcome {
+                        Ok(session) => ok(json!({"session": session})),
+                        Err((status, body)) => (status, body),
+                    };
+                }
                 let root = match self.enrolled_root(&input.project) {
                     Ok(Some(root)) => root,
                     Ok(None) => return not_found("project has no enrolled directory"),
@@ -114,6 +143,48 @@ impl Api {
                     Ok(input) => input,
                     Err(_) => return bad("Supply a project and session."),
                 };
+                if let Ok(Some(location)) = self.ssh_location(&input.project) {
+                    if let Err(refusal) = self.require_ssh_admin(call) {
+                        return refusal;
+                    }
+                    if let Err(fault) = self.terminals.remote_check(
+                        &input.session,
+                        &owner,
+                        &input.project,
+                        &location.profile_id,
+                        &location.directory,
+                    ) {
+                        return refusal(fault);
+                    }
+                    let project = input.project.clone();
+                    let session = input.session.clone();
+                    let poll_session = session.clone();
+                    return match self.with_ssh_root(&project, move |client, _root| {
+                        let poll = client.poll_terminal(&poll_session)?;
+                        if poll.exited {
+                            // The browser stops polling after this reply. Release
+                            // the helper slot now, without losing the final bytes.
+                            let _ = client.close_terminal(&poll_session);
+                        }
+                        Ok(poll)
+                    }) {
+                        Ok(poll) => {
+                            let response = ok(json!({
+                                "output": base64::engine::general_purpose::STANDARD.encode(poll.output),
+                                "exited": poll.exited,
+                            }));
+                            if poll.exited {
+                                // The final output travelled with this reply;
+                                // an exited session is retired with its
+                                // binding so a stale handle is never driven
+                                // again.
+                                self.terminals.unbind_remote(&session);
+                            }
+                            response
+                        }
+                        Err((status, body)) => (status, body),
+                    };
+                }
                 self.terminals
                     .poll(&owner, &input.project, &input.session)
                     .map(|(output, exited)| {
@@ -133,6 +204,31 @@ impl Api {
                     Ok(bytes) => bytes,
                     Err(_) => return bad("data must be base64."),
                 };
+                if let Ok(Some(location)) = self.ssh_location(&input.project) {
+                    if let Err(refusal) = self.require_ssh_admin(call) {
+                        return refusal;
+                    }
+                    if let Err(fault) = self.terminals.remote_check(
+                        &input.session,
+                        &owner,
+                        &input.project,
+                        &location.profile_id,
+                        &location.directory,
+                    ) {
+                        return refusal(fault);
+                    }
+                    let project = input.project.clone();
+                    let session = input.session.clone();
+                    // Input is a write: a transport failure is never replayed
+                    // automatically, the caller retries the same session or
+                    // reconnects explicitly.
+                    return match self.with_ssh_root(&project, move |client, _root| {
+                        client.input_terminal(&session, &bytes)
+                    }) {
+                        Ok(()) => ok(json!({})),
+                        Err((status, body)) => (status, body),
+                    };
+                }
                 self.terminals
                     .input(&owner, &input.project, &input.session, &bytes)
                     .map(|()| ok(json!({})))
@@ -145,6 +241,28 @@ impl Api {
                 };
                 if !(1..=1000).contains(&input.cols) || !(1..=1000).contains(&input.rows) {
                     return bad("cols and rows must be between 1 and 1000.");
+                }
+                if let Ok(Some(location)) = self.ssh_location(&input.project) {
+                    if let Err(refusal) = self.require_ssh_admin(call) {
+                        return refusal;
+                    }
+                    if let Err(fault) = self.terminals.remote_check(
+                        &input.session,
+                        &owner,
+                        &input.project,
+                        &location.profile_id,
+                        &location.directory,
+                    ) {
+                        return refusal(fault);
+                    }
+                    let project = input.project.clone();
+                    let session = input.session.clone();
+                    return match self.with_ssh_root(&project, move |client, _root| {
+                        client.resize_terminal(&session, input.cols, input.rows)
+                    }) {
+                        Ok(()) => ok(json!({})),
+                        Err((status, body)) => (status, body),
+                    };
                 }
                 self.terminals
                     .resize(
@@ -162,6 +280,34 @@ impl Api {
                     Ok(input) => input,
                     Err(_) => return bad("Supply a project and session."),
                 };
+                if let Ok(Some(location)) = self.ssh_location(&input.project) {
+                    if let Err(refusal) = self.require_ssh_admin(call) {
+                        return refusal;
+                    }
+                    if let Err(fault) = self.terminals.remote_check(
+                        &input.session,
+                        &owner,
+                        &input.project,
+                        &location.profile_id,
+                        &location.directory,
+                    ) {
+                        return refusal(fault);
+                    }
+                    let project = input.project.clone();
+                    let session = input.session.clone();
+                    let close_session = session.clone();
+                    let outcome = self.with_ssh_root(&project, move |client, _root| {
+                        client.close_terminal(&close_session)
+                    });
+                    // The binding ends with the close attempt: a closed or
+                    // gone session is no longer drivable, and a live but
+                    // untracked remote session retires with the helper.
+                    self.terminals.unbind_remote(&session);
+                    return match outcome {
+                        Ok(()) => ok(json!({})),
+                        Err((status, body)) => (status, body),
+                    };
+                }
                 self.terminals
                     .close(&owner, &input.project, &input.session)
                     .map(|()| ok(json!({})))
@@ -197,6 +343,28 @@ pub(crate) struct Sessions {
 #[derive(Default)]
 struct Store {
     sessions: HashMap<String, Entry>,
+    /// Remote terminal bindings: the helper's opaque session handle to the
+    /// controller-side owner it belongs to.
+    remote: HashMap<String, RemoteEntry>,
+}
+
+/// One remote terminal binding. The helper binds its own sessions to the
+/// first caller token of its process, which every controller caller sharing
+/// that helper would inherit, so the controller keeps this map: a handle is
+/// drivable only by the controller caller that opened it, for the project
+/// and the checkout location it was opened under. The helper handle alone
+/// never authorizes anything.
+#[derive(Clone)]
+struct RemoteEntry {
+    /// The hashed identity of the controller caller that opened the session.
+    owner: String,
+    project: String,
+    /// The project's SSH location the session runs under: the profile and
+    /// the remote checkout directory at open time. A relocated or detached
+    /// location retires the binding instead of driving a stale checkout.
+    profile: String,
+    directory: String,
+    last: Instant,
 }
 
 #[cfg(unix)]
@@ -297,6 +465,75 @@ impl Sessions {
     #[cfg(not(unix))]
     pub(crate) fn close(&self, _owner: &str, _project: &str, _id: &str) -> Result<(), Fault> {
         Err(Fault::NotFound)
+    }
+
+    /// Binds a remote terminal handle to the controller caller that opened
+    /// it and to the project's SSH location the session runs under. The caps
+    /// mirror the local store: per owner and in total.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_remote(
+        &self,
+        handle: &str,
+        owner: &str,
+        project: &str,
+        profile: &str,
+        directory: &str,
+    ) -> Result<(), String> {
+        self.with_store(|store| {
+            store.reap();
+            let owned = store
+                .remote
+                .values()
+                .filter(|entry| entry.owner == owner)
+                .count();
+            if owned >= MAX_PER_OWNER || store.remote.len() >= MAX_TOTAL {
+                return Err("too many interactive terminals".into());
+            }
+            store.remote.insert(
+                handle.into(),
+                RemoteEntry {
+                    owner: owner.into(),
+                    project: project.into(),
+                    profile: profile.into(),
+                    directory: directory.into(),
+                    last: Instant::now(),
+                },
+            );
+            Ok(())
+        })
+    }
+
+    /// Refuses a remote drive from anyone but the caller that opened the
+    /// handle, and from any request whose project no longer resolves to the
+    /// checkout location the session was opened under: a relocated or
+    /// detached location retires the binding as stale.
+    pub(crate) fn remote_check(
+        &self,
+        handle: &str,
+        owner: &str,
+        project: &str,
+        profile: &str,
+        directory: &str,
+    ) -> Result<(), Fault> {
+        self.with_store(|store| {
+            store.reap();
+            let entry = store.remote.get_mut(handle).ok_or(Fault::NotFound)?;
+            if entry.owner != owner || entry.project != project {
+                return Err(Fault::Forbidden);
+            }
+            if entry.profile != profile || entry.directory != directory {
+                return Err(Fault::NotFound);
+            }
+            entry.last = Instant::now();
+            Ok(())
+        })
+    }
+
+    /// Drops a remote binding once its session is closed.
+    pub(crate) fn unbind_remote(&self, handle: &str) {
+        self.with_store(|store| {
+            store.remote.remove(handle);
+        });
     }
 }
 
@@ -458,7 +695,8 @@ impl Store {
 
     /// Retires idle sessions and sessions whose shell exited longer than the
     /// grace period ago. Dropping an entry closes both PTY ends and signals
-    /// the child unless it was already reaped.
+    /// the child unless it was already reaped. Remote bindings retire on the
+    /// same idle window; the helper retires the remote side itself.
     fn reap_with(&mut self, idle_ttl: std::time::Duration, exit_grace: std::time::Duration) {
         let now = Instant::now();
         let expired: Vec<String> = self
@@ -479,6 +717,8 @@ impl Store {
         for id in expired {
             self.sessions.remove(&id);
         }
+        self.remote
+            .retain(|_, entry| now.duration_since(entry.last) <= idle_ttl);
     }
 }
 
@@ -786,5 +1026,98 @@ mod tests {
             env.iter().any(|(name, _)| name == "TERM"),
             "the shell got no TERM"
         );
+    }
+
+    #[test]
+    fn remote_bindings_refuse_every_caller_but_the_opener() {
+        let sessions = Sessions::default();
+        sessions
+            .bind_remote("handle-1", "owner-a", "proj", "prof-1", "/srv/a")
+            .unwrap();
+        assert!(sessions
+            .remote_check("handle-1", "owner-a", "proj", "prof-1", "/srv/a")
+            .is_ok());
+        assert!(matches!(
+            sessions.remote_check("handle-1", "owner-b", "proj", "prof-1", "/srv/a"),
+            Err(Fault::Forbidden)
+        ));
+        assert!(matches!(
+            sessions.remote_check("handle-1", "owner-a", "other", "prof-1", "/srv/a"),
+            Err(Fault::Forbidden)
+        ));
+        assert!(matches!(
+            sessions.remote_check("missing", "owner-a", "proj", "prof-1", "/srv/a"),
+            Err(Fault::NotFound)
+        ));
+        sessions.unbind_remote("handle-1");
+        assert!(matches!(
+            sessions.remote_check("handle-1", "owner-a", "proj", "prof-1", "/srv/a"),
+            Err(Fault::NotFound)
+        ));
+    }
+
+    #[test]
+    fn a_relocated_checkout_retires_the_binding_as_stale() {
+        let sessions = Sessions::default();
+        sessions
+            .bind_remote("handle-1", "owner-a", "proj", "prof-1", "/srv/a")
+            .unwrap();
+        // The same caller and project, but a different profile or directory:
+        // the session no longer runs under the current checkout location.
+        assert!(matches!(
+            sessions.remote_check("handle-1", "owner-a", "proj", "prof-2", "/srv/a"),
+            Err(Fault::NotFound)
+        ));
+        assert!(matches!(
+            sessions.remote_check("handle-1", "owner-a", "proj", "prof-1", "/srv/b"),
+            Err(Fault::NotFound)
+        ));
+        // The untouched binding still checks out for the opener.
+        assert!(sessions
+            .remote_check("handle-1", "owner-a", "proj", "prof-1", "/srv/a")
+            .is_ok());
+    }
+
+    #[test]
+    fn remote_bindings_cap_each_owner_and_the_total() {
+        let sessions = Sessions::default();
+        for index in 0..MAX_PER_OWNER {
+            sessions
+                .bind_remote(&format!("h{index}"), "owner-a", "proj", "prof", "/srv/a")
+                .unwrap();
+        }
+        assert!(
+            sessions
+                .bind_remote(
+                    &format!("h{MAX_PER_OWNER}"),
+                    "owner-a",
+                    "proj",
+                    "prof",
+                    "/srv/a"
+                )
+                .is_err(),
+            "the per-owner cap must hold for remote bindings too"
+        );
+        // A different owner still fits under its own cap.
+        sessions
+            .bind_remote("other-owner", "owner-b", "proj", "prof", "/srv/a")
+            .unwrap();
+    }
+
+    #[test]
+    fn stale_remote_bindings_are_reaped_like_idle_local_ones() {
+        let sessions = Sessions::default();
+        sessions
+            .bind_remote("handle-1", "owner-a", "proj", "prof-1", "/srv/a")
+            .unwrap();
+        sessions.with_store(|store| {
+            store.remote.get_mut("handle-1").unwrap().last =
+                Instant::now() - IDLE_TTL - std::time::Duration::from_secs(1);
+            store.reap();
+        });
+        assert!(matches!(
+            sessions.remote_check("handle-1", "owner-a", "proj", "prof-1", "/srv/a"),
+            Err(Fault::NotFound)
+        ));
     }
 }

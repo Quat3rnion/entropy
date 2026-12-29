@@ -1,5 +1,7 @@
 // Opt in with SUITES=checkout. Never edit a developer checkout or start a shell on a remote controller.
 const {suite, assert, BASE} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const {json} = require('./_shared.cjs');
 const button = (t, name) => t.page.getByRole('button', {name, exact: true});
 const entry = (t, path) => t.page.locator(`[data-path="${path}"]`);
 const both = {viewports: ['desktop', 'mobile'], needs: ['directory']};
@@ -19,6 +21,65 @@ function fileRequest(t, path, op, extra = {}) {
 }
 
 module.exports = suite('checkout', [
+  {...both, name: 'SSH checkout uses remote Files and reconnects only the original terminal without replay', allowResourceErrors: true, fn: async t => {
+    const fake = controller(t.page, 'checkout'), project = t.data.projectId, directory = '/home/dev/checkout', session = 'original';
+    const page = t.page, inputs = [];
+    let opens = 0, offline = false, closes = 0;
+    await page.clock.install();
+    await fake.json('GET /api/projects', t.data.projects.map(p => ({...p, directory: null, ssh_location: {profile_id: 'remote', directory}})));
+    await fake.route('GET /api/fs/project', r => {
+      assert.equal(new URL(r.request().url()).searchParams.get('project'), project);
+      return json(r, [{name: 'remote.md', path: 'remote.md', kind: 'file', size: 10}]);
+    });
+    await fake.json('GET /api/fs/read', {text: 'SSH preview', truncated: false});
+    await fake.json('POST /api/fs/access', {edit: true, terminal: true});
+    await fake.route('POST /api/terminal/open', r => {
+      assert.equal(r.request().postDataJSON().project, project); opens++;
+      return json(r, {session});
+    });
+    await fake.route('POST /api/terminal/input', r => {
+      const body = r.request().postDataJSON();
+      assert.equal(body.session, session);
+      inputs.push(Buffer.from(body.data, 'base64').toString());
+      if (inputs.length === 1) return json(r, {error: 'lost the reply'}, 503);
+      return json(r, {});
+    });
+    await fake.route('POST /api/terminal/poll', r => {
+      assert.deepEqual(r.request().postDataJSON(), {project, session});
+      return offline ? json(r, {error: 'offline'}, 503) : json(r, {output: '', exited: false});
+    });
+    await fake.json('POST /api/terminal/resize', {});
+    await fake.route('POST /api/terminal/close', r => { closes++; return json(r, {}); });
+    await t.open({view: 'files'});
+    const tree = page.locator('[aria-labelledby=ft-h]');
+    await tree.waitFor({timeout: 4000});
+    assert.match(await tree.innerText(), /SSH.*\/home\/dev\/checkout/);
+    await entry(t, 'remote.md').press('Enter');
+    await page.getByText('SSH preview', {exact: false}).waitFor();
+    await t.shot(`ssh-files-${t.vpName}.png`);
+    await t.go('terminal');
+    const shell = page.locator('[aria-labelledby=terminal-h]');
+    assert.match(await shell.innerText(), /remote SSH account/);
+    assert.ok((await shell.innerText()).includes(directory));
+    assert.equal(opens, 0);
+    await button(t, 'Open terminal').press('Enter');
+    await shell.getByText('Connected', {exact: true}).waitFor();
+    const input = page.locator('.xterm-helper-textarea');
+    await input.press('a');
+    await shell.getByText('Reconnecting', {exact: true}).waitFor({timeout: 4000});
+    await input.press('b');
+    await t.shot(`ssh-reconnect-${t.vpName}.png`);
+    await shell.getByText('Connected', {exact: true}).waitFor({timeout: 5000});
+    const sent = page.waitForResponse(r => r.url().endsWith('/terminal/input') && r.ok());
+    await input.press('c'); await sent;
+    assert.deepEqual(inputs, ['a', 'c']);
+    offline = true;
+    await shell.getByText('Reconnecting', {exact: true}).waitFor();
+    await page.clock.fastForward(120001);
+    await shell.getByText('Closed', {exact: true}).waitFor({timeout: 4000});
+    assert.equal(opens, 1); assert.equal(closes, 1);
+    await noOverflow(t);
+  }},
   {...both, name: 'Files masks secrets and Terminal waits for an explicit open', fn: async t => {
     await t.open({view: 'files'});
     await entry(t, 'settings.conf').click();

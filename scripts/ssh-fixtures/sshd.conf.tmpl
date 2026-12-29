@@ -1,0 +1,17 @@
+# Rendered by test-ssh-projects-fixture.sh. Placeholders: @PORT@ @HOSTKEY@ @ROOT@
+Port @PORT@
+ListenAddress 127.0.0.1
+HostKey @HOSTKEY@
+PidFile @ROOT@/run/sshd-@NAME@.pid
+AuthorizedKeysFile @ROOT@/home/.ssh/authorized_keys
+UsePAM no
+PermitRootLogin yes
+AllowUsers tester
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+StrictModes no
+LogLevel INFO
+X11Forwarding no
+AllowTcpForwarding yes
+AllowAgentForwarding no

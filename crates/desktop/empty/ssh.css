@@ -1,0 +1,13 @@
+section, form, label {
+  display: grid;
+  gap: .5rem;
+  min-width: 0;
+}
+main, button, code { overflow-wrap: anywhere; }
+h2, p { font-size: 1rem; margin: 0; }
+button { text-align: left; min-height: 2.5rem; }
+button:enabled:hover { border-color: var(--focus); }
+button:enabled:active { outline: 1px solid var(--focus); }
+code { user-select: all; padding-block: .5rem; }
+input { font-weight: normal; }
+[hidden], #project:empty { display: none; }

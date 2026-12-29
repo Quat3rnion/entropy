@@ -7,9 +7,9 @@
   import {inputChunks, outputBytes} from '../lib/checkout.js';
   import {registerDraft} from '../lib/unsaved.js';
 
-  let {project, directory} = $props();
-  let host, closeButton = $state(), active, terminal, observer, timer;
-  let state = $state('Closed'), error = $state(''), notice = $state(''), size = $state('');
+  let {project, directory, remote = false} = $props();
+  let host, closeButton = $state(), active, terminal, observer, timer, expiry;
+  let state = $state('Closed'), error = $state(''), notice = $state(''), size = $state(''), resumed = $state(false);
   const connected = $derived(state === 'Connected');
   const reconnecting = $derived(state === 'Reconnecting');
   const live = $derived(connected || reconnecting);
@@ -24,7 +24,7 @@
   const dimensions = () => ({cols: terminal.cols, rows: terminal.rows});
 
   function dispose() {
-    clearTimeout(timer);
+    clearTimeout(timer); clearTimeout(expiry); expiry = null;
     observer?.disconnect();
     terminal?.dispose();
     terminal = null; size = '';
@@ -35,7 +35,7 @@
   async function close(reason = '') {
     const previous = active;
     active = null; dispose();
-    error = reason; notice = '';
+    error = reason; notice = ''; resumed = false;
     state = 'Closing';
     if (previous?.session) {
       try { await release(previous); }
@@ -51,14 +51,17 @@
   // Keep the last screen. There is no session to close.
   function end(run, reason) {
     if (active !== run) return;
-    clearTimeout(timer);
+    clearTimeout(timer); clearTimeout(expiry); expiry = null;
     active = null; error = reason; state = 'Exited';
     terminal.options.disableStdin = true;
   }
   function reconnect(run) {
     if (active !== run) return;
-    state = 'Reconnecting';
+    state = 'Reconnecting'; resumed = false;
     terminal.options.disableStdin = true;
+    if (remote) expiry ??= setTimeout(() => {
+      if (active === run) close('The SSH terminal did not reconnect within two minutes. Input was not replayed.');
+    }, 120000);
   }
 
   let polling, failures = 0, lostOutput = false;
@@ -72,9 +75,9 @@
       if (active !== run) return;
       if (output) { terminal.write(outputBytes(output)); delay = 10; }
       if (exited) { end(run, ''); return; }
-      failures = 0;
+      failures = 0; clearTimeout(expiry); expiry = null;
       if (state === 'Reconnecting') {
-        state = 'Connected'; terminal.options.disableStdin = false;
+        state = 'Connected'; resumed = remote; terminal.options.disableStdin = false;
         if (lostOutput && !notice.includes(LOST_OUTPUT)) notice = `${notice} ${LOST_OUTPUT}`.trim();
         lostOutput = false;
       }
@@ -90,12 +93,12 @@
   }
   async function open() {
     if (active || busy) return;
-    dispose(); error = ''; notice = ''; state = 'Opening';
+    dispose(); error = ''; notice = ''; resumed = false; state = 'Opening';
     const run = active = {project};
     try {
       const access = await post('/fs/access', run);
       if (active !== run) return;
-      if (access?.terminal !== true) throw new Error('A shell needs an administrator session or a direct local connection with sign-in off.');
+      if (access?.terminal !== true) throw new Error(remote ? 'The controller did not grant access to this remote shell.' : 'A shell needs an administrator session or a direct local connection with sign-in off.');
       const style = getComputedStyle(host);
       const token = key => style.getPropertyValue(key).trim();
       terminal = new Terminal({
@@ -164,7 +167,7 @@
     const run = active;
     try {
       const text = await navigator.clipboard.readText();
-      if (!run || run !== active) return;
+      if (!run || run !== active || !connected) return;
       if (/[\r\n]/.test(text) && !confirm('The clipboard contains line breaks. Pasting can run commands immediately. Paste anyway?')) return;
       error = ''; terminal.paste(text); terminal.focus();
     } catch { if (run === active) error = 'Clipboard access failed. Use the browser paste command in the terminal.'; }
@@ -187,16 +190,19 @@
     </div>
   </header>
   <div class="body">
-    <p class="small muted">Starting directory <code>{directory}</code></p>
+    <p class="small muted wrap-any">Starting directory <code>{directory}</code></p>
     {#if reconnecting}
-      <p class="note warn" role="status" data-terminal-reconnecting><b>Connection lost.</b> The shell and its command continue on the host. The panel tries again. You cannot type until the connection is back.</p>
+      <p class="note warn" role="status" data-terminal-reconnecting><b>Connection lost.</b> The shell and its command continue on the host. The panel tries again{remote ? ' for up to two minutes' : ''}. You cannot type until the connection is back.</p>
+    {:else if remote && !connected}
+      <p class="note warn"><b>SSH shell.</b> Commands run as the remote SSH account, outside the sandbox. They can change files outside this project. Output is not redacted. Leaving this page or changing projects closes the shell.</p>
     {:else if !connected}
       <p class="note warn"><b>Host shell.</b> Commands run as the controller user, outside the sandbox. They can change files outside this project. Output is not redacted. Leaving this page or changing projects closes the shell.</p>
     {:else}
-      <p class="hint">Host shell · Output is not redacted. Press Shift+Tab to return to the controls.</p>
+      <p class="hint">{remote ? 'Remote SSH account' : 'Host shell'} · Output is not redacted. Press Shift+Tab to return to the controls.</p>
     {/if}
     {#if notice}<p class="note warn" role="status" data-terminal-notice>{notice}</p>{/if}
     {#if error}<p class="note bad" role="alert">{error}</p>{/if}
+    {#if resumed && connected}<p class="hint" role="status">Reconnected. Check the shell before continuing. Input was not replayed.</p>{/if}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="terminal-frame" hidden={state === 'Closed' || state === 'Closing'} onkeydown={event => event.stopPropagation()}>
       <div class="screen" bind:this={host}></div>

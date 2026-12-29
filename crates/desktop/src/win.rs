@@ -115,6 +115,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
+            crate::ssh_setup::ssh_request,
             setup_connect,
             setup_local,
             setup_cancel,
@@ -1317,6 +1318,7 @@ fn start_panel_window(
     // Parity with the Linux panel: the mute form belongs to an active
     // registration only, so it starts disabled and register() enables it.
     let mutes_item = MenuItem::with_id(&app, "mutes", "Mute projects…", false, None::<&str>)?;
+    let ssh = MenuItem::with_id(&app, "ssh", "SSH connections…", true, None::<&str>)?;
     let notify_item = CheckMenuItem::with_id(
         &app,
         "notify",
@@ -1328,7 +1330,7 @@ fn start_panel_window(
     let quit = MenuItem::with_id(&app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(
         &app,
-        &[&open, &change_item, &mutes_item, &notify_item, &quit],
+        &[&open, &change_item, &ssh, &mutes_item, &notify_item, &quit],
     )?;
     let tray_app = app.clone();
     let tray: Arc<dyn Fn(&str, Option<usize>) + Send + Sync> = Arc::new(move |text, count| {
@@ -1362,6 +1364,7 @@ fn start_panel_window(
     });
     let foreground_state = foreground.clone();
     app.manage(foreground);
+    app.manage(crate::ssh_setup::Controller::new(config.clone(), local));
     TrayIconBuilder::with_id("entropy")
         .icon(tauri::include_image!("icons/tray.png"))
         .menu(&menu)
@@ -1378,6 +1381,7 @@ fn start_panel_window(
                     eprintln!("Entropy desktop: {error}");
                 }
             }
+            "ssh" => crate::ssh_setup::open(app),
             "mutes" => {
                 if let Err(error) = open_mutes_window(app) {
                     eprintln!("Entropy desktop: {error}");
@@ -1674,7 +1678,7 @@ fn revoke(client: entropy_client::Client, id: String) {
 /// the completion handler. Only the collected result crosses back to the
 /// caller, no COM call or destruction happens on the worker, and the main
 /// thread is never blocked.
-fn read_session_cookie(app: &tauri::AppHandle, config: &Config) -> Option<String> {
+pub(crate) fn read_session_cookie(app: &tauri::AppHandle, config: &Config) -> Option<String> {
     let mut url = config.url().clone();
     url.path_segments_mut()
         .ok()?

@@ -17,6 +17,7 @@
   let summary = $state(null), sumErr = $state(''), sumAbsent = $state(false), q = $state(''), sort = $state('activity'), show = $state('active');
   let costs = $state({}), createOpen = $state(false), listEl = $state();
   let mapProject = $state(null);
+  const locations = $derived(new Map((ui.projects ?? []).filter(p => p.ssh_location).map(p => [p.id, p.ssh_location.directory])));
   const rows = $derived(summaryRows(sumAbsent ? null : summary, sumAbsent ? ui.projects : null));
   const shown = $derived(viewRows(rows, {q, sort, show, archived: ui.archivedProjects, costs}));
   const archivedCount = $derived(rows.filter(r => ui.archivedProjects.includes(r.id)).length);
@@ -94,7 +95,7 @@
               <div class="between pj-top">
                 <div class="grow">
                   <button type="button" class="cell-title pj-name" data-open-project aria-label="Open {label(r)} on the board" onclick={() => openBoard(r)}>{label(r)}</button>
-                  <span class="cell-sub mono wrap-any" title={r.directory ?? ''}>{r.directory ? shortPath(r.directory, 60) : r.fallback ? 'folder unknown' : 'no directory'}</span>
+                  <span class="cell-sub mono wrap-any" title={locations.get(r.id) ?? r.directory ?? ''}>{locations.has(r.id) ? `SSH ${shortPath(locations.get(r.id), 60)}` : r.directory ? shortPath(r.directory, 60) : r.fallback ? 'folder unknown' : 'no directory'}</span>
                 </div>
                 <span class="badges">
                   {#if r.id === ui.project}<span class="badge" data-tone="info"><span class="shape" aria-hidden="true"></span>Current</span>{/if}

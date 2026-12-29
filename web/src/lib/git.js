@@ -18,7 +18,7 @@ export function gitQuery(params) {
 }
 // The project list says whether a directory is enrolled. When it says none, the page does not ask git (every git route would answer 400);
 // `undefined` means the list is not loaded, so the page asks the controller.
-export const enrolledDirectory = (rows, id) => { const p = (rows ?? []).find(r => r.id === id); return p ? (p.directory || '') : undefined; };
+export const enrolledDirectory = (rows, id) => { const p = (rows ?? []).find(r => r.id === id); return p ? (p.ssh_location?.directory || p.directory || '') : undefined; };
 export const isNoDirectory = msg => String(msg ?? '').includes(NO_DIRECTORY);
 export const isNotRepo = msg => /not a git repository/.test(String(msg ?? ''));
 

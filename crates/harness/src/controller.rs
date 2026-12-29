@@ -163,6 +163,11 @@ pub struct Controller {
     pub docs: Arc<crate::docs_cache::DocsStore>,
     pub(crate) environments: Arc<crate::environments::Store>,
     pub(crate) hosts: crate::hosts::Store,
+    /// Project-scoped SSH connection profile store, opened once on first use.
+    pub(crate) ssh_projects: std::sync::OnceLock<Result<crate::ssh_projects::ProfileStore, String>>,
+    /// Per-project SSH helper session cache and serialization lanes shared by
+    /// workspace HTTP routes and SSH card runs.
+    pub(crate) ssh_workspace: crate::ssh_projects::provision::SessionCache,
     /// Owner-eligible host roots for Managed workspace grants (Admin only).
     pub workspace_roots: crate::workspace_roots::Store,
     #[doc(hidden)]
@@ -467,6 +472,8 @@ impl Controller {
             docs: Arc::new(crate::docs_cache::DocsStore::open(dir).map_err(|e| e.to_string())?),
             environments: Arc::new(crate::environments::Store::open(dir, alone)?),
             hosts,
+            ssh_projects: std::sync::OnceLock::new(),
+            ssh_workspace: Default::default(),
             workspace_roots,
             resources,
             acp_agents: crate::acp_client::AcpAgentRegistry::open(&dir.join("acp-agents.sqlite"))?,
@@ -659,10 +666,29 @@ impl Controller {
         crate::platform::private_dir(&root, project, create)
     }
 
+    pub(crate) fn ssh_store(&self) -> Result<&crate::ssh_projects::ProfileStore, String> {
+        self.ssh_projects
+            .get_or_init(|| crate::ssh_projects::ProfileStore::open(&self.dir))
+            .as_ref()
+            .map_err(|err| err.clone())
+    }
+
+    pub(crate) fn ssh_profiles_enrolled(&self) -> Result<bool, String> {
+        Ok(!self.ssh_store()?.list(None)?.is_empty())
+    }
+
     pub(crate) fn workspace_root(
         &self,
         project: &crate::board::Project,
     ) -> Result<Option<PathBuf>, String> {
+        if project.ssh_location.is_some() {
+            // The checkout lives on the remote host. A local path would be a
+            // wrong answer, so fail closed instead of falling back.
+            return Err(format!(
+                "Project {} is enrolled on an SSH remote; the controller has no local workspace for it.",
+                project.id
+            ));
+        }
         if self.on_phone() {
             return self.phone_workspace(&project.id, false).map(Some);
         }

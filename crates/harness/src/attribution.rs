@@ -84,6 +84,14 @@ impl AttributionLog {
         })
     }
 
+    /// Record a delta that was applied on a remote host, where there is no
+    /// local file to verify or rewrite. The delta is appended as-is; the
+    /// caller guarantees the remote write already happened and the base is the
+    /// revision the remote read reported.
+    pub(crate) fn push_remote(&mut self, delta: Delta) {
+        self.deltas.push(delta);
+    }
+
     /// Record an edit. The file must still match the base version captured
     /// when the claim was made; otherwise the caller is working from a stale
     /// base and the edit is refused.

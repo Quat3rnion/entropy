@@ -19,7 +19,8 @@
   import {encPath, unsafePath, treeRows, crumbsOf, parentPath, humanSize, looksBinary, maskedCount, redactText, relTime} from '../lib/format.js';
   let dirs = $state({}), expanded = $state({}), selected = $state(''), focus = $state(''), preview = $state(null), rtoken = 0, project = '', checkout = null;
   const row = $derived(projectRows().rows.find(r => r.id === ui.project));
-  const directory = $derived(row?.directory ?? null);
+  const directory = $derived(row?.ssh_location?.directory ?? row?.directory ?? null);
+  const locationKey = $derived(directory && JSON.stringify([row?.ssh_location?.profile_id, directory]));
   const open = $derived(new Set(Object.keys(expanded).filter(k => expanded[k])));
   const rows = $derived(treeRows(dirs, open));
   const tabStop = $derived(rows.some(r => r.entry?.path === focus) ? focus : rows.find(r => r.entry)?.entry.path);
@@ -30,7 +31,7 @@
   const q = rel => `/fs/project?project=${enc(ui.project)}&path=${encPath(rel)}`;
   const matchName = pathTypeahead();
   let notice = $state(''), editing = $state.raw(null);
-  const inEditor = $derived(editing && editing.project === ui.project && editing.directory === directory && editing.path === selected);
+  const inEditor = $derived(editing && editing.project === ui.project && editing.checkout === locationKey && editing.path === selected);
   function select(path) {
     rtoken++; notice = ''; selected = path; focus = path;
     if (path) lastSelection.set(project, {checkout, path}); else lastSelection.delete(project);
@@ -39,7 +40,7 @@
     const generation = rtoken, cache = dirs;
     // The shell may still show its previous poll after a relocation while Files was closed.
     await Promise.all([refreshProjects(), load('')]);
-    if (generation !== rtoken || cache !== dirs || ui.projectsError || directory !== checkout) return;
+    if (generation !== rtoken || cache !== dirs || ui.projectsError || locationKey !== checkout) return;
     let parent = '';
     for (const crumb of crumbsOf(path)) {
       if (parent) await load(parent);
@@ -64,7 +65,7 @@
     catch (e) { cache[rel] = {entries: cache[rel]?.entries ?? [], loading: false, error: e.message}; }
   }
   $effect(() => {
-    const id = ui.project, dir = directory;
+    const id = ui.project, dir = locationKey;
     if (id !== project || dir !== checkout) {
       project = id; checkout = dir; rtoken++; editing = null;
       dirs = {}; expanded = {}; selected = ''; focus = ''; preview = null; revealed = ''; notice = ''; nav.reset();
@@ -125,7 +126,7 @@
     catch { if (path === selected) notice = 'Copy failed. Select and copy the path instead.'; }
   }
   const lines = text => String(text ?? '').split('\n');
-  const SPECIAL = 'This name has a space or a special character. A controller that does not decode the path cannot open it. Update the controller, or open the file on the controller host.';
+  const SPECIAL = 'This name has a space or a special character. A controller that does not decode the path cannot open it. Update the controller, or open the file on the checkout host.';
 </script>
 
 {#if !ui.project}
@@ -140,7 +141,8 @@
     <section class="panel" aria-labelledby="ft-h" bind:this={treePanel}>
       <header><h2 id="ft-h">Files</h2><button class="btn small" onclick={() => { dirs = {}; load(''); for (const p of open) load(p); }} disabled={dirs['']?.loading}>Refresh</button></header>
       <div class="body">
-        <p class="small muted path-text" title={directory}>Project directory <code class="mono">{directory}</code></p>
+        <p class="small muted path-text" title={directory}>{row.ssh_location ? 'SSH directory' : 'Project directory'} <code class="mono">{directory}</code></p>
+        {#if row.ssh_location}<p class="hint">Edits change files on the remote host as the remote SSH account.</p>{/if}
         <nav aria-label="Path" class="pk-crumbs files-crumbs"><ol class="plain cluster">
           <li><button class="link" onclick={() => pickDir('')}>{projectLabel(ui.project)}</button></li>
           {#each crumbsOf(selected) as c (c.path)}<li class="cluster"><span class="faint" aria-hidden="true">/</span><button class="link" onclick={() => pickDir(c.path === selected && selEntry?.kind !== 'directory' ? parentPath(c.path) : c.path)} aria-current={c.path === selected ? 'location' : undefined}>{c.name}</button></li>{/each}
@@ -202,7 +204,7 @@
           <p class="hint">Secrets are redacted in this preview.<InfoNote topic="redaction in files">The controller masks secrets in the preview, and this page masks them again. Redaction cannot be switched off here. The editor requests the original file separately.</InfoNote></p>
           {#if editableText(selEntry, preview.data)}
             <div class="cluster">
-              <button class="btn small primary" aria-describedby="edit-warning" onclick={() => editing = {project: ui.project, directory, path: selected}}>Edit file</button>
+              <button class="btn small primary" aria-describedby="edit-warning" onclick={() => editing = {project: ui.project, checkout: locationKey, path: selected}}>Edit file</button>
               <span class="small warn-t" id="edit-warning">The editor shows the full file, including unmasked secrets.</span>
             </div>
           {/if}

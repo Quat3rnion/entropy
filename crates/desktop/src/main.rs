@@ -10,6 +10,8 @@ mod foreground;
 mod foreground_guard;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod local;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod ssh_setup;
 
 #[cfg(target_os = "windows")]
 mod win;
@@ -263,6 +265,7 @@ mod linux {
             }
         };
         tauri::Builder::default()
+            .invoke_handler(tauri::generate_handler![crate::ssh_setup::ssh_request])
             .plugin(tauri_plugin_notification::init())
             .setup(move |app| {
                 let path = app.path().app_config_dir()?.join("controller-url");
@@ -448,7 +451,10 @@ mod linux {
                     banner.show();
                 }
                 if let Some(cookies) = context.cookie_manager() {
+                    let ssh = crate::ssh_setup::button(app.handle(), config.clone(), cookies.clone(), local);
                     let controls = crate::foreground::controls(app.handle().clone(), config.clone(), cookies, local, portals);
+                    controls.add(&ssh);
+                    ssh.show();
                     content.pack_end(&controls, false, false, 0);
                 }
                 content.show();
