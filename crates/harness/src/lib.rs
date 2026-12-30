@@ -222,6 +222,7 @@ mod skills_hub;
 pub mod slash_commands;
 #[doc(hidden)]
 pub mod spending;
+pub(crate) mod sqlite;
 pub mod ssh_projects;
 pub mod state_tools;
 mod stats;

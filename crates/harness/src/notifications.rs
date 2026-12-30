@@ -5,7 +5,6 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Mutex;
 use uuid::Uuid;
 
 /// Controller-side selection of which notices a signed-in install should be
@@ -180,36 +179,30 @@ impl NotificationStore {
 
 #[derive(Debug)]
 struct SqliteNotificationStore {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl SqliteNotificationStore {
-    fn open_in_memory() -> Result<Self, String> {
-        Self::open(Path::new(":memory:"))
-    }
-
-    fn open(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS notifications (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS notifications (
                  id TEXT PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL,
                  title TEXT NOT NULL, body TEXT NOT NULL,
                  card_id TEXT, session_id TEXT, read INTEGER NOT NULL DEFAULT 0
-             );",
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+             );";
+
+    fn open_in_memory() -> Result<Self, String> {
+        let db =
+            crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db })
+    }
+
+    fn open(path: &Path) -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
         // A poisoned SQLite connection stays usable.
-        Ok(self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        Ok(self.db.lock_recover())
     }
 
     fn append(

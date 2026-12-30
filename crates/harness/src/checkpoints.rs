@@ -193,7 +193,7 @@ impl Drop for Lease<'_> {
 
 pub struct Checkpoints {
     dir: PathBuf,
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
     active: Mutex<HashSet<String>>,
 }
 
@@ -207,10 +207,9 @@ impl Checkpoints {
         let dir = state.join("snapshots");
         crate::owner_only::create_dir(&dir, true).map_err(error)?;
         let dir = normalize(dir.canonicalize().map_err(error)?);
-        let conn = Connection::open(dir.join("checkpoints.db")).map_err(error)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS checkpoints (
+        let db = crate::sqlite::SqliteDb::open(
+            &dir.join("checkpoints.db"),
+            "CREATE TABLE IF NOT EXISTS checkpoints (
                  seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, root TEXT NOT NULL,
                  session_id TEXT, card_id TEXT, attempt_id TEXT, message_index INTEGER,
                  step INTEGER NOT NULL, before_tree TEXT NOT NULL, after_tree TEXT,
@@ -224,13 +223,13 @@ impl Checkpoints {
         .map_err(error)?;
         Ok(Self {
             dir,
-            conn: Mutex::new(conn),
+            db,
             active: Mutex::new(HashSet::new()),
         })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(error)
+        self.db.lock_err(error)
     }
 
     fn lease(&self, key: String) -> Result<Lease<'_>> {

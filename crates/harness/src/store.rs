@@ -5,8 +5,9 @@
 //! on its generation. Both implementations expose the same contract so tests
 //! can run fast in memory and the deployed service can use SQLite.
 
+use crate::sqlite::SqliteDb;
 use crate::types::{ClaimError, FileClaim};
-use rusqlite::{params, Connection};
+use rusqlite::params;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::path::Path;
@@ -114,37 +115,32 @@ impl ClaimStore for MemoryStore {
 /// INSERT on the primary key and guarded UPDATE provide the CAS semantics.
 #[derive(Debug)]
 pub struct SqliteStore {
-    conn: Mutex<Connection>,
+    db: SqliteDb,
 }
 
 impl SqliteStore {
-    pub fn open_in_memory() -> Result<Self, ClaimError> {
-        Self::open(Path::new(":memory:"))
-    }
-
-    pub fn open(path: &Path) -> Result<Self, ClaimError> {
-        let conn = Connection::open(path)
-            .map_err(|e| ClaimError::Io(format!("open store {}: {e}", path.display())))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;
-             CREATE TABLE IF NOT EXISTS claims (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS claims (
                  path TEXT PRIMARY KEY,
                  owner TEXT NOT NULL,
                  generation INTEGER NOT NULL,
                  base_revision TEXT NOT NULL
-             );",
-        )
-        .map_err(|e| ClaimError::Io(format!("init store: {e}")))?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+             );";
+
+    pub fn open_in_memory() -> Result<Self, ClaimError> {
+        let db = SqliteDb::open_in_memory(Self::SCHEMA)
+            .map_err(|e| ClaimError::Io(format!("open store :memory:: {e}")))?;
+        Ok(Self { db })
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ClaimError> {
-        self.conn
-            .lock()
-            .map_err(|e| ClaimError::Io(format!("store lock poisoned: {e}")))
+    pub fn open(path: &Path) -> Result<Self, ClaimError> {
+        let db = SqliteDb::open(path, Self::SCHEMA)
+            .map_err(|e| ClaimError::Io(format!("open store {}: {e}", path.display())))?;
+        Ok(Self { db })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, ClaimError> {
+        self.db
+            .lock_err(|e| ClaimError::Io(format!("store lock poisoned: {e}")))
     }
 }
 

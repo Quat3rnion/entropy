@@ -41,7 +41,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -754,7 +754,7 @@ struct Prepared {
 /// the folder layout matches the runbook SSH store (`ssh-keys` holds the
 /// controller-managed key files both stores share).
 pub struct ProfileStore {
-    db: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
     keys: PathBuf,
     state: PathBuf,
 }
@@ -774,21 +774,20 @@ impl ProfileStore {
                 Err(err) => return Err(error(err)),
             }
         }
-        let db = Connection::open(state.join("ssh-projects.db")).map_err(error)?;
-        db.execute_batch(
-            "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS ssh_profiles (id TEXT PRIMARY KEY, data TEXT NOT NULL);",
+        let db = crate::sqlite::SqliteDb::open(
+            &state.join("ssh-projects.db"),
+            "CREATE TABLE IF NOT EXISTS ssh_profiles (id TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )
         .map_err(error)?;
         Ok(Self {
-            db: Mutex::new(db),
+            db,
             keys,
             state: known_hosts,
         })
     }
 
     fn db(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        self.db.lock().map_err(error)
+        self.db.lock_err(error)
     }
 
     fn row(&self, project_id: &str, id: &str) -> Result<Profile, String> {

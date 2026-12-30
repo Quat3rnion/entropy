@@ -6,11 +6,11 @@
 //! FIFO per provider, first-in first-out; a paused provider (limit 0) keeps
 //! its queue intact until the operator raises the limit.
 
+use crate::sqlite::SqliteDb;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
-use std::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,15 +26,11 @@ pub struct QueuedItem {
 
 #[derive(Debug)]
 pub struct ProviderQueue {
-    conn: Mutex<Connection>,
+    db: SqliteDb,
 }
 
 impl ProviderQueue {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS provider_queue (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS provider_queue (
                  id TEXT PRIMARY KEY,
                  provider_id TEXT NOT NULL,
                  kind TEXT NOT NULL,
@@ -43,24 +39,21 @@ impl ProviderQueue {
                  enqueued_at TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS provider_queue_provider
-             ON provider_queue (provider_id, enqueued_at);",
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+             ON provider_queue (provider_id, enqueued_at);";
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let db = SqliteDb::open(path, Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
         // A poisoned SQLite connection stays usable.
-        Ok(self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        Ok(self.db.lock_recover())
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
-        Self::open(Path::new(":memory:"))
+        let db = SqliteDb::open_in_memory(Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db })
     }
 
     /// Append an item to one provider's queue. Order is insertion order.

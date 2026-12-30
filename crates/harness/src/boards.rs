@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
+use crate::sqlite::SqliteDb;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
@@ -15,15 +16,11 @@ pub struct BoardRef {
 #[derive(Debug)]
 pub struct BoardRegistry {
     root: PathBuf,
-    conn: Mutex<Connection>,
+    db: SqliteDb,
 }
 
 impl BoardRegistry {
-    pub fn open(root: &Path) -> Result<Self, String> {
-        std::fs::create_dir_all(root).map_err(|err| err.to_string())?;
-        let conn = Connection::open(root.join("boards.db")).map_err(|err| err.to_string())?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS boards (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS boards (
                  slug TEXT PRIMARY KEY NOT NULL,
                  name TEXT NOT NULL,
                  tenant TEXT
@@ -31,12 +28,15 @@ impl BoardRegistry {
              CREATE TABLE IF NOT EXISTS current_board (
                  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                  slug TEXT NOT NULL REFERENCES boards (slug)
-             );",
-        )
-        .map_err(|err| err.to_string())?;
+             );";
+
+    pub fn open(root: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(root).map_err(|err| err.to_string())?;
+        let db =
+            SqliteDb::open(&root.join("boards.db"), Self::SCHEMA).map_err(|err| err.to_string())?;
         Ok(Self {
             root: root.to_path_buf(),
-            conn: Mutex::new(conn),
+            db,
         })
     }
 
@@ -132,9 +132,8 @@ impl BoardRegistry {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        self.conn
-            .lock()
-            .map_err(|_| "board registry lock poisoned".to_owned())
+        self.db
+            .lock_err(|_| "board registry lock poisoned".to_owned())
     }
 
     fn read_board(&self, row: &Row<'_>) -> rusqlite::Result<BoardRef> {

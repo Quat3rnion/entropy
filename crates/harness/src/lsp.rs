@@ -182,30 +182,27 @@ pub struct LanguageOverride {
 
 #[derive(Debug)]
 pub struct LspSettings {
-    conn: Mutex<rusqlite::Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl LspSettings {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS lsp_overrides (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS lsp_overrides (
                  language TEXT PRIMARY KEY, command TEXT, enabled INTEGER NOT NULL
-             );",
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+             );";
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db })
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
-        Self::open(Path::new(":memory:"))
+        let db =
+            crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db })
     }
 
     pub fn overrides(&self) -> Result<Vec<LanguageOverride>, String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db.lock()?;
         let mut stmt = conn
             .prepare("SELECT language, command, enabled FROM lsp_overrides ORDER BY language")
             .map_err(|e| e.to_string())?;
@@ -238,9 +235,8 @@ impl LspSettings {
             .map(str::trim)
             .filter(|command| !command.is_empty())
             .map(str::to_string);
-        self.conn
-            .lock()
-            .unwrap()
+        self.db
+            .lock()?
             .execute(
                 "INSERT INTO lsp_overrides (language, command, enabled) VALUES (?1, ?2, ?3)
                  ON CONFLICT(language) DO UPDATE SET command=excluded.command, enabled=excluded.enabled",

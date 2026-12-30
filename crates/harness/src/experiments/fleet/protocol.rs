@@ -13,10 +13,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit, Nonce, Payload},
     Aes256Gcm,
 };
-use base64::{
-    engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
-    Engine,
-};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -437,13 +434,6 @@ fn b64(bytes: &[u8]) -> String {
     // URL-safe base64: tokens and nonces travel through config and argv,
     // so they must never contain '+', '/' or '='.
     URL_SAFE_NO_PAD.encode(bytes)
-}
-
-#[allow(dead_code)]
-fn unb64(text: &str) -> Result<Vec<u8>, String> {
-    STANDARD_NO_PAD
-        .decode(text)
-        .map_err(|e| format!("base64: {e}"))
 }
 
 /// The client session nonce: 32 fresh random bytes, unpadded base64.

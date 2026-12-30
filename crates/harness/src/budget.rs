@@ -10,7 +10,6 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,12 +102,19 @@ impl std::error::Error for BudgetError {}
 
 #[derive(Debug)]
 pub struct BudgetLedger {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl BudgetLedger {
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS runs (
+                 card_id TEXT PRIMARY KEY, budget TEXT NOT NULL, usage TEXT NOT NULL,
+                 blocker TEXT, canceled INTEGER NOT NULL DEFAULT 0
+             );";
+
     pub fn open_in_memory() -> Result<Self, BudgetError> {
-        Self::open(Path::new(":memory:"))
+        let db = crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA)
+            .map_err(|e| BudgetError::Io(e.to_string()))?;
+        Ok(Self { db })
     }
 
     pub fn scratch(name: &str) -> std::path::PathBuf {
@@ -118,24 +124,13 @@ impl BudgetLedger {
     }
 
     pub fn open(path: &Path) -> Result<Self, BudgetError> {
-        let conn = Connection::open(path).map_err(|e| BudgetError::Io(e.to_string()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS runs (
-                 card_id TEXT PRIMARY KEY, budget TEXT NOT NULL, usage TEXT NOT NULL,
-                 blocker TEXT, canceled INTEGER NOT NULL DEFAULT 0
-             );",
-        )
-        .map_err(|e| BudgetError::Io(e.to_string()))?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA)
+            .map_err(|e| BudgetError::Io(e.to_string()))?;
+        Ok(Self { db })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, BudgetError> {
-        self.conn
-            .lock()
-            .map_err(|e| BudgetError::Io(format!("lock: {e}")))
+        self.db.lock_err(BudgetError::Io)
     }
 
     pub fn set_budget(&self, card_id: &str, budget: &Budget) -> Result<(), BudgetError> {

@@ -8,7 +8,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionOverride {
@@ -67,19 +66,11 @@ impl std::error::Error for OverrideError {}
 
 #[derive(Debug)]
 pub struct OverrideStore {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl OverrideStore {
-    pub fn open_in_memory() -> Result<Self, OverrideError> {
-        Self::open(Path::new(":memory:"))
-    }
-
-    pub fn open(path: &Path) -> Result<Self, OverrideError> {
-        let conn = Connection::open(path).map_err(|e| OverrideError::Io(e.to_string()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS execution_overrides (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS execution_overrides (
                  card_id TEXT PRIMARY KEY, model TEXT, provider TEXT,
                  skills TEXT NOT NULL, tool_allow TEXT, credential_scope TEXT,
                  revision INTEGER NOT NULL,
@@ -90,9 +81,22 @@ impl OverrideStore {
                  plan_mode INTEGER,
                  planner_model TEXT,
                  editor_model TEXT
-             );",
-        )
-        .map_err(|e| OverrideError::Io(e.to_string()))?;
+             );";
+
+    pub fn open_in_memory() -> Result<Self, OverrideError> {
+        let db = crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA)
+            .map_err(|e| OverrideError::Io(e.to_string()))?;
+        Self::migrate(db)
+    }
+
+    pub fn open(path: &Path) -> Result<Self, OverrideError> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA)
+            .map_err(|e| OverrideError::Io(e.to_string()))?;
+        Self::migrate(db)
+    }
+
+    fn migrate(db: crate::sqlite::SqliteDb) -> Result<Self, OverrideError> {
+        let conn = db.lock_err(OverrideError::Io)?;
         let existing = {
             let mut stmt = conn
                 .prepare("SELECT name FROM pragma_table_info('execution_overrides')")
@@ -133,15 +137,12 @@ impl OverrideStore {
             }
             tx.commit().map_err(|e| OverrideError::Io(e.to_string()))?;
         }
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        drop(conn);
+        Ok(Self { db })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, OverrideError> {
-        self.conn
-            .lock()
-            .map_err(|e| OverrideError::Io(format!("lock: {e}")))
+        self.db.lock_err(OverrideError::Io)
     }
 
     /// Set an override. `expected` is the current revision, or 0 to create.

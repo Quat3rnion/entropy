@@ -44,31 +44,28 @@ pub struct SessionNamingSettings {
 
 #[derive(Debug)]
 pub struct Store {
-    conn: Mutex<rusqlite::Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
-             CREATE TABLE IF NOT EXISTS session_naming (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS session_naming (
                  id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL
-             );",
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+             );";
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let db =
+            crate::sqlite::SqliteDb::open_strict(path, Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db })
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
-        Self::open(Path::new(":memory:"))
+        let db =
+            crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db })
     }
 
     pub fn get(&self) -> SessionNamingSettings {
-        let conn = self.conn.lock().expect("naming store lock");
+        let conn = self.db.lock_recover();
         conn.query_row(
             "SELECT payload FROM session_naming WHERE id = 1",
             [],
@@ -81,9 +78,8 @@ impl Store {
 
     pub fn set(&self, settings: &SessionNamingSettings) -> Result<(), String> {
         let payload = serde_json::to_string(settings).map_err(|e| e.to_string())?;
-        self.conn
-            .lock()
-            .expect("naming store lock")
+        self.db
+            .lock_recover()
             .execute(
                 "INSERT INTO session_naming (id, payload) VALUES (1, ?1)
                  ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",

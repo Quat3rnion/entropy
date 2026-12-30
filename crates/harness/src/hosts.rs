@@ -29,13 +29,13 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 use uuid::Uuid;
 
 const DEFAULT_AGE: u32 = 30;
 
 pub(crate) struct Store {
-    db: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
     keys: PathBuf,
     known_hosts: PathBuf,
 }
@@ -390,10 +390,9 @@ impl Store {
         let known_hosts = state.join("known-hosts");
         ssh::private_dir(&keys)?;
         ssh::private_dir(&known_hosts)?;
-        let db = Connection::open(state.join("hosts.db")).map_err(error)?;
-        db.execute_batch(
-            "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS hosts (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+        let db = crate::sqlite::SqliteDb::open(
+            &state.join("hosts.db"),
+            "CREATE TABLE IF NOT EXISTS hosts (id TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS host_runs (
                  seq INTEGER PRIMARY KEY, card_id TEXT UNIQUE NOT NULL, host_id TEXT NOT NULL,
                  state TEXT NOT NULL, data TEXT NOT NULL
@@ -408,14 +407,14 @@ impl Store {
         )
         .map_err(error)?;
         Ok(Self {
-            db: Mutex::new(db),
+            db,
             keys,
             known_hosts,
         })
     }
 
     fn db(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        self.db.lock().map_err(error)
+        self.db.lock_err(error)
     }
 
     fn host(&self, id: &str) -> Result<Host, String> {

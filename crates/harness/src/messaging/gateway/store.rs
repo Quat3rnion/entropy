@@ -1,11 +1,12 @@
 use super::*;
+use crate::sqlite::SqliteDb;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
 pub struct Gateway {
-    db: Mutex<Connection>,
+    db: SqliteDb,
 }
 
 pub(super) struct ConnectionConfig {
@@ -85,12 +86,9 @@ fn peer(p: Platform, row: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
 
 impl Gateway {
     pub(crate) fn open(dir: &Path) -> Result<Self, String> {
-        let db = Connection::open(dir.join("messaging-gateway.db")).map_err(sql)?;
-        db.busy_timeout(Duration::from_secs(5)).map_err(sql)?;
-        db.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             CREATE TABLE IF NOT EXISTS connections (
+        let db = SqliteDb::open_strict(
+            &dir.join("messaging-gateway.db"),
+            "CREATE TABLE IF NOT EXISTS connections (
                platform TEXT PRIMARY KEY, generation TEXT NOT NULL, config TEXT NOT NULL,
                since INTEGER NOT NULL, cursor TEXT, state TEXT NOT NULL DEFAULT 'connecting',
                retry_at INTEGER NOT NULL DEFAULT 0
@@ -117,12 +115,13 @@ impl Gateway {
              CREATE TABLE IF NOT EXISTS actions (
                code TEXT PRIMARY KEY, peer TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER NOT NULL
              );",
-        ).map_err(sql)?;
-        Ok(Self { db: Mutex::new(db) })
+        )
+        .map_err(sql)?;
+        Ok(Self { db })
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
-        self.db.lock().unwrap_or_else(|e| e.into_inner())
+        self.db.lock_recover()
     }
 
     pub(super) fn connect(

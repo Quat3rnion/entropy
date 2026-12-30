@@ -8,7 +8,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 /// Where a library's documentation comes from.
@@ -277,39 +276,11 @@ fn now() -> DateTime<Utc> {
 }
 
 pub struct DocsStore {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl DocsStore {
-    /// Open (or create) `<dir>/docs/docs.db`.
-    pub fn open(dir: &Path) -> Result<Self, String> {
-        let dir = dir.join("docs");
-        std::fs::create_dir_all(&dir).map_err(error)?;
-        Self::open_at(&dir.join("docs.db"))
-    }
-
-    #[doc(hidden)]
-    pub fn open_in_memory() -> Result<Self, String> {
-        let conn = Self::initialize(Connection::open_in_memory().map_err(error)?)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
-    }
-
-    fn open_at(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(error)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(error)?;
-        let conn = Self::initialize(conn)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
-    }
-
-    fn initialize(conn: Connection) -> Result<Connection, String> {
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS libraries (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS libraries (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  name TEXT NOT NULL UNIQUE,
                  source_kind TEXT NOT NULL CHECK (source_kind IN ('website','git','registry','local')),
@@ -415,14 +386,25 @@ impl DocsStore {
                  secret_name TEXT,
                  dim INTEGER NOT NULL,
                  probed_at TEXT NOT NULL
-             );",
-        )
-        .map_err(error)?;
-        Ok(conn)
+             );";
+
+    /// Open (or create) `<dir>/docs/docs.db`.
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let dir = dir.join("docs");
+        std::fs::create_dir_all(&dir).map_err(error)?;
+        let db =
+            crate::sqlite::SqliteDb::open(&dir.join("docs.db"), Self::SCHEMA).map_err(error)?;
+        Ok(Self { db })
+    }
+
+    #[doc(hidden)]
+    pub fn open_in_memory() -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(error)?;
+        Ok(Self { db })
     }
 
     pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        self.conn.lock().map_err(|err| error(err))
+        self.db.lock_err(error)
     }
 
     fn timestamp(value: DateTime<Utc>) -> String {

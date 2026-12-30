@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::Duration;
 
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
@@ -91,7 +90,7 @@ pub struct RegistryStats {
 
 #[derive(Debug)]
 pub struct RegistryIndex {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
     endpoints: RegistryEndpoints,
 }
 
@@ -220,31 +219,27 @@ fn html_field(html: &str, tag: &str) -> String {
 }
 
 impl RegistryIndex {
-    pub fn open(path: &Path, endpoints: RegistryEndpoints) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS registry_entries (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS registry_entries (
                  source TEXT NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL,
                  name TEXT NOT NULL, description TEXT NOT NULL, url TEXT NOT NULL,
                  data TEXT NOT NULL, fetched_at TEXT NOT NULL,
                  PRIMARY KEY (source, key)
              );
-             CREATE INDEX IF NOT EXISTS registry_entries_kind ON registry_entries (kind, name);",
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            endpoints,
-        })
+             CREATE INDEX IF NOT EXISTS registry_entries_kind ON registry_entries (kind, name);";
+
+    pub fn open(path: &Path, endpoints: RegistryEndpoints) -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db, endpoints })
     }
 
     pub fn open_in_memory(endpoints: RegistryEndpoints) -> Result<Self, String> {
-        Self::open(Path::new(":memory:"), endpoints)
+        let db =
+            crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db, endpoints })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
-        self.conn.lock().map_err(|e| format!("lock: {e}"))
+        self.db.lock()
     }
 
     fn store(&self, entries: &[RegistryEntry]) -> Result<usize, String> {
