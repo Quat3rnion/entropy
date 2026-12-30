@@ -40,6 +40,8 @@ mod policy;
 mod ssh_run;
 mod streams;
 
+#[cfg(test)]
+use self::outcomes::verification_checks;
 use self::outcomes::{
     assemble_children, bind_run_session, folder_checks, folder_command, folder_outcome,
     outcome_name, spending_paused, unchecked, verified_outcome, waiting_for_children,
