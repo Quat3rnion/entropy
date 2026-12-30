@@ -7,7 +7,6 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelTarget {
@@ -69,33 +68,29 @@ impl std::error::Error for RoutingError {}
 
 #[derive(Debug)]
 pub struct ModelRouteStore {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl ModelRouteStore {
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS model_routes (
+                 key TEXT PRIMARY KEY, project_id TEXT, primary_json TEXT NOT NULL,
+                 fallbacks_json TEXT NOT NULL
+             );";
+
     pub fn open_in_memory() -> Result<Self, RoutingError> {
-        Self::open(Path::new(":memory:"))
+        let db = crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA)
+            .map_err(|e| RoutingError::Io(e.to_string()))?;
+        Ok(Self { db })
     }
 
     pub fn open(path: &Path) -> Result<Self, RoutingError> {
-        let conn = Connection::open(path).map_err(|e| RoutingError::Io(e.to_string()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS model_routes (
-                 key TEXT PRIMARY KEY, project_id TEXT, primary_json TEXT NOT NULL,
-                 fallbacks_json TEXT NOT NULL
-             );",
-        )
-        .map_err(|e| RoutingError::Io(e.to_string()))?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA)
+            .map_err(|e| RoutingError::Io(e.to_string()))?;
+        Ok(Self { db })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, RoutingError> {
-        self.conn
-            .lock()
-            .map_err(|e| RoutingError::Io(format!("lock: {e}")))
+        self.db.lock_err(RoutingError::Io)
     }
 
     pub fn upsert(&self, route: &ModelRoute) -> Result<ModelRoute, RoutingError> {

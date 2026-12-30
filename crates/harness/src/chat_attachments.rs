@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use uuid::Uuid;
 
 pub(crate) const MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -95,18 +94,16 @@ impl std::error::Error for AttachmentError {}
 #[derive(Debug)]
 pub struct AttachmentStore {
     root: PathBuf,
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl AttachmentStore {
     pub fn open(dir: &Path) -> Result<Self, AttachmentError> {
         std::fs::create_dir_all(dir.join("attachments"))
             .map_err(|e| AttachmentError::Io(e.to_string()))?;
-        let mut conn = Connection::open(dir.join("attachments.db"))
-            .map_err(|e| AttachmentError::Io(e.to_string()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS chat_attachments (
+        let db = crate::sqlite::SqliteDb::open(
+            &dir.join("attachments.db"),
+            "CREATE TABLE IF NOT EXISTS chat_attachments (
                  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT NOT NULL,
                  mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,
                  path TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -114,31 +111,33 @@ impl AttachmentStore {
              );",
         )
         .map_err(|e| AttachmentError::Io(e.to_string()))?;
-        (|| -> rusqlite::Result<()> {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let has_kind: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_attachments') WHERE name = 'kind')",
-                [],
-                |row| row.get(0),
-            )?;
-            if !has_kind {
-                tx.execute("ALTER TABLE chat_attachments ADD COLUMN kind TEXT NOT NULL DEFAULT 'upload'", [])?;
-            }
-            tx.commit()
-        })().map_err(|e| AttachmentError::Io(e.to_string()))?;
+        {
+            let mut conn = db.lock_err(AttachmentError::Io)?;
+            (|| -> rusqlite::Result<()> {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let has_kind: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_attachments') WHERE name = 'kind')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_kind {
+                    tx.execute("ALTER TABLE chat_attachments ADD COLUMN kind TEXT NOT NULL DEFAULT 'upload'", [])?;
+                }
+                tx.commit()
+            })()
+            .map_err(|e| AttachmentError::Io(e.to_string()))?;
+        }
         Ok(Self {
             root: dir
                 .join("attachments")
                 .canonicalize()
                 .map_err(|e| AttachmentError::Io(e.to_string()))?,
-            conn: Mutex::new(conn),
+            db,
         })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AttachmentError> {
-        self.conn
-            .lock()
-            .map_err(|e| AttachmentError::Io(format!("lock: {e}")))
+        self.db.lock_err(AttachmentError::Io)
     }
 
     /// Store a base64-encoded upload. The generated ID is the only path

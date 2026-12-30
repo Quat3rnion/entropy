@@ -5,7 +5,6 @@ use crate::board::CardStatus;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,32 +18,29 @@ pub struct Section {
 
 #[derive(Debug)]
 pub struct SectionStore {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl SectionStore {
-    pub fn open_in_memory() -> Result<Self, String> {
-        Self::open(Path::new(":memory:"))
-    }
-
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS sections (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS sections (
                  id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
                  name TEXT NOT NULL, position INTEGER NOT NULL, status TEXT NOT NULL,
                  UNIQUE(project_id, name)
-             );",
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+             );";
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let db =
+            crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db })
+    }
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { db })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
-        self.conn.lock().map_err(|e| format!("lock: {e}"))
+        self.db.lock()
     }
 
     pub fn create(

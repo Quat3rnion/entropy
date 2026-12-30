@@ -81,7 +81,7 @@ pub struct ForgeSettings {
 
 #[derive(Debug)]
 pub struct ForgeStore {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
     /// Serialize secret attachment and removal of its owning registry entry.
     pub(crate) upstream_changes: Mutex<()>,
 }
@@ -100,11 +100,7 @@ pub(crate) fn gitlab_token_var(name: &str) -> bool {
 }
 
 impl ForgeStore {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS forge_links (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS forge_links (
                  id TEXT PRIMARY KEY, card_id TEXT NOT NULL, project_id TEXT NOT NULL,
                  kind TEXT NOT NULL, gitlab_project TEXT NOT NULL, iid INTEGER NOT NULL,
                  web_url TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
@@ -119,23 +115,33 @@ impl ForgeStore {
              CREATE TABLE IF NOT EXISTS forge_settings (
                  project_id TEXT PRIMARY KEY, gitlab_project TEXT, token_var TEXT,
                  account TEXT, default_branch TEXT, updated_at TEXT NOT NULL
-             );",
-        )
-        .map_err(|e| e.to_string())?;
-        feed::initialize(&conn)?;
-        upstreams::initialize(&conn)?;
+             );";
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA).map_err(|e| e.to_string())?;
+        Self::finish_open(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let db =
+            crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(|e| e.to_string())?;
+        Self::finish_open(db)
+    }
+
+    fn finish_open(db: crate::sqlite::SqliteDb) -> Result<Self, String> {
+        {
+            let conn = db.lock()?;
+            feed::initialize(&conn)?;
+            upstreams::initialize(&conn)?;
+        }
         Ok(Self {
-            conn: Mutex::new(conn),
+            db,
             upstream_changes: Mutex::new(()),
         })
     }
 
-    pub fn open_in_memory() -> Result<Self, String> {
-        Self::open(Path::new(":memory:"))
-    }
-
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
-        self.conn.lock().map_err(|e| format!("lock: {e}"))
+        self.db.lock()
     }
 
     pub fn link(&self, link: &ForgeLink) -> Result<ForgeLink, String> {

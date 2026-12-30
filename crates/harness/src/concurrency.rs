@@ -87,24 +87,21 @@ impl LiveState {
 /// SQLite; permits live in memory only, so a controller restart always starts
 /// with a clean slate (no leaked slots from a crashed run).
 pub struct ConcurrencyGate {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
     state: Mutex<LiveState>,
     /// Notified whenever a permit is released, so waiters re-check.
     released: Condvar,
 }
 
 impl ConcurrencyGate {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS provider_concurrency (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS provider_concurrency (
                  provider_id TEXT PRIMARY KEY, max INTEGER
-             );",
-        )
-        .map_err(|e| e.to_string())?;
+             );";
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA).map_err(|e| e.to_string())?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            db,
             state: Mutex::new(LiveState::default()),
             released: Condvar::new(),
         })
@@ -112,14 +109,17 @@ impl ConcurrencyGate {
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
         // A poisoned SQLite connection stays usable.
-        Ok(self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        Ok(self.db.lock_recover())
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
-        Self::open(Path::new(":memory:"))
+        let db =
+            crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self {
+            db,
+            state: Mutex::new(LiveState::default()),
+            released: Condvar::new(),
+        })
     }
 
     /// Set (or clear with None) the limit for one provider.

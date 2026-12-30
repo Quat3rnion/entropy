@@ -50,8 +50,7 @@ pub use self::schema::{arg_str, args, schema, schemas};
 pub(crate) use self::skills::validate_skill;
 use self::skills::{call_skill_manage, call_skill_view, call_skills_list};
 use self::web::{
-    call_provider_capability, call_provider_models_list, call_web_search, store_image_and_render,
-    validate_render_html,
+    call_provider_capability, call_provider_models_list, call_web_search, validate_render_html,
 };
 pub(crate) use byte_page::{byte_page_model_view, repage_tool_result};
 pub(crate) use fit_text_page::fit_text_page;

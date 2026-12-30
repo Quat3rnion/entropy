@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
 use uuid::Uuid;
 
 #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
@@ -586,19 +585,11 @@ impl MemoryGraphStore {
 
 #[derive(Debug)]
 struct SqliteMemoryGraphStore {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl SqliteMemoryGraphStore {
-    fn open_in_memory() -> Result<Self, MemoryError> {
-        Self::open(Path::new(":memory:"))
-    }
-
-    fn open(path: &Path) -> Result<Self, MemoryError> {
-        let conn = Connection::open(path).map_err(|e| MemoryError::Io(e.to_string()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS memory_entries (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS memory_entries (
                  id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope_kind TEXT NOT NULL,
                  scope_id TEXT, status TEXT NOT NULL, title TEXT NOT NULL,
                  salience REAL NOT NULL, updated_at TEXT NOT NULL, data TEXT NOT NULL
@@ -616,18 +607,22 @@ impl SqliteMemoryGraphStore {
                  sources TEXT NOT NULL, created TEXT NOT NULL, proposals TEXT NOT NULL,
                  preimages TEXT NOT NULL, applied INTEGER NOT NULL,
                  summary TEXT NOT NULL, created_at TEXT NOT NULL
-             );",
-        )
-        .map_err(|e| MemoryError::Io(e.to_string()))?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+             );";
+
+    fn open_in_memory() -> Result<Self, MemoryError> {
+        let db = crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA)
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        Ok(Self { db })
+    }
+
+    fn open(path: &Path) -> Result<Self, MemoryError> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA)
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        Ok(Self { db })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, MemoryError> {
-        self.conn
-            .lock()
-            .map_err(|e| MemoryError::Io(format!("lock: {e}")))
+        self.db.lock_err(MemoryError::Io)
     }
 
     fn validate(entry: &MemoryEntry) -> Result<(), MemoryError> {

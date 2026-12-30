@@ -28,6 +28,8 @@ pub use self::policy::{
 };
 #[cfg(target_os = "linux")]
 pub(crate) use self::process::install_output;
+#[cfg(windows)]
+pub(crate) use self::process::signal_command;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use self::process::stop_group;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -37,13 +39,11 @@ use self::process::Invocation;
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 use self::process::COLLECT_FAULT;
 use self::process::{command_output, truncated, SpawnedChild};
-pub(crate) use self::process::{
-    hold_timeout_status, signal_command, stragglers_alive, WorkerOutput,
-};
+pub(crate) use self::process::{hold_timeout_status, stragglers_alive, WorkerOutput};
 pub(crate) use self::runtime::SYSTEM_MOUNTS;
 #[cfg(target_os = "linux")]
-use self::runtime::{base_command, landlock, CARGO_HOME, RUSTUP_HOME, WRITES};
-use self::runtime::{bwrap_path, detect, detect_for, diagnostic};
+use self::runtime::{base_command, landlock, CARGO_HOME, RUSTUP_HOME};
+use self::runtime::{detect, diagnostic};
 pub(crate) use self::runtime::{plugin_command, reserved_env};
 pub use self::runtime::{runtime, runtime_for, Runtime};
 #[derive(Clone, Default)]

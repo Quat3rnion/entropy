@@ -8,8 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Mutex, MutexGuard},
-    time::Duration,
+    sync::MutexGuard,
 };
 use uuid::Uuid;
 
@@ -98,22 +97,11 @@ pub struct Artifact {
 }
 
 pub struct KnowledgeStore {
-    db: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl KnowledgeStore {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        Self::init(Connection::open(path).map_err(message)?)
-    }
-
-    pub fn open_in_memory() -> Result<Self, String> {
-        Self::init(Connection::open_in_memory().map_err(message)?)
-    }
-
-    fn init(db: Connection) -> Result<Self, String> {
-        db.busy_timeout(Duration::from_secs(5)).map_err(message)?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS knowledge_objects (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS knowledge_objects (
                 kind TEXT NOT NULL,
                 id TEXT NOT NULL,
                 project_id TEXT NOT NULL,
@@ -127,16 +115,20 @@ impl KnowledgeStore {
                 kind TEXT NOT NULL,
                 id TEXT NOT NULL,
                 PRIMARY KEY (session_id, kind, id)
-             );",
-        )
-        .map_err(message)?;
-        Ok(Self { db: Mutex::new(db) })
+             );";
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA).map_err(message)?;
+        Ok(Self { db })
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(message)?;
+        Ok(Self { db })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        self.db
-            .lock()
-            .map_err(|_| "knowledge store lock poisoned".into())
+        self.db.lock_err(|_| "knowledge store lock poisoned".into())
     }
 
     // Start the write transaction before reading any value used for validation.

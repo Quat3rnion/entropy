@@ -4,7 +4,6 @@ use chrono::{DateTime, Days, NaiveTime, TimeDelta, Utc};
 use rusqlite::{params, types::Type, Connection, Row};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Mutex;
 use uuid::Uuid;
 
 const COLUMNS: &str = "id, card_id, project_id, target, kind, enabled, next_seconds, next_nanos, last_seconds, last_nanos, profile_id";
@@ -63,15 +62,11 @@ pub struct Schedule {
 
 #[derive(Debug)]
 pub struct ScheduleStore {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl ScheduleStore {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS schedules (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS schedules (
                  id TEXT PRIMARY KEY NOT NULL,
                  card_id TEXT NOT NULL,
                  project_id TEXT NOT NULL,
@@ -85,37 +80,45 @@ impl ScheduleStore {
                  last_nanos INTEGER
              );
              CREATE INDEX IF NOT EXISTS schedules_due
-             ON schedules (next_seconds, next_nanos, id) WHERE enabled = 1;",
-        )
-        .map_err(|e| e.to_string())?;
-        // Older schedules targeted a card only.
-        let _ = conn.execute(
-            "ALTER TABLE schedules ADD COLUMN target TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        crate::goals::initialize(&conn)?;
-        if conn
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info('schedules') WHERE name='profile_id'",
-                [],
-                |row| row.get::<_, u32>(0),
-            )
-            .map_err(|e| e.to_string())?
-            == 0
+             ON schedules (next_seconds, next_nanos, id) WHERE enabled = 1;";
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA).map_err(|e| e.to_string())?;
+        Self::finish_open(db)
+    }
+
+    fn finish_open(db: crate::sqlite::SqliteDb) -> Result<Self, String> {
         {
-            conn.execute(
-                "ALTER TABLE schedules ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'general'",
+            let conn = db.lock()?;
+            // Older schedules targeted a card only.
+            let _ = conn.execute(
+                "ALTER TABLE schedules ADD COLUMN target TEXT NOT NULL DEFAULT ''",
                 [],
-            )
-            .map_err(|e| e.to_string())?;
+            );
+            crate::goals::initialize(&conn)?;
+            if conn
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('schedules') WHERE name='profile_id'",
+                    [],
+                    |row| row.get::<_, u32>(0),
+                )
+                .map_err(|e| e.to_string())?
+                == 0
+            {
+                conn.execute(
+                    "ALTER TABLE schedules ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'general'",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        Ok(Self { db })
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
-        Self::open(Path::new(":memory:"))
+        let db =
+            crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(|e| e.to_string())?;
+        Self::finish_open(db)
     }
 
     pub fn create(
@@ -395,7 +398,7 @@ impl ScheduleStore {
     }
 
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
-        self.conn.lock().map_err(|e| format!("lock: {e}"))
+        self.db.lock()
     }
 }
 

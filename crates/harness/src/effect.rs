@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
 #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[path = "storage/effect.rs"]
@@ -73,21 +73,11 @@ impl EffectLedger {
 
 #[derive(Debug)]
 struct SqliteEffectLedger {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl SqliteEffectLedger {
-    fn open(path: &Path) -> Result<Self, String> {
-        Self::initialize(Connection::open(path).map_err(ledger_error)?)
-    }
-
-    fn open_in_memory() -> Result<Self, String> {
-        Self::initialize(Connection::open_in_memory().map_err(ledger_error)?)
-    }
-
-    fn initialize(conn: Connection) -> Result<Self, String> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS effect_records (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS effect_records (
                  key TEXT NOT NULL PRIMARY KEY,
                  intent_id TEXT NOT NULL,
                  status TEXT NOT NULL,
@@ -99,16 +89,20 @@ impl SqliteEffectLedger {
                      OR (status IN ('completed', 'reconciled')
                          AND result_ref IS NOT NULL AND completed_at IS NOT NULL)
                  )
-             );",
-        )
-        .map_err(ledger_error)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+             );";
+
+    fn open(path: &Path) -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA).map_err(ledger_error)?;
+        Ok(Self { db })
+    }
+
+    fn open_in_memory() -> Result<Self, String> {
+        let db = crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA).map_err(ledger_error)?;
+        Ok(Self { db })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        self.conn.lock().map_err(ledger_error)
+        self.db.lock()
     }
 
     fn begin(&self, key: &str, intent_id: &str) -> Result<EffectBegin, String> {

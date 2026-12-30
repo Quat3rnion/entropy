@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, MutexGuard};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -195,7 +195,7 @@ InteractionStore(InteractionStorage, SqliteInteractionStore) -> String;
 
 #[derive(Debug)]
 struct SqliteInteractionStore {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
     changed: Condvar,
 }
 
@@ -247,8 +247,8 @@ fn db_error(error: rusqlite::Error) -> String {
 
 impl SqliteInteractionStore {
     fn open(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(db_error)?;
-        conn.execute_batch(
+        let db = crate::sqlite::SqliteDb::open(
+            path,
             "CREATE TABLE IF NOT EXISTS interactions (
                  id TEXT PRIMARY KEY, kind TEXT NOT NULL, project_id TEXT NOT NULL,
                  card_id TEXT, session_id TEXT, agent TEXT NOT NULL, payload TEXT NOT NULL,
@@ -261,13 +261,13 @@ impl SqliteInteractionStore {
         )
         .map_err(db_error)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            db,
             changed: Condvar::new(),
         })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        self.conn.lock().map_err(|err| err.to_string())
+        self.db.lock()
     }
 
     fn create(

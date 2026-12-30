@@ -12,7 +12,6 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
 use uuid::Uuid;
 
 #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
@@ -253,19 +252,11 @@ impl Journal {
 
 #[derive(Debug)]
 struct SqliteJournal {
-    conn: Mutex<Connection>,
+    db: crate::sqlite::SqliteDb,
 }
 
 impl SqliteJournal {
-    fn open_in_memory() -> Result<Self, JournalError> {
-        Self::open(Path::new(":memory:"))
-    }
-
-    fn open(path: &Path) -> Result<Self, JournalError> {
-        let conn = Connection::open(path).map_err(|e| JournalError::Io(e.to_string()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS intents (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS intents (
                  id TEXT PRIMARY KEY, card_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
                  tool TEXT NOT NULL, args TEXT NOT NULL, revision_before TEXT NOT NULL,
                  state TEXT NOT NULL, recorded_at TEXT NOT NULL
@@ -285,18 +276,22 @@ impl SqliteJournal {
              CREATE TABLE IF NOT EXISTS questions (
                  id TEXT PRIMARY KEY, card_id TEXT NOT NULL, prompt TEXT NOT NULL,
                  answer TEXT, unread INTEGER NOT NULL, asked_at TEXT NOT NULL
-             );",
-        )
-        .map_err(|e| JournalError::Io(e.to_string()))?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+             );";
+
+    fn open_in_memory() -> Result<Self, JournalError> {
+        let db = crate::sqlite::SqliteDb::open_in_memory(Self::SCHEMA)
+            .map_err(|e| JournalError::Io(e.to_string()))?;
+        Ok(Self { db })
+    }
+
+    fn open(path: &Path) -> Result<Self, JournalError> {
+        let db = crate::sqlite::SqliteDb::open(path, Self::SCHEMA)
+            .map_err(|e| JournalError::Io(e.to_string()))?;
+        Ok(Self { db })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, JournalError> {
-        self.conn
-            .lock()
-            .map_err(|e| JournalError::Io(format!("lock: {e}")))
+        self.db.lock_err(JournalError::Io)
     }
 
     fn begin_intent(
