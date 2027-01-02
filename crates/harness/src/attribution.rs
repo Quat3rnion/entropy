@@ -24,6 +24,21 @@ pub struct Delta {
     pub recorded_at: DateTime<Utc>,
 }
 
+/// True when the chronological delta log produces a net change on any path.
+/// An edit that is later reverted to its original base revision has zero net
+/// change even though `deltas` is non-empty.
+pub(crate) fn has_net_changes(deltas: &[Delta]) -> bool {
+    let mut by_path: std::collections::BTreeMap<&str, (&Revision, &Revision)> =
+        std::collections::BTreeMap::new();
+    for delta in deltas {
+        by_path
+            .entry(&delta.path)
+            .and_modify(|(_, last)| *last = &delta.result_revision)
+            .or_insert((&delta.base_revision, &delta.result_revision));
+    }
+    by_path.values().any(|(base, result)| base != result)
+}
+
 /// Attribution failures that must be reported, never guessed around.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttributionError {

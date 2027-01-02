@@ -33,6 +33,12 @@ impl Corrections {
         self.open = None;
     }
 
+    /// Executing a tool ends the pending openui correction context so a later
+    /// unrelated failure cannot restore an earlier reply.
+    pub(super) fn clear_open(&mut self) {
+        self.open = None;
+    }
+
     /// Records the reply and the request, and returns the request. A waiting
     /// message, a Stop and every limit of the run come first.
     pub(super) fn request(&mut self, reply: &Reply<'_, '_>) -> Result<Option<String>, AgentError> {

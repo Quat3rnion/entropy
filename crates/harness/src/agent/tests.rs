@@ -188,3 +188,41 @@ mod transcript_recording_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn parallel_path_conflict_normalizes_lexical_segments() {
+    let tools = ToolRegistry::builtins();
+    let calls = vec![
+        ToolCall {
+            id: "1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "./src/sub/../lib.rs"}),
+        },
+        ToolCall {
+            id: "2".into(),
+            name: "attributed_edit".into(),
+            arguments: serde_json::json!({"path": "src//lib.rs", "old_string": "a", "new_string": "b"}),
+        },
+    ];
+    assert!(
+        parallel_path_conflict(&calls, &tools),
+        "lexically identical paths with read+write must conflict"
+    );
+    let two_reads = vec![
+        ToolCall {
+            id: "1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "./src/sub/../lib.rs"}),
+        },
+        ToolCall {
+            id: "2".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "src//lib.rs"}),
+        },
+    ];
+    assert!(
+        !parallel_path_conflict(&two_reads, &tools),
+        "two reads to the same normalized path may run in parallel"
+    );
+}

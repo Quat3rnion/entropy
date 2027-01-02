@@ -2839,7 +2839,8 @@ fn run_card_inner(
         }
     };
     let mut no_change = no_change.into_inner().map_err(|e| e.to_string())?;
-    if let Some(reason) = no_change.take_if(|_| deltas.is_empty() && !folder) {
+    let has_net_changes = crate::attribution::has_net_changes(&deltas);
+    if let Some(reason) = no_change.take_if(|_| !has_net_changes && !folder) {
         let _handoff = begin(Stage::Handoff)?;
         let checks = json!({"regression":"not_run","base":"not_run","human_review_required":true});
         controller
@@ -2962,7 +2963,7 @@ fn run_card_inner(
     };
     let sandbox = crate::verifier::card_verifier(sandbox, project_mode);
     if let Some(bridge) = ssh_bridge.as_ref() {
-        let claim = no_change.filter(|_| deltas.is_empty()).or_else(|| {
+        let claim = no_change.filter(|_| !has_net_changes).or_else(|| {
             controller
                 .sessions
                 .last_assistant(&session.id)
@@ -2983,7 +2984,7 @@ fn run_card_inner(
         );
     }
     if folder {
-        let claim = no_change.filter(|_| deltas.is_empty()).or_else(|| {
+        let claim = no_change.filter(|_| !has_net_changes).or_else(|| {
             controller
                 .sessions
                 .last_assistant(&session.id)

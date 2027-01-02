@@ -337,3 +337,105 @@ fn a_repeated_successful_edit_is_not_nudged() {
     );
     assert_eq!(steps.len(), 3);
 }
+
+/// Repeating an identical 2-read parallel batch 8 times triggers the repeat
+/// nudge on batch 3, redirects inspections starting at batch 6, and stops at 8.
+#[test]
+fn parallel_read_batches_trigger_repeat_and_inspection_guards() {
+    struct BatchScript {
+        turn: AtomicUsize,
+        seen: Arc<std::sync::Mutex<Vec<Vec<(String, String)>>>>,
+    }
+    impl ModelAdapter for BatchScript {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            let batch_results: Vec<(String, String)> = messages
+                .iter()
+                .rev()
+                .take_while(|m| matches!(m, ModelMessage::ToolResult { .. }))
+                .filter_map(|m| match m {
+                    ModelMessage::ToolResult { id, output } => Some((id.clone(), output.clone())),
+                    _ => None,
+                })
+                .collect();
+            if !batch_results.is_empty() {
+                self.seen.lock().unwrap().push(batch_results);
+            }
+            let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+            if turn < 10 {
+                Ok(ModelResponse::ToolCalls(vec![
+                    ToolCall {
+                        id: format!("a-{turn}"),
+                        name: "read".into(),
+                        arguments: json!({"path": "a.txt"}),
+                    },
+                    ToolCall {
+                        id: format!("b-{turn}"),
+                        name: "read".into(),
+                        arguments: json!({"path": "b.txt"}),
+                    },
+                ]))
+            } else {
+                Ok(ModelResponse::Text("done".into()))
+            }
+        }
+    }
+
+    let repo = DisposableRepo::new("loop-guard-parallel");
+    repo.write("a.txt", "alpha\n");
+    repo.write("b.txt", "beta\n");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let script = BatchScript {
+        turn: AtomicUsize::new(0),
+        seen: seen.clone(),
+    };
+    let result = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(script)]),
+        ToolRegistry::builtins(),
+    )
+    .run(
+        "inspect both files",
+        ProjectPolicy::scripted(),
+        &context(&repo),
+    );
+    let err = result.expect_err("batch 8 must stop on identical inspections");
+    assert!(
+        err.to_string().contains("identical inspections"),
+        "unexpected error: {err}"
+    );
+    let batches = seen.lock().unwrap();
+    assert_eq!(
+        batches.len(),
+        7,
+        "should stop before sending batch 9 (after batch 8 ran)"
+    );
+    assert!(
+        batches[0].iter().all(|(_, out)| !out.contains(NUDGE)),
+        "batch 1 must not nudge"
+    );
+    assert!(
+        batches[1].iter().all(|(_, out)| !out.contains(NUDGE)),
+        "batch 2 must not nudge"
+    );
+    assert!(
+        batches[2].iter().all(|(_, out)| out.contains(NUDGE)),
+        "batch 3 must carry repeat nudge: {:?}",
+        batches[2]
+    );
+    assert!(
+        batches[4]
+            .iter()
+            .all(|(_, out)| !out.contains("Duplicate inspection omitted")),
+        "batch 5 must not redirect yet: {:?}",
+        batches[4]
+    );
+    assert!(
+        batches[5]
+            .iter()
+            .all(|(_, out)| out.contains("Duplicate inspection omitted")),
+        "batch 6 must redirect duplicate inspection: {:?}",
+        batches[5]
+    );
+}

@@ -31,20 +31,121 @@ pub(super) fn provider_context_refusal(error: &AgentError) -> bool {
         .any(|marker| detail.contains(marker))
 }
 
+/// Strict allowlist of pure read-only, idempotent tools that may execute
+/// concurrently within one model turn. Workspace, board, memory, schedule,
+/// subagent, plugin, shell, and network-mutation tools run serially so
+/// EffectLedger, checkpoints, and ordering invariants hold.
+pub(super) fn is_parallel_read_only_tool(name: &str, args: &Value) -> bool {
+    crate::event_memory::is_tool(name)
+        || matches!(
+            name,
+            "read"
+                | "glob"
+                | "grep"
+                | "symbol_navigation"
+                | "board_inspect"
+                | "docs_list"
+                | "docs_search"
+                | "docs_read"
+                | "skills_list"
+                | "skill_view"
+                | "handbook_search"
+                | "repo_map"
+                | "agents_list"
+                | "agent_show"
+                | "tool_catalog"
+                | "settings_show"
+                | "profiles_list"
+                | "profile_show"
+                | "permissions_show"
+                | "usage_show"
+                | "recipes_list"
+                | "providers_list"
+                | "card_transcript_read"
+                | "memory_search"
+        )
+        || (name == "ast"
+            && args["action"] == "search"
+            && args.get("rewrite").is_none()
+            && args["apply"] != true)
+}
+
+pub(super) fn is_inspection_call(call: &ToolCall) -> bool {
+    matches!(call.name.as_str(), "read" | "grep" | "glob")
+        || (call.name == "managed_shell"
+            && call.arguments["command"].as_str().is_some_and(|cmd| {
+                matches!(
+                    cmd.split_whitespace().next(),
+                    Some("sed" | "cat" | "head" | "grep" | "rg")
+                )
+            }))
+}
+
+pub(super) fn record_skill_view_use(
+    upkeep_scope: Option<(
+        crate::tools::InteractionContext<'_>,
+        &crate::profiles::Profile,
+    )>,
+    attempt_id: &str,
+    tool_name: &str,
+    output: &str,
+) {
+    if tool_name != "skill_view" {
+        return;
+    }
+    if let Some((scope, p)) = upkeep_scope {
+        let data = serde_json::from_str::<Value>(output).unwrap_or_default();
+        if let (Some(id), Some(version)) = (data["id"].as_str(), data["version"].as_str()) {
+            scope
+                .controller
+                .record_skill_uses(p, attempt_id, &[(id.into(), version.into())]);
+        }
+    }
+}
+
+fn normalize_lexical_path(path: &str) -> String {
+    use std::path::{Component, Path};
+    let mut absolute = false;
+    let mut parts: Vec<String> = Vec::new();
+    for component in Path::new(path.trim()).components() {
+        match component {
+            Component::Prefix(prefix) => parts.push(prefix.as_os_str().to_string_lossy().into()),
+            Component::RootDir => absolute = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(parts.last(), Some(last) if last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(part) => parts.push(part.to_string_lossy().into()),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
 /// True when two calls in a batch touch the same file path and at least one
 /// writes to the workspace (e.g. two edits to the same file, or an edit and a
 /// read of the same file). Such batches must run serially to avoid base
 /// revision races.
 pub(super) fn parallel_path_conflict(calls: &[ToolCall], tools: &ToolRegistry) -> bool {
-    let mut touched: HashMap<&str, bool> = HashMap::new();
+    let mut touched: HashMap<String, bool> = HashMap::new();
     for call in calls {
         let writes = tools.may_write_workspace(&call.name, &call.arguments);
         if let Some(path) = call.arguments["path"]
             .as_str()
             .filter(|p| !p.trim().is_empty())
         {
-            let normalized = path.trim().trim_start_matches("./");
-            if let Some(&prev_writes) = touched.get(normalized) {
+            let normalized = normalize_lexical_path(path);
+            if let Some(&prev_writes) = touched.get(&normalized) {
                 if writes || prev_writes {
                     return true;
                 }

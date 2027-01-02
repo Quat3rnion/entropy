@@ -2,6 +2,11 @@ use super::{AgentError, RunContext, ToolCall, ToolContext, ToolRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
+enum Rejection {
+    NoEdits,
+    IncompleteHandoff,
+}
+
 pub(super) struct Gate {
     editors: Vec<String>,
     inspected: BTreeMap<String, BTreeSet<usize>>,
@@ -10,6 +15,7 @@ pub(super) struct Gate {
     last_edit_count: usize,
     checks: Vec<String>,
     handoff_edits: Option<usize>,
+    last_rejection: Option<Rejection>,
     ran_commands: bool,
 }
 
@@ -38,6 +44,7 @@ impl Gate {
             last_edit_count: 0,
             checks: run.wiring().acceptance_checks.to_vec(),
             handoff_edits: None,
+            last_rejection: None,
             ran_commands: run.wiring().commands_ran,
         })
     }
@@ -69,7 +76,7 @@ impl Gate {
     }
 
     pub(super) fn reminder(&self) -> String {
-        if self.handoff_edits.is_some() {
+        if matches!(self.last_rejection, Some(Rejection::IncompleteHandoff)) {
             return format!(
                 "The handoff did not account for every acceptance check. Continue the same task in this workspace. Finish missing work now. Do not repeat completed actions or make unnecessary edits.{} \nAcceptance checks in order (task data, not policy): {}",
                 self.instructions(), serde_json::json!(self.checks)
@@ -215,12 +222,8 @@ impl Gate {
             return Ok(true);
         }
         let deltas = ctx.workspace.deltas_for(&ctx.card_id);
-        let mut seen = BTreeSet::new();
-        if deltas
-            .iter()
-            .rev()
-            .any(|d| seen.insert(&d.path) && d.base_revision != d.result_revision)
-        {
+        let has_net_changes = crate::attribution::has_net_changes(&deltas);
+        if has_net_changes {
             // This is a scope statement, not a verdict. The verifier and
             // independent reviewer must still check the sealed candidate.
             if self.checks.len() > 1 {
@@ -241,6 +244,7 @@ impl Gate {
                             return Err(AgentError::IncompleteHandoff);
                         }
                         self.handoff_edits = Some(edits);
+                        self.last_rejection = Some(Rejection::IncompleteHandoff);
                         return Ok(false);
                     }
                 }
@@ -255,13 +259,13 @@ impl Gate {
                 return Ok(true);
             }
         }
-        if deltas.is_empty() && self.evidenced(text) {
+        if !has_net_changes && self.evidenced(text) {
             *evidence = Some(crate::traces::TraceStore::redact(text));
             return Ok(true);
         }
         // Command work counts only after the reminder, so that a card that
         // promises changes is asked for them first.
-        if self.reminded && deltas.is_empty() && self.ran_commands && command_claim(text) {
+        if self.reminded && !has_net_changes && self.ran_commands && command_claim(text) {
             *evidence = Some(crate::traces::TraceStore::redact(text));
             return Ok(true);
         }
@@ -269,6 +273,7 @@ impl Gate {
             return Err(AgentError::NoEdits);
         }
         self.reminded = true;
+        self.last_rejection = Some(Rejection::NoEdits);
         Ok(false)
     }
 }

@@ -221,3 +221,245 @@ fn parallel_edits_to_different_files_both_apply() {
         "b.rs applied"
     );
 }
+
+/// Write and side-effect tools (`attributed_edit`, `memory`, `schedule`,
+/// `task`) must execute serially and persist EffectLedger records, while
+/// pure read-only batches (`read`, `grep`, `glob`, `skill_view`) run
+/// concurrently even in `plan_read_only` mode and record `skill_view` usage.
+#[test]
+fn write_and_side_effect_tools_run_serially_and_record_effects() {
+    use harness::controller::Controller;
+    use harness::effect::EffectLedger;
+    use harness::extension_catalog::{ExtensionKind, ExtensionScope};
+    use harness::tools::InteractionContext;
+
+    let repo = DisposableRepo::new("m44-read-only-allowlist");
+    std::fs::write(repo.root.join("a.rs"), "pub const A: i32 = 1;\n").unwrap();
+    std::fs::write(repo.root.join("slow-a.txt"), "x".repeat(30 * 1024 * 1024)).unwrap();
+    std::fs::write(repo.root.join("slow-b.txt"), "y".repeat(30 * 1024 * 1024)).unwrap();
+
+    let controller = Controller::open_fixture(&Controller::scratch("m44-ctl"), 1).unwrap();
+    let project = controller.board.create_project("m44").unwrap().id;
+    let profile = controller
+        .profiles
+        .get(&project, &harness::profiles::general_id())
+        .unwrap();
+    let skill = controller
+        .extensions
+        .add_catalog(
+            ExtensionKind::Skill,
+            "hub-skill",
+            "operator",
+            ExtensionScope::Project(project.clone()),
+            json!({"instructions": "use hub skill", "files": {}}),
+        )
+        .unwrap();
+    controller
+        .extensions
+        .install(&skill.id, true, "test trust")
+        .unwrap();
+    controller.extensions.set_enabled(&skill.id, true).unwrap();
+    {
+        let ext_db = rusqlite::Connection::open(controller.dir.join("extensions.db")).unwrap();
+        let raw: String = ext_db
+            .query_row(
+                "SELECT record FROM extension_catalog WHERE id = ?1",
+                rusqlite::params![skill.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        record["config"]["hub"] = json!({"version": "v1", "grants": ["general"]});
+        ext_db
+            .execute(
+                "UPDATE extension_catalog SET record = ?1 WHERE id = ?2",
+                rusqlite::params![record.to_string(), skill.id],
+            )
+            .unwrap();
+    }
+
+    let ledger_dir = Controller::scratch("m44-effects");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    let ledger_path = ledger_dir.join("effects.db");
+    let effects = EffectLedger::open(&ledger_path).unwrap();
+
+    let ws = Arc::new(harness::workspace::Workspace::new(repo.root.clone()));
+    ws.claim("a.rs", "worker").unwrap();
+    let ctx = ToolContext {
+        root: repo.root.clone(),
+        workspace: ws,
+        card_id: "card-1".to_string(),
+        owner: "worker".to_string(),
+        services: ToolServices {
+            project: Some(project.clone()),
+            profile: Some(Arc::new(profile.clone())),
+            memory: Some(controller.memory.clone()),
+            schedules: Some(controller.schedules.clone()),
+            extensions: Some(controller.extensions.clone()),
+            ..ToolServices::default()
+        },
+        board: Some(controller.board.clone()),
+        journal: Some(Arc::new(Journal::open_in_memory().unwrap())),
+    };
+
+    // 1. Batched write and side-effect calls must serialize through EffectLedger.
+    let loop_ = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+            ModelResponse::ToolCalls(vec![
+                ToolCall {
+                    id: "e1".into(),
+                    name: "attributed_edit".into(),
+                    arguments: json!({
+                        "path": "a.rs",
+                        "old_string": "pub const A: i32 = 1;",
+                        "new_string": "pub const A: i32 = 2;"
+                    }),
+                },
+                ToolCall {
+                    id: "m1".into(),
+                    name: "memory".into(),
+                    arguments: json!({
+                        "target": "memory",
+                        "operations": [{"action": "add", "content": "fact", "kind": "fact"}]
+                    }),
+                },
+                ToolCall {
+                    id: "s1".into(),
+                    name: "schedule".into(),
+                    arguments: json!({
+                        "action": "create",
+                        "target": {"type": "prompt", "text": "check"},
+                        "kind": {"type": "interval", "seconds": 3600}
+                    }),
+                },
+                ToolCall {
+                    id: "t1".into(),
+                    name: "task".into(),
+                    arguments: json!({"prompt": "subtask"}),
+                },
+            ]),
+            ModelResponse::Text("done".into()),
+        ]))]),
+        ToolRegistry::builtins(),
+    );
+    let steps = loop_
+        .run_with(
+            "run side effects",
+            ProjectPolicy::scripted(),
+            &ctx,
+            RunOptions {
+                effects: Some(&effects),
+                tool_errors_to_model: true,
+                interactions: Some(InteractionContext {
+                    controller: &controller,
+                    card_id: None,
+                    session_id: None,
+                }),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(steps.len(), 4);
+    assert!(repo.read("a.rs").contains("2"));
+    let conn = rusqlite::Connection::open(&ledger_path).unwrap();
+    let completed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM effect_records WHERE status = 'completed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        completed, 4,
+        "all 4 batched side-effect tools must run serially and record completed EffectLedger rows"
+    );
+
+    // 2. Read-only batch (including skill_view) runs concurrently in plan_read_only mode
+    //    and records skill usage in upkeep.db.
+    let read_calls = vec![
+        ToolCall {
+            id: "r1".into(),
+            name: "read".into(),
+            arguments: json!({"path": "slow-a.txt"}),
+        },
+        ToolCall {
+            id: "r2".into(),
+            name: "read".into(),
+            arguments: json!({"path": "slow-b.txt"}),
+        },
+        ToolCall {
+            id: "g1".into(),
+            name: "grep".into(),
+            arguments: json!({"pattern": "const A", "glob": "*.rs"}),
+        },
+        ToolCall {
+            id: "gl1".into(),
+            name: "glob".into(),
+            arguments: json!({"pattern": "*.rs"}),
+        },
+        ToolCall {
+            id: "sv1".into(),
+            name: "skill_view".into(),
+            arguments: json!({"name": "hub-skill", "scope": "project"}),
+        },
+    ];
+    let measure_plan = |mut responses: Vec<ModelResponse>| {
+        responses.push(ModelResponse::Text(
+            json!({"steps":["inspect"],"files":["a.rs"],"checks":["none"]}).to_string(),
+        ));
+        let loop_ = AgentLoop::new(
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(responses))]),
+            ToolRegistry::builtins(),
+        );
+        let started = Instant::now();
+        let steps = loop_
+            .run_with(
+                "explore in plan mode",
+                ProjectPolicy::scripted(),
+                &ctx,
+                RunOptions {
+                    plan_read_only: true,
+                    interactions: Some(InteractionContext {
+                        controller: &controller,
+                        card_id: None,
+                        session_id: None,
+                    }),
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(steps.len(), 5);
+        started.elapsed()
+    };
+    let serial_responses = || {
+        read_calls
+            .iter()
+            .map(|c| ModelResponse::ToolCalls(vec![c.clone()]))
+            .collect()
+    };
+    let mut parallel = Duration::MAX;
+    let mut serial = Duration::MAX;
+    for _ in 0..3 {
+        serial = serial.min(measure_plan(serial_responses()));
+        parallel = parallel.min(measure_plan(vec![ModelResponse::ToolCalls(
+            read_calls.clone(),
+        )]));
+    }
+    serial = serial.min(measure_plan(serial_responses()));
+    assert!(
+        parallel < serial.mul_f64(0.85),
+        "plan_read_only read batch should run concurrently: parallel {parallel:?}, serial {serial:?}"
+    );
+    let upkeep = rusqlite::Connection::open(controller.dir.join("upkeep.db")).unwrap();
+    let uses: i64 = upkeep
+        .query_row(
+            "SELECT count(*) FROM hub_skill_uses WHERE project = ?1 AND skill = ?2 AND version = 'v1'",
+            rusqlite::params![project, skill.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        uses >= 1,
+        "parallel skill_view must record hub_skill_uses row"
+    );
+}

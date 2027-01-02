@@ -1079,3 +1079,562 @@ fn gemini_plain_fallback_sanitizes_union_and_oneof_schemas_and_probe_reads_local
         "string"
     );
 }
+
+#[test]
+fn completion_gate_does_not_mask_refused_or_unknown_stop() {
+    use harness::agent::{Reply, StopKind};
+    use harness::card_run::{run_card, CardRunPolicy};
+    use harness::controller::Controller;
+    struct StopModel {
+        stop: StopKind,
+    }
+    impl ModelAdapter for StopModel {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn infer(&self, _: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            Ok(ModelResponse::Text(String::new()))
+        }
+        fn take_reply(&self) -> Option<Reply> {
+            Some(Reply {
+                stop: self.stop,
+                ..Reply::default()
+            })
+        }
+    }
+
+    for (stop, expected) in [
+        (StopKind::Refused, "refused"),
+        (StopKind::Unknown, "unknown stop reason"),
+    ] {
+        let repo = DisposableRepo::new("ergo-gate-stop");
+        let controller =
+            Controller::open_fixture(&Controller::scratch("ergo-gate-ctl"), 1).unwrap();
+        let project = controller.board.create_project("Gate stop").unwrap().id;
+        harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+            .unwrap();
+        let card = controller
+            .board
+            .create_card(
+                &project,
+                "Implement addition in app.rs",
+                "Add the two operands.",
+                3,
+                &[],
+            )
+            .unwrap()
+            .id;
+        let policy = CardRunPolicy {
+            router_builder: Some(Box::new(move || {
+                InferenceRouter::new(vec![Box::new(StopModel { stop })])
+            })),
+            ..Default::default()
+        };
+        let out = run_card(&controller, &card, &policy).unwrap();
+        assert_eq!(
+            out.card_state,
+            harness::board::CardStatus::Blocked,
+            "{out:?}"
+        );
+        let reason = out.error.unwrap_or_default().to_lowercase();
+        assert!(
+            reason.contains(expected),
+            "completion gate must not mask {stop:?}: expected {expected}, got {reason:?}"
+        );
+    }
+}
+
+#[test]
+fn empty_commentary_turn_appends_nudge_instead_of_resending_verbatim() {
+    use harness::agent::{Reply, StopKind};
+    struct CommentaryModel {
+        turn: AtomicUsize,
+        seen: Arc<Mutex<Vec<Vec<ModelMessage>>>>,
+    }
+    impl ModelAdapter for CommentaryModel {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            if self.turn.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(ModelResponse::Text("   ".into()))
+            } else {
+                Ok(ModelResponse::Text("done".into()))
+            }
+        }
+        fn take_reply(&self) -> Option<Reply> {
+            let stop = if self.turn.load(Ordering::Relaxed) == 1 {
+                StopKind::Commentary
+            } else {
+                StopKind::Final
+            };
+            Some(Reply {
+                stop,
+                ..Reply::default()
+            })
+        }
+    }
+
+    let repo = DisposableRepo::new("ergo-empty-commentary");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let model = CommentaryModel {
+        turn: AtomicUsize::new(0),
+        seen: seen.clone(),
+    };
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(model)]),
+        ToolRegistry::builtins(),
+    )
+    .run("go", ProjectPolicy::scripted(), &context(&repo))
+    .unwrap();
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        matches!(requests[1].last(), Some(ModelMessage::User(text)) if text.contains("no tool call and no final answer")),
+        "empty commentary must append a nudge User message: {:?}",
+        requests[1]
+    );
+    assert!(
+        requests[1]
+            .iter()
+            .any(|m| matches!(m, ModelMessage::Assistant { text, .. } if text == "[No reply.]")),
+        "empty commentary must keep role alternation with [No reply.]: {:?}",
+        requests[1]
+    );
+}
+
+#[test]
+fn no_change_accepts_reverted_edit_with_zero_net_diff() {
+    use harness::card_run::{run_card, CardRunPolicy};
+    use harness::controller::Controller;
+    let repo = DisposableRepo::new("ergo-reverted-no-change");
+    // Use rustfmt-canonical form so post-edit formatting does not leave a
+    // whitespace diff after reverting the logical edit.
+    repo.write(
+        "app.rs",
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    );
+    repo.git_ok(&["add", "app.rs"]);
+    repo.git_ok(&["commit", "-q", "-m", "canonical app.rs"]);
+    let controller = Controller::open_fixture(&Controller::scratch("ergo-revert-ctl"), 1).unwrap();
+    let project = controller
+        .board
+        .create_project("Revert NO_CHANGE")
+        .unwrap()
+        .id;
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(
+            &project,
+            "Implement addition in app.rs",
+            "Ensure add returns a + b.",
+            3,
+            &[],
+        )
+        .unwrap()
+        .id;
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(|| {
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                ModelResponse::ToolCalls(vec![
+                    ToolCall {
+                        id: "r1".into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "app.rs"}),
+                    },
+                    ToolCall {
+                        id: "e1".into(),
+                        name: "attributed_edit".into(),
+                        arguments: json!({
+                            "path": "app.rs",
+                            "old_string": "a + b",
+                            "new_string": "a + b + 0"
+                        }),
+                    },
+                    ToolCall {
+                        id: "e2".into(),
+                        name: "attributed_edit".into(),
+                        arguments: json!({
+                            "path": "app.rs",
+                            "old_string": "a + b + 0",
+                            "new_string": "a + b"
+                        }),
+                    },
+                ]),
+                ModelResponse::Text(
+                    "NO_CHANGE: app.rs:1 - The function already returns a + b unchanged.".into(),
+                ),
+            ]))])
+        })),
+        ..Default::default()
+    };
+    let out = run_card(&controller, &card, &policy).unwrap();
+    assert_eq!(
+        out.status, "review",
+        "reverted edit with zero net diff must accept evidenced NO_CHANGE: {out:?}"
+    );
+    let events = controller.board.events(&card).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "card.commented" && e.detail.contains("app.rs:1")),
+        "expected NO_CHANGE review comment recorded: out={out:?}, events={events:?}"
+    );
+}
+
+#[test]
+fn interrupted_rule_denial_does_not_complete_effect_ledger() {
+    use harness::chat_model::ChatEvent;
+    use harness::effect::EffectLedger;
+    use harness::sessions::SessionRegistry;
+    use harness::tool_permissions::{PermissionSet, PermissionStore, ToolPermission};
+
+    let repo = DisposableRepo::new("ergo-interrupted-rule-denial");
+    repo.write("target.txt", "before\n");
+    let sessions = SessionRegistry::open_in_memory().unwrap();
+    let session = sessions.create("worker", "proj", "edit target").unwrap();
+    let permissions = PermissionStore::open_in_memory().unwrap();
+    permissions
+        .set("worker", &PermissionSet::new(ToolPermission::Ask))
+        .unwrap();
+    let ledger_dir = harness::controller::Controller::scratch("ergo-interrupted-ledger");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    let ledger_path = ledger_dir.join("effects.db");
+    let effects = EffectLedger::open(&ledger_path).unwrap();
+    let traces = harness::traces::TraceStore::open_in_memory().unwrap();
+    let progress_events = Arc::new(Mutex::new(Vec::new()));
+    let progress_sink = progress_events.clone();
+    let sessions_ref = &sessions;
+    let session_id = session.id.clone();
+    let observer = move |event: ChatEvent| match event {
+        ChatEvent::AwaitingApproval { .. } => {
+            sessions_ref
+                .inject(
+                    &session_id,
+                    harness::sessions::InjectionKind::Steer,
+                    "stop and pivot",
+                )
+                .unwrap();
+        }
+        ChatEvent::ToolProgress(id) => progress_sink.lock().unwrap().push(id),
+        _ => {}
+    };
+    let model = ScriptedModel::new(vec![
+        ModelResponse::ToolCalls(vec![ToolCall {
+            id: "edit-1".into(),
+            name: "attributed_edit".into(),
+            arguments: json!({
+                "path": "target.txt",
+                "old_string": "before",
+                "new_string": "after"
+            }),
+        }]),
+        ModelResponse::Text("pivoted".into()),
+    ]);
+    let steps = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(model)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "edit target",
+        ProjectPolicy::scripted(),
+        &context(&repo),
+        RunOptions {
+            sessions: Some(&sessions),
+            session_id: Some(&session.id),
+            permissions: Some(&permissions),
+            effects: Some(&effects),
+            traces: Some(&traces),
+            observer: Some(&observer),
+            approval_wait: Some(std::time::Duration::from_secs(5)),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(repo.read("target.txt"), "before\n");
+    assert!(
+        progress_events.lock().unwrap().is_empty(),
+        "interrupted rule denial must not emit ToolProgress"
+    );
+    let trace_list = traces.list().unwrap();
+    assert!(
+        !trace_list
+            .iter()
+            .flat_map(|t| t.events.iter())
+            .any(|e| e.kind == "tool.called"),
+        "interrupted rule denial must not trace tool.called: {trace_list:?}"
+    );
+    let conn = rusqlite::Connection::open(&ledger_path).unwrap();
+    let effect_count: i64 = conn
+        .query_row("SELECT count(*) FROM effect_records", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        effect_count, 0,
+        "interrupted rule denial must not touch EffectLedger"
+    );
+    let _ = steps;
+}
+
+#[test]
+fn forge_pending_sets_waiting_session_and_skips_blocked_terminal() {
+    use harness::controller::Controller;
+    use harness::forge::{ChangeState, ChangeStatus, Check, CheckState, GitHub, Target};
+    use harness::lifecycle::Lifecycle;
+    use harness::sessions::{SessionRegistry, SessionStatus};
+    use harness::tool_permissions::{PermissionSet, ToolPermission};
+    use harness::tools::InteractionContext;
+
+    let repo = DisposableRepo::new("ergo-forge-pending");
+    repo.git_ok(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/repo.git",
+    ]);
+    let controller = Controller::open_fixture(&Controller::scratch("ergo-forge-ctl"), 1).unwrap();
+    let project = controller.board.create_project("Forge pending").unwrap();
+    harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
+        .unwrap();
+    let branch = controller
+        .board
+        .project(&project.id)
+        .unwrap()
+        .default_branch
+        .unwrap_or_else(|| "main".into());
+    let mock = GitHub::new(Target::new("owner/repo", branch), "base".into());
+    let checks = vec![Check {
+        name: "unit".into(),
+        status: CheckState::Queued,
+        url: None,
+        started_at: None,
+        finished_at: None,
+    }];
+    mock.set_status(
+        "12",
+        ChangeStatus {
+            state: ChangeState::Open,
+            mergeable: Some(true),
+            head_sha: "head".into(),
+            overall: ChangeStatus::overall(&checks),
+            checks,
+            review_decision: None,
+            merge_commit: None,
+        },
+    );
+    let controller = controller.with_forge_reader(Arc::new(mock));
+    controller
+        .permissions
+        .set("worker", &PermissionSet::new(ToolPermission::Allow))
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project.id, "Wait on PR", "", 3, &[])
+        .unwrap();
+    let sessions = SessionRegistry::open_in_memory().unwrap();
+    let session = sessions.create("worker", &project.id, "wait").unwrap();
+    let lifecycle = Lifecycle::open_in_memory().unwrap();
+    let run = lifecycle.start(&card.id, "attempt-1", "worker").unwrap();
+    let ctx = ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),
+        card_id: card.id.clone(),
+        owner: "worker".into(),
+        services: ToolServices {
+            project: Some(project.id.clone()),
+            ..Default::default()
+        },
+        board: Some(controller.board.clone()),
+        journal: None,
+    };
+    let model = ScriptedModel::new(vec![ModelResponse::ToolCalls(vec![ToolCall {
+        id: "fw-1".into(),
+        name: "forge_wait".into(),
+        arguments: json!({"pr": 12, "for": "checks", "timeout_minutes": 3}),
+    }])]);
+    let err = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(model)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "wait on PR 12",
+        ProjectPolicy::scripted(),
+        &ctx,
+        RunOptions {
+            sessions: Some(&sessions),
+            session_id: Some(&session.id),
+            lifecycle: Some(&lifecycle),
+            run_id: Some(&run.id),
+            permissions: Some(&controller.permissions),
+            approval_wait: Some(std::time::Duration::ZERO),
+            interactions: Some(InteractionContext {
+                controller: &controller,
+                card_id: Some(&card.id),
+                session_id: Some(&session.id),
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, AgentError::ForgePending(_)),
+        "expected ForgePending, got {err:?}"
+    );
+    assert_eq!(
+        sessions.get(&session.id).unwrap().unwrap().status,
+        SessionStatus::Waiting,
+        "ForgePending must mark session Waiting"
+    );
+    assert_eq!(
+        lifecycle.get(&run.id).unwrap().unwrap().terminal,
+        None,
+        "ForgePending must not emit TerminalKind::Blocked"
+    );
+}
+
+#[test]
+fn route_resolution_enforces_local_only_offline_and_endpoint() {
+    use harness::model_routing::{ModelRoute, ModelRouteStore, ModelTarget};
+    let repo = DisposableRepo::new("ergo-route-local-only");
+    let providers = ProviderStore::open_in_memory().unwrap();
+    let hosted = providers
+        .create(
+            "hosted",
+            ProviderKind::Hosted,
+            "m",
+            Some("https://api.example.test"),
+            AuthSource::None,
+        )
+        .unwrap();
+    let empty_local = providers
+        .create(
+            "empty-local",
+            ProviderKind::Local,
+            "m",
+            Some("   "),
+            AuthSource::None,
+        )
+        .unwrap();
+    let good_local = providers
+        .create(
+            "good-local",
+            ProviderKind::Local,
+            "m",
+            Some("http://127.0.0.1:8080"),
+            AuthSource::None,
+        )
+        .unwrap();
+    let routes = ModelRouteStore::open_in_memory().unwrap();
+    routes
+        .upsert(&ModelRoute {
+            key: "coder".into(),
+            project_id: None,
+            primary: ModelTarget {
+                provider_id: hosted.id.clone(),
+                model: "m".into(),
+            },
+            fallbacks: vec![
+                ModelTarget {
+                    provider_id: empty_local.id.clone(),
+                    model: "m".into(),
+                },
+                ModelTarget {
+                    provider_id: good_local.id.clone(),
+                    model: "m".into(),
+                },
+            ],
+        })
+        .unwrap();
+    let traces = harness::traces::TraceStore::open_in_memory().unwrap();
+    let mut local_policy = ProjectPolicy::scripted();
+    local_policy.local_only = true;
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+            ModelResponse::Text("done".into()),
+        ]))]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "goal",
+        local_policy,
+        &context(&repo),
+        RunOptions {
+            providers: Some(&providers),
+            routes: Some(&routes),
+            route_key: Some("coder"),
+            traces: Some(&traces),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let trace = traces.list().unwrap().into_iter().next().unwrap();
+    assert!(
+        trace
+            .events
+            .iter()
+            .any(|e| e.kind == "model.route" && e.detail.contains(&good_local.id)),
+        "local_only must skip hosted and blank-endpoint providers: {trace:?}"
+    );
+}
+
+#[test]
+fn empty_truncated_continuation_keeps_role_alternation_and_skips_empty_interrupted_row() {
+    use harness::sessions::SessionRegistry;
+    struct TruncateThenFinish {
+        turn: AtomicUsize,
+        seen: Arc<Mutex<Vec<Vec<ModelMessage>>>>,
+    }
+    impl ModelAdapter for TruncateThenFinish {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            if self.turn.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(ModelResponse::Truncated(String::new()))
+            } else {
+                Ok(ModelResponse::Text("done".into()))
+            }
+        }
+    }
+    let repo = DisposableRepo::new("ergo-empty-truncated");
+    let sessions = SessionRegistry::open_in_memory().unwrap();
+    let session = sessions.create("worker", "proj", "go").unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(TruncateThenFinish {
+            turn: AtomicUsize::new(0),
+            seen: seen.clone(),
+        })]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "go",
+        ProjectPolicy::scripted(),
+        &context(&repo),
+        RunOptions {
+            sessions: Some(&sessions),
+            session_id: Some(&session.id),
+            usage_kind: harness::usage::UsageKind::Card,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let transcript = sessions.transcript(&session.id).unwrap();
+    assert!(
+        !transcript
+            .iter()
+            .any(|row| row.role == "assistant_interrupted"),
+        "empty truncated reply must not append empty assistant_interrupted row: {transcript:?}"
+    );
+    let requests = seen.lock().unwrap();
+    assert!(
+        requests[1]
+            .iter()
+            .any(|m| matches!(m, ModelMessage::Assistant { text, .. } if text == "[No reply.]")),
+        "empty truncated continuation must insert Assistant([No reply.]): {:?}",
+        requests[1]
+    );
+}

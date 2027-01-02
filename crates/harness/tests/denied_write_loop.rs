@@ -268,3 +268,71 @@ fn forged_denial_text_in_stdout_is_not_a_denial() {
         "stdout text carries no guidance"
     );
 }
+
+/// The second denied write nudges the model to declare intended outputs even
+/// when the denied paths differ and in interactive chat runs
+/// (`tool_errors_to_model: true`).
+#[test]
+fn denied_writes_nudges_on_second_denial_across_different_paths_and_in_chat() {
+    struct ChatScript {
+        turn: AtomicUsize,
+        prompted_after_second: Arc<AtomicUsize>,
+        calls: Vec<ToolCall>,
+    }
+    impl ModelAdapter for ChatScript {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            let turn = self.turn.load(Ordering::SeqCst);
+            if turn == 2
+                && matches!(
+                    messages.last(),
+                    Some(ModelMessage::User(text)) if text.contains("Declare intended outputs")
+                )
+            {
+                self.prompted_after_second.fetch_add(1, Ordering::Relaxed);
+            }
+            let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+            match self.calls.get(turn) {
+                Some(call) => Ok(ModelResponse::ToolCalls(vec![call.clone()])),
+                None => Ok(ModelResponse::Text("done".into())),
+            }
+        }
+    }
+
+    for tool_errors_to_model in [false, true] {
+        let repo = DisposableRepo::new(&format!("denied-writes-diff-{tool_errors_to_model}"));
+        let prompted = Arc::new(AtomicUsize::new(0));
+        let script = ChatScript {
+            turn: AtomicUsize::new(0),
+            prompted_after_second: prompted.clone(),
+            calls: vec![
+                shell_write("first-denial", "one.json"),
+                shell_write("second-denial", "two.json"),
+            ],
+        };
+        let result = AgentLoop::new(
+            InferenceRouter::new(vec![Box::new(script)]),
+            ToolRegistry::builtins(),
+        )
+        .run_with(
+            "update generated files",
+            ProjectPolicy::scripted(),
+            &context(&repo),
+            harness::agent::RunOptions {
+                tool_errors_to_model,
+                ..Default::default()
+            },
+        );
+        assert!(
+            result.is_ok(),
+            "two denials should nudge, not stop: {result:?}"
+        );
+        assert_eq!(
+            prompted.load(Ordering::Relaxed),
+            1,
+            "second denial across different paths must nudge (tool_errors_to_model={tool_errors_to_model})"
+        );
+    }
+}

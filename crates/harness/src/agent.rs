@@ -61,9 +61,10 @@ mod types;
 
 pub(crate) use self::helpers::display_tool_arguments;
 use self::helpers::{
-    append_tool_images, collect_tool_images, emit_trace, load_touched_guidance,
-    looks_like_written_tool_call, missing_tool_feedback, notify, parallel_path_conflict,
-    provider_context_refusal, record_guidance_audit, record_tool, refresh_instructions,
+    append_tool_images, collect_tool_images, emit_trace, is_inspection_call,
+    is_parallel_read_only_tool, load_touched_guidance, looks_like_written_tool_call,
+    missing_tool_feedback, notify, parallel_path_conflict, provider_context_refusal,
+    record_guidance_audit, record_skill_view_use, record_tool, refresh_instructions,
     release_provider_for_approval, tool_feedback, trace_event, PreparedExact, EMPTY_REPLY,
     FOLLOW_UP_LIMIT, LIMIT_ROW, NO_ANSWER_ROW, NO_REPLY, NUDGE, REPLAYED_TOOL_PREFIX,
     WRITTEN_TOOL_CALL_NUDGE,
@@ -176,6 +177,12 @@ impl AgentLoop {
                         .flatten()
                         .is_some_and(|provider| {
                             provider.enabled
+                                && (!(policy.local_only || policy.offline)
+                                    || provider.kind == ProviderKind::Local)
+                                && provider
+                                    .endpoint
+                                    .as_deref()
+                                    .is_some_and(|endpoint| !endpoint.trim().is_empty())
                                 && matches!(
                                     providers.auth_status(&target.provider_id),
                                     Ok(crate::provider_config::AuthStatus::Present)
@@ -982,6 +989,8 @@ impl AgentLoop {
                 let guard_repeats = !options.tool_errors_to_model;
                 // Keep only fingerprints, never a second copy of tool output.
                 let mut recent = VecDeque::with_capacity(12);
+                let mut last_batch_key: Option<Vec<(String, String, String)>> = None;
+                let mut batch_inspection_streak = 0usize;
                 let mut edits = ctx.workspace.edit_count();
                 // Trial 18: consecutive managed command results whose writes
                 // the controller denied. Reads and tests neither add to the
@@ -989,7 +998,6 @@ impl AgentLoop {
                 // decided inside the guard and ends the run at the next loop
                 // top, after the current batch is fully recorded.
                 let mut denied_writes = 0usize;
-                let mut previous_denial = BTreeSet::new();
                 let mut denied_write_stop: Option<String> = None;
                 let mut inspection_stop = false;
                 let mut corrections = correction::Corrections::default();
@@ -1026,10 +1034,10 @@ impl AgentLoop {
                         let interrupted = started && !turn_complete && steering;
                         if interrupted {
                             let partial = adapter.take_partial();
-                            sessions
-                                .append(id, "assistant_interrupted", &partial)
-                                .map_err(|e| AgentError::Tool(e.to_string()))?;
                             if !partial.is_empty() {
+                                sessions
+                                    .append(id, "assistant_interrupted", &partial)
+                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
                                 messages.push(ModelMessage::Assistant {
                                     text: partial,
                                     tool_calls: Vec::new(),
@@ -1547,7 +1555,11 @@ impl AgentLoop {
                                 sent_skills = skills;
                             }
                         }
-                        if keeps_meter && footer.is_some() && footer != sent_meter {
+                        if keeps_meter
+                            && footer.is_some()
+                            && footer != sent_meter
+                            && !matches!(messages.last(), Some(ModelMessage::Assistant { .. }))
+                        {
                             sent_meter.clone_from(&footer);
                             messages.extend(footer.clone().map(|text| ModelMessage::Context {
                                 text,
@@ -1714,10 +1726,12 @@ impl AgentLoop {
                         }
                         ModelResponse::Truncated(text) => {
                             adapter.take_partial();
-                            if let (Some(sessions), Some(id)) = (wiring.sessions, &session_id) {
-                                sessions
-                                    .append(id, "assistant_interrupted", &text)
-                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
+                            if !text.is_empty() {
+                                if let (Some(sessions), Some(id)) = (wiring.sessions, &session_id) {
+                                    sessions
+                                        .append(id, "assistant_interrupted", &text)
+                                        .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                }
                             }
                             // The next attempt gets more room. A chat or
                             // scheduled turn gets one such attempt, and only
@@ -1753,12 +1767,14 @@ impl AgentLoop {
                             if consecutive_cutoffs >= 3 {
                                 return Err(AgentError::Tool("The worker reached the model output limit three times without a complete turn. No partial tool calls were executed.".into()));
                             }
-                            if !text.is_empty() {
-                                messages.push(ModelMessage::Assistant {
-                                    text,
-                                    tool_calls: Vec::new(),
-                                });
-                            }
+                            messages.push(ModelMessage::Assistant {
+                                text: if text.is_empty() {
+                                    NO_REPLY.into()
+                                } else {
+                                    text
+                                },
+                                tool_calls: Vec::new(),
+                            });
                             let task = if context.plan_output() {
                                 "Return a complete, concise plan in the required format."
                             } else {
@@ -1814,6 +1830,7 @@ impl AgentLoop {
                             consecutive_cutoffs = 0;
                             result_floor = 0;
                             let blank = reply.stop == StopKind::Empty
+                                || reply.stop == StopKind::Commentary && text.trim().is_empty()
                                 || described
                                     && reply.stop == StopKind::Final
                                     && text.trim().is_empty();
@@ -1841,7 +1858,7 @@ impl AgentLoop {
                                     adapter.take_partial();
                                     let written_tool_call =
                                         blank && looks_like_written_tool_call(&text);
-                                    if !text.is_empty() {
+                                    if !text.trim().is_empty() {
                                         // Do not pollute the user-visible
                                         // transcript with raw leaked XML tool
                                         // call tags from local models.
@@ -1867,7 +1884,7 @@ impl AgentLoop {
                                     // The next request must differ from this
                                     // one, and must not end with the model.
                                     if blank {
-                                        if text.is_empty() {
+                                        if text.trim().is_empty() {
                                             messages.push(ModelMessage::Assistant {
                                                 text: NO_REPLY.into(),
                                                 tool_calls: Vec::new(),
@@ -1883,30 +1900,6 @@ impl AgentLoop {
                                     continue;
                                 }
                                 limit_reached = !waiting && !blank;
-                            }
-                            if let (Some(gate), Some(claim)) = (&mut completion, wiring.no_change) {
-                                if !gate.accept(ctx, &text, claim)? {
-                                    adapter.take_partial();
-                                    let reminder = gate.reminder();
-                                    if let (Some(sessions), Some(id)) =
-                                        (wiring.sessions, &session_id)
-                                    {
-                                        sessions
-                                            .append(id, "assistant_interrupted", &text)
-                                            .map_err(|e| AgentError::Tool(e.to_string()))?;
-                                        sessions
-                                            .append(id, "system", &reminder)
-                                            .map_err(|e| AgentError::Tool(e.to_string()))?;
-                                    }
-                                    if !text.is_empty() {
-                                        messages.push(ModelMessage::Assistant {
-                                            text,
-                                            tool_calls: Vec::new(),
-                                        });
-                                    }
-                                    messages.push(ModelMessage::User(reminder));
-                                    continue;
-                                }
                             }
                             let failure = match reply.stop {
                                 StopKind::Refused => Some("The model refused the request."),
@@ -1939,6 +1932,32 @@ impl AgentLoop {
                                     let _ = sessions.append(id, "assistant_interrupted", &text);
                                 }
                                 return Err(AgentError::Tool(failure.into()));
+                            }
+                            if let (Some(gate), Some(claim)) = (&mut completion, wiring.no_change) {
+                                if !gate.accept(ctx, &text, claim)? {
+                                    adapter.take_partial();
+                                    let reminder = gate.reminder();
+                                    if let (Some(sessions), Some(id)) =
+                                        (wiring.sessions, &session_id)
+                                    {
+                                        if !text.is_empty() {
+                                            sessions
+                                                .append(id, "assistant_interrupted", &text)
+                                                .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                        }
+                                        sessions
+                                            .append(id, "system", &reminder)
+                                            .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                    }
+                                    if !text.is_empty() {
+                                        messages.push(ModelMessage::Assistant {
+                                            text,
+                                            tool_calls: Vec::new(),
+                                        });
+                                    }
+                                    messages.push(ModelMessage::User(reminder));
+                                    continue;
+                                }
                             }
                             let ended = if limit_reached {
                                 Some(("followup_limit", LIMIT_ROW))
@@ -2015,6 +2034,7 @@ impl AgentLoop {
                                 turn_complete = true;
                                 continue;
                             }
+                            corrections.clear_open();
                             tools_ran = true;
                             nudged = false;
                             let inspecting = calls.iter().any(|call| {
@@ -2107,90 +2127,35 @@ impl AgentLoop {
                                     },
                                 );
                             }
-                            // Multiple independent calls run in parallel when
-                            // none is Ask-gated (approvals are interactive and
-                            // serialize naturally). Results keep call order.
-                            // Without a permission store, tools are ungated and
-                            // parallel is safe.
+                            // Multiple independent read-only calls run in
+                            // parallel when none is Ask-gated (approvals are
+                            // interactive and serialize naturally). Results
+                            // keep call order. Side-effect, write, shell,
+                            // board, memory, schedule, and subagent tools stay
+                            // serial so EffectLedger and ordering invariants
+                            // hold.
                             let batched = calls.len() > 1;
-                            let parallel = !plan_read_only
-                                && batched
+                            let parallel = batched
                                 && !parallel_path_conflict(&calls, &self.tools)
                                 && wiring
                                     .plugins
                                     .is_none_or(|store| !store.has_control_hooks())
                                 && calls.iter().all(|call| {
-                                    if call.name.starts_with("plugin_")
-                                        || crate::agent_change_tool::exact_approval(&call.name)
-                                        || crate::board_tools::WriteTool::find(&call.name).is_some()
-                                        || crate::working_context::is_tool(&call.name)
-                                    {
-                                        return false;
-                                    }
-                                    if options.checkpoint.is_some()
-                                        && self
-                                            .tools
-                                            .may_write_workspace(&call.name, &call.arguments)
-                                    {
-                                        return false;
-                                    }
-                                    // Stateful shell/terminal/build commands race on shared
-                                    // terminal state, workspace snapshots and build locks.
-                                    if matches!(
-                                        call.name.as_str(),
-                                        "managed_shell" | "tests" | "diagnostics" | "terminal"
-                                    ) || (call.name == "ast"
-                                        && call.arguments["action"] == "rewrite")
-                                    {
-                                        return false;
-                                    }
-                                    // Preserve permission checks and execution order for
-                                    // operator tools and tools that consume their results.
-                                    if matches!(
-                                        call.name.as_str(),
-                                        "question"
-                                            | "ask_operator"
-                                            | "render"
-                                            | "secret_request"
-                                            | "root_request"
-                                            | "notify"
-                                            | "browser"
-                                            | "web_fetch"
-                                            | "forge_status"
-                                            | "forge_wait"
-                                            | "agent_message"
-                                            | "web_lookup"
-                                            | "provider_web_search"
-                                            | "provider_image_generate"
-                                            | "provider_image_edit"
-                                    ) || crate::editor_chat::TOOLS.contains(&call.name.as_str())
-                                        || crate::resource_guard::waited_tool(&call.name)
-                                        || matches!(
-                                            call.name.as_str(),
-                                            "resource_acquire" | "resource_release"
+                                    is_parallel_read_only_tool(&call.name, &call.arguments)
+                                        && matches!(
+                                            tool_call_policy::decide(
+                                                context,
+                                                ctx,
+                                                call.into(),
+                                                &Dispatch::Parallel {
+                                                    editor: options.editor
+                                                },
+                                                None,
+                                            ),
+                                            Decision::Allow(_)
                                         )
-                                    {
-                                        return false;
-                                    }
-                                    matches!(
-                                        tool_call_policy::decide(
-                                            context,
-                                            ctx,
-                                            call.into(),
-                                            &Dispatch::Parallel {
-                                                editor: options.editor
-                                            },
-                                            None,
-                                        ),
-                                        Decision::Allow(_)
-                                    )
                                 });
                             if parallel {
-                                // A batch runs at once; the one-call-at-a-time
-                                // streak the loop guard counts does not apply,
-                                // while the denied-write streak only resets on
-                                // an actual attributed workspace edit.
-                                recent.clear();
                                 if let (Some(lifecycle), Some(run_id)) =
                                     (wiring.lifecycle, wiring.run_id)
                                 {
@@ -2210,14 +2175,7 @@ impl AgentLoop {
                                         );
                                     }
                                 }
-                                // Scoped threads borrow the real context, so
-                                // board, memory and other service tools work
-                                // in a parallel batch exactly as they do one
-                                // at a time. Observability and effects stay in
-                                // the parent, which records them after the join.
                                 let track_paths = instructions.is_some();
-                                let task = &task;
-                                let inline_head = inline_head.as_deref();
                                 let cancelled = &cancelled;
                                 let cancellation = cancellation.as_ref();
                                 let child_tool_run = tool_run.as_ref();
@@ -2235,9 +2193,7 @@ impl AgentLoop {
                                                     Err(crate::tools::ToolError::Interrupted(
                                                         reason,
                                                     ))
-                                                } else if call.name == "task"
-                                                    || child_tool_run.is_some()
-                                                {
+                                                } else if wiring.plugins.is_some() {
                                                     if let Decision::Deny(denial) =
                                                         tool_call_policy::decide(
                                                             context,
@@ -2257,8 +2213,6 @@ impl AgentLoop {
                                                         Err(crate::tools::ToolError::Denied(
                                                             denial.reason(),
                                                         ))
-                                                    } else if call.name == "task" {
-                                                        task(call, inline_head)
                                                     } else {
                                                         registry.call_in_run(
                                                             &call.name,
@@ -2279,7 +2233,7 @@ impl AgentLoop {
                                                         &call.arguments,
                                                         ctx,
                                                         egress,
-                                                        None,
+                                                        child_tool_run,
                                                         None,
                                                         track_paths.then_some(&mut paths),
                                                         None,
@@ -2319,12 +2273,25 @@ impl AgentLoop {
                                             1;
                                     }
                                 }
+                                let now = ctx.workspace.edit_count();
+                                let edits_changed = now != edits;
+                                if edits_changed {
+                                    edits = now;
+                                    recent.clear();
+                                    last_batch_key = None;
+                                    batch_inspection_streak = 0;
+                                    denied_writes = 0;
+                                }
+                                let all_inspections = calls.iter().all(is_inspection_call);
                                 // Guidance loaded by this batch joins the
                                 // history after the batch's tool results.
                                 let mut guidance = String::new();
                                 let mut guidance_paths: Vec<String> = Vec::new();
+                                let mut interaction_pending = None;
+                                let mut forge_pending = None;
                                 let mut spending_pause = None;
                                 let mut terminal_error: Option<AgentError> = None;
+                                let mut batch_results = Vec::with_capacity(calls.len());
                                 for (call, (outcome, paths, notices, model_preview)) in
                                     calls.iter().zip(outcomes)
                                 {
@@ -2333,6 +2300,24 @@ impl AgentLoop {
                                     }
                                     let result = match outcome {
                                         Ok(result) => result,
+                                        Err(crate::tools::ToolError::InteractionPending(id)) => {
+                                            interaction_pending.get_or_insert(id);
+                                            ToolResult {
+                                                output: "error: awaiting operator interaction"
+                                                    .into(),
+                                                log_handle: None,
+                                                revision: None,
+                                            }
+                                        }
+                                        Err(crate::tools::ToolError::ForgePending(wait)) => {
+                                            let output = wait.tool_result().to_string();
+                                            forge_pending.get_or_insert(wait);
+                                            ToolResult {
+                                                output,
+                                                log_handle: None,
+                                                revision: None,
+                                            }
+                                        }
                                         Err(crate::tools::ToolError::SpendingPaused(reason)) => {
                                             let output = format!("error: {reason}");
                                             spending_pause.get_or_insert(reason);
@@ -2381,9 +2366,61 @@ impl AgentLoop {
                                             }
                                         }
                                     };
+                                    let key = (
+                                        call.name.clone(),
+                                        crate::types::revision_of(
+                                            call.arguments.to_string().as_bytes(),
+                                        ),
+                                        crate::types::revision_of(result.output.as_bytes()),
+                                    );
+                                    batch_results.push((call, result, paths, model_preview, key));
+                                }
+                                if guard_repeats && !edits_changed {
+                                    if all_inspections {
+                                        let batch_keys: Vec<_> = batch_results
+                                            .iter()
+                                            .map(|(_, _, _, _, key)| key.clone())
+                                            .collect();
+                                        if last_batch_key.as_ref() == Some(&batch_keys) {
+                                            batch_inspection_streak += 1;
+                                        } else {
+                                            last_batch_key = Some(batch_keys);
+                                            batch_inspection_streak = 1;
+                                        }
+                                    } else {
+                                        last_batch_key = None;
+                                        batch_inspection_streak = 0;
+                                    }
+                                }
+                                for (call, result, paths, model_preview, key) in batch_results {
                                     if let Some(gate) = &mut completion {
                                         gate.observe(call, &result.output);
                                     }
+                                    let mut repeat_nudge = None;
+                                    let mut redirect_inspection = false;
+                                    if guard_repeats && !edits_changed {
+                                        if recent.len() == 12 {
+                                            recent.pop_front();
+                                        }
+                                        if recent.iter().filter(|prior| **prior == key).count()
+                                            == REPEAT_NUDGE_AT - 1
+                                        {
+                                            repeat_nudge = Some(REPEAT_NUDGE);
+                                        }
+                                        if all_inspections {
+                                            redirect_inspection =
+                                                batch_inspection_streak >= INSPECTION_REDIRECT_AT;
+                                            inspection_stop |=
+                                                batch_inspection_streak >= INSPECTION_STOP_AT;
+                                        }
+                                        recent.push_back(key);
+                                    }
+                                    record_skill_view_use(
+                                        upkeep_scope,
+                                        &attempt_id,
+                                        &call.name,
+                                        &result.output,
+                                    );
                                     plugin_event(
                                         PluginHook::ToolResult,
                                         serde_json::json!({
@@ -2395,7 +2432,7 @@ impl AgentLoop {
                                         tool: Some(call.name.clone()),
                                         result,
                                     };
-                                    let output = tool_feedback(
+                                    let mut output = tool_feedback(
                                         options.observer,
                                         call,
                                         &step.result.output,
@@ -2406,6 +2443,12 @@ impl AgentLoop {
                                         result_limit,
                                         None,
                                     );
+                                    if redirect_inspection {
+                                        output = "Duplicate inspection omitted. The result is unchanged. Do not repeat this call. Use the earlier result to make the next edit, run a focused check, or report the specific blocker. Continued repetition will stop this run.".into();
+                                    } else if let Some(nudge) = repeat_nudge {
+                                        output.push_str("\n\n");
+                                        output.push_str(nudge);
+                                    }
                                     if !paths.is_empty() {
                                         if let Some(instructions) = instructions.as_deref_mut() {
                                             instructions.load_touched(paths);
@@ -2454,17 +2497,17 @@ impl AgentLoop {
                                     );
                                     steps.push(step);
                                 }
+                                if let Some(id) = interaction_pending {
+                                    return Err(AgentError::InteractionPending(id));
+                                }
+                                if let Some(wait) = forge_pending {
+                                    return Err(AgentError::ForgePending(wait));
+                                }
                                 if let Some(reason) = spending_pause {
                                     return Err(AgentError::SpendingPaused(reason));
                                 }
                                 if let Some(error) = terminal_error {
                                     return Err(error);
-                                }
-                                let now = ctx.workspace.edit_count();
-                                if now != edits {
-                                    edits = now;
-                                    denied_writes = 0;
-                                    previous_denial.clear();
                                 }
                                 append_tool_images(
                                     &mut messages,
@@ -2739,7 +2782,30 @@ impl AgentLoop {
                                     Authorization::Deny(Denial::Rule(_))
                                         if interrupt().is_some() =>
                                     {
-                                        (None, false)
+                                        let reason = interrupt().unwrap_or("interrupted");
+                                        let output = format!("error: {reason}");
+                                        let feedback = tool_feedback(
+                                            options.observer,
+                                            &call,
+                                            &output,
+                                            crate::tool_text::prose(&output),
+                                            result_limit,
+                                            None,
+                                        );
+                                        record_tool(
+                                            wiring.sessions,
+                                            session_id.as_deref(),
+                                            &call,
+                                            &recorded_calls,
+                                            &output,
+                                            None,
+                                            requests as u64,
+                                        );
+                                        messages.push(ModelMessage::ToolResult {
+                                            id: call.id,
+                                            output: feedback,
+                                        });
+                                        continue;
                                     }
                                     outcome => {
                                         let output = match outcome {
@@ -2810,6 +2876,31 @@ impl AgentLoop {
                                     bound_args.as_ref().unwrap_or(&call.arguments);
                                 if cancelled() {
                                     return Ok(steps);
+                                }
+                                if let Some(reason) = interrupt() {
+                                    let output = format!("error: {reason}");
+                                    let feedback = tool_feedback(
+                                        options.observer,
+                                        &call,
+                                        &output,
+                                        crate::tool_text::prose(&output),
+                                        result_limit,
+                                        None,
+                                    );
+                                    record_tool(
+                                        wiring.sessions,
+                                        session_id.as_deref(),
+                                        &call,
+                                        &recorded_calls,
+                                        &output,
+                                        None,
+                                        requests as u64,
+                                    );
+                                    messages.push(ModelMessage::ToolResult {
+                                        id: call.id,
+                                        output: feedback,
+                                    });
+                                    continue;
                                 }
                                 if options.editor.is_some() {
                                     notify(
@@ -3226,23 +3317,28 @@ impl AgentLoop {
                                 let mut redirect_inspection = false;
                                 if matches!(call.name.as_str(), "resource_wait" | "forge_status") {
                                     recent.clear();
+                                    last_batch_key = None;
+                                    batch_inspection_streak = 0;
                                 }
-                                if guard_repeats
-                                    && !matches!(
-                                        call.name.as_str(),
-                                        "resource_wait" | "forge_status"
-                                    )
-                                {
-                                    let now = ctx.workspace.edit_count();
-                                    if now != edits {
-                                        edits = now;
-                                        recent.clear();
-                                        // An applied edit is real progress: the
-                                        // denied-write streak starts over.
-                                        denied_writes = 0;
-                                        previous_denial.clear();
-                                        prompt_for_outputs = false;
-                                    } else {
+                                let now = ctx.workspace.edit_count();
+                                if now != edits {
+                                    edits = now;
+                                    recent.clear();
+                                    last_batch_key = None;
+                                    batch_inspection_streak = 0;
+                                    // An applied edit is real progress: the
+                                    // denied-write streak starts over.
+                                    denied_writes = 0;
+                                    prompt_for_outputs = false;
+                                } else {
+                                    if guard_repeats
+                                        && !matches!(
+                                            call.name.as_str(),
+                                            "resource_wait" | "forge_status"
+                                        )
+                                    {
+                                        last_batch_key = None;
+                                        batch_inspection_streak = 0;
                                         let key = (
                                             call.name.clone(),
                                             crate::types::revision_of(
@@ -3260,24 +3356,7 @@ impl AgentLoop {
                                         }
                                         // Only escalate consecutive file inspections. A build,
                                         // status poll or alternating read is not this loop.
-                                        let inspection =
-                                            matches!(call.name.as_str(), "read" | "grep" | "glob")
-                                                || (call.name == "managed_shell"
-                                                    && call.arguments["command"]
-                                                        .as_str()
-                                                        .is_some_and(|cmd| {
-                                                            matches!(
-                                                                cmd.split_whitespace().next(),
-                                                                Some(
-                                                                    "sed"
-                                                                        | "cat"
-                                                                        | "head"
-                                                                        | "grep"
-                                                                        | "rg"
-                                                                )
-                                                            )
-                                                        }));
-                                        if inspection {
+                                        if is_inspection_call(&call) {
                                             let streak = 1 + recent
                                                 .iter()
                                                 .rev()
@@ -3287,59 +3366,45 @@ impl AgentLoop {
                                             inspection_stop |= streak >= INSPECTION_STOP_AT;
                                         }
                                         recent.push_back(key);
-                                        // Trial 18: a managed command result
-                                        // whose writes the controller denied
-                                        // made no progress. The streak
-                                        // survives intervening reads and
-                                        // tests; progress above reset it.
-                                        // Detection reads the controller's
-                                        // framing only, never the command's
-                                        // stdout, and fails closed.
-                                        if matches!(
-                                            call.name.as_str(),
-                                            "managed_shell" | "resource_run"
-                                        ) {
-                                            if let Some(paths) =
-                                                crate::denied_writes::parse_denied_shell_writes(
-                                                    &result.output,
-                                                )
+                                    }
+                                    // Trial 18: a managed command result
+                                    // whose writes the controller denied
+                                    // made no progress. The streak
+                                    // survives intervening reads and
+                                    // tests; progress above reset it.
+                                    // Detection reads the controller's
+                                    // framing only, never the command's
+                                    // stdout, and fails closed.
+                                    if matches!(
+                                        call.name.as_str(),
+                                        "managed_shell" | "resource_run"
+                                    ) {
+                                        if let Some(paths) =
+                                            crate::denied_writes::parse_denied_shell_writes(
+                                                &result.output,
+                                            )
+                                        {
+                                            denied_writes += 1;
+                                            if denied_writes == 2 {
+                                                prompt_for_outputs = true;
+                                            }
+                                            if denied_writes >= DENIED_WRITE_STOP_AT
+                                                && denied_write_stop.is_none()
                                             {
-                                                denied_writes += 1;
-                                                if denied_writes == 2 {
-                                                    prompt_for_outputs = paths
-                                                        .iter()
-                                                        .any(|path| previous_denial.contains(path));
-                                                }
-                                                previous_denial = paths.iter().cloned().collect();
-                                                if denied_writes >= DENIED_WRITE_STOP_AT
-                                                    && denied_write_stop.is_none()
-                                                {
-                                                    denied_write_stop = Some(format!(
-                                                        "{denied_writes} managed commands had writes denied by workspace policy ({}) with no intervening edit. The files were restored. Use attributed_edit or specify authorized output paths in the allowed JSON array beside command, not as a shell flag.",
-                                                        paths.join(", ")
-                                                    ));
-                                                }
+                                                denied_write_stop = Some(format!(
+                                                    "{denied_writes} managed commands had writes denied by workspace policy ({}) with no intervening edit. The files were restored. Use attributed_edit or specify authorized output paths in the allowed JSON array beside command, not as a shell flag.",
+                                                    paths.join(", ")
+                                                ));
                                             }
                                         }
                                     }
                                 }
-                                if call.name == "skill_view" {
-                                    if let Some((scope, p)) = upkeep_scope {
-                                        let data = serde_json::from_str::<serde_json::Value>(
-                                            &result.output,
-                                        )
-                                        .unwrap_or_default();
-                                        if let (Some(id), Some(version)) =
-                                            (data["id"].as_str(), data["version"].as_str())
-                                        {
-                                            scope.controller.record_skill_uses(
-                                                p,
-                                                &attempt_id,
-                                                &[(id.into(), version.into())],
-                                            );
-                                        }
-                                    }
-                                }
+                                record_skill_view_use(
+                                    upkeep_scope,
+                                    &attempt_id,
+                                    &call.name,
+                                    &result.output,
+                                );
                                 plugin_event(
                                     PluginHook::ToolResult,
                                     serde_json::json!({
@@ -3551,7 +3616,10 @@ impl AgentLoop {
         };
         if let Some((lifecycle, run_id)) = wiring.lifecycle.zip(wiring.run_id).filter(|_| {
             !(wiring.defer_terminal_handoff || options.continue_run && result.is_ok())
-                && !matches!(result, Err(AgentError::SpendingPaused(_)))
+                && !matches!(
+                    result,
+                    Err(AgentError::SpendingPaused(_) | AgentError::ForgePending(_))
+                )
         }) {
             let kind = if result.is_err() {
                 TerminalKind::Blocked
@@ -3597,7 +3665,9 @@ impl AgentLoop {
                 SessionStatus::Unknown
             } else if matches!(
                 result,
-                Err(AgentError::InteractionPending(_) | AgentError::SpendingPaused(_))
+                Err(AgentError::InteractionPending(_)
+                    | AgentError::SpendingPaused(_)
+                    | AgentError::ForgePending(_))
             ) {
                 SessionStatus::Waiting
             } else if result.is_ok() {
