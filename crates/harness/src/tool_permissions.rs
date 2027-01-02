@@ -273,7 +273,8 @@ impl PermissionSet {
     }
 
     fn dir_has_path_limits(&self, project: Option<&str>, tool: &str, dir: &str) -> bool {
-        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        let dir = dir.trim_end_matches('/');
+        let prefix = format!("{dir}/");
         self.rules.iter().any(|rule| {
             let ToolRule::Ordered(rule) = rule else {
                 return false;
@@ -284,13 +285,37 @@ impl PermissionSet {
             let Some(pattern) = rule.resource.path.as_deref() else {
                 return false;
             };
-            let probe = PermissionResource {
-                path: Some(prefix.clone()),
-                ..Default::default()
-            };
-            rule.resource.matches(&probe, rule.literal, None)
-                || pattern.starts_with(&prefix)
-                || pattern.starts_with('*')
+            if rule.literal {
+                return pattern == dir || pattern.starts_with(&prefix);
+            }
+            match pattern.find(['*', '?']) {
+                Some(idx) => {
+                    let lit = &pattern[..idx];
+                    lit.starts_with(&prefix) || prefix.starts_with(lit)
+                }
+                None => pattern == dir || pattern.starts_with(&prefix),
+            }
+        })
+    }
+
+    fn read_path_permission(
+        &self,
+        project: Option<&str>,
+        resource: &PermissionResource,
+    ) -> Option<ToolPermission> {
+        if self.order() != RuleOrder::LastMatch {
+            return None;
+        }
+        self.rules.iter().rev().find_map(|rule| match rule {
+            ToolRule::Ordered(r)
+                if !r.is_stale_grant()
+                    && r.resource.path.is_some()
+                    && r.matches_tool(project, "read")
+                    && r.resource.matches(resource, r.literal, None) =>
+            {
+                Some(r.permission)
+            }
+            _ => None,
         })
     }
 
@@ -704,13 +729,21 @@ impl ToolCheck {
                         let preferred = (name == "provider_web_search")
                             .then(|| arg("provider_id"))
                             .flatten();
-                        resource.host = crate::provider_capabilities::pick_provider(
+                        let provider = crate::provider_capabilities::pick_provider(
                             store,
                             crate::provider_capabilities::Capability::Search,
                             preferred.as_deref(),
                         )
                         .ok()
-                        .and_then(|provider| provider.endpoint.as_deref().and_then(host));
+                        .or_else(|| {
+                            preferred
+                                .as_deref()
+                                .and_then(|id| store.get(id).ok().flatten())
+                        });
+                        resource.host = provider
+                            .as_ref()
+                            .and_then(crate::provider_capabilities::effective_endpoint)
+                            .and_then(host);
                     }
                 }
                 "web_search" => {
@@ -747,12 +780,24 @@ impl ToolCheck {
             ask: Vec::new(),
         };
         for (i, resource) in check.resources.iter().enumerate() {
-            match set.evaluate_resource(
+            let mut decision = set.evaluate_resource(
                 project,
                 name,
                 resource,
                 normalized.get(i).map(String::as_str),
-            ) {
+            );
+            if name == "ast" && resource.path.is_some() {
+                if let Some(read_decision) = set.read_path_permission(project, resource) {
+                    decision = match (decision, read_decision) {
+                        (ToolPermission::Deny, _) | (_, ToolPermission::Deny) => {
+                            ToolPermission::Deny
+                        }
+                        (ToolPermission::Ask, _) | (_, ToolPermission::Ask) => ToolPermission::Ask,
+                        (ToolPermission::Allow, ToolPermission::Allow) => ToolPermission::Allow,
+                    };
+                }
+            }
+            match decision {
                 ToolPermission::Deny => check.denied = true,
                 ToolPermission::Ask => check.ask.push(resource.clone()),
                 ToolPermission::Allow => {}
@@ -2531,6 +2576,187 @@ mod platform_tests {
         );
 
         std::env::remove_var("ENTROPY_UNIT_SEARCH_KEY");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn ast_dir_wildcard_prefix_read_path_rules_and_default_gemini_host() {
+        let root = std::path::PathBuf::from("/arboretum")
+            .join(format!("entropy-tool-check-r1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("secrets/sub")).unwrap();
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        std::fs::create_dir_all(root.join("src/secrets")).unwrap();
+        std::fs::write(root.join("secrets/key.rs"), "fn secret() {}\n").unwrap();
+        std::fs::write(root.join("src/ok.rs"), "fn ok() {}\n").unwrap();
+
+        let providers = crate::provider_config::ProviderStore::open_in_memory().unwrap();
+        let mut default_gemini = providers
+            .create_with_protocol(
+                "gemini-default",
+                crate::provider_config::ProviderKind::Local,
+                "gemini-2.5-flash",
+                None,
+                crate::provider_config::AuthSource::Env {
+                    var: "ENTROPY_UNIT_DEFAULT_GEM_KEY".into(),
+                },
+                crate::provider_config::ProviderProtocol::Gemini,
+            )
+            .unwrap();
+        default_gemini.models = vec!["capability:web_search".into()];
+        providers.upsert(&default_gemini).unwrap();
+        std::env::set_var("ENTROPY_UNIT_DEFAULT_GEM_KEY", "fixture-key");
+
+        let ctx = ToolContext {
+            workspace: std::sync::Arc::new(Workspace::new(root.clone())),
+            root: root.clone(),
+            card_id: "card".into(),
+            owner: "worker".into(),
+            services: ToolServices {
+                project: Some("p".into()),
+                providers: Some(&providers),
+                ..Default::default()
+            },
+            board: None,
+            journal: None,
+        };
+
+        let deny_rule = |tool: &str, path: &str| {
+            let mut set = PermissionSet::new(ToolPermission::Allow);
+            set.rules.push(ToolRule::Ordered(OrderedRule {
+                tool: tool.into(),
+                permission: ToolPermission::Deny,
+                project: Some("p".into()),
+                literal: false,
+                resource: PermissionResource {
+                    path: Some(path.into()),
+                    ..Default::default()
+                },
+            }));
+            set
+        };
+
+        // Wildcard patterns preceding dir must not bypass dir_has_path_limits.
+        for (pattern, dir) in [
+            ("secrets/**/key.rs", "secrets/sub"),
+            ("sec*/key.rs", "secrets"),
+            ("src/*/key.rs", "src/sub"),
+            ("src/?ecrets/key.rs", "src/secrets"),
+        ] {
+            let set = deny_rule("*", pattern);
+            assert!(
+                ToolCheck::evaluate(
+                    &set,
+                    "ast",
+                    &serde_json::json!({"action": "search", "pattern": "fn", "paths": [dir]}),
+                    &ctx,
+                )
+                .unwrap()
+                .denied,
+                "pattern {pattern} must block ast on dir {dir}"
+            );
+        }
+        // Disjoint directory remains allowed.
+        assert!(
+            !ToolCheck::evaluate(
+                &deny_rule("*", "secrets/*"),
+                "ast",
+                &serde_json::json!({"action": "search", "pattern": "fn", "paths": ["src"]}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+
+        // ast file-path entries honor tool: "read" path rules, including over looser ast rules.
+        let mut read_deny = deny_rule("read", "secrets/*");
+        assert!(
+            ToolCheck::evaluate(
+                &read_deny,
+                "ast",
+                &serde_json::json!({"action": "search", "pattern": "fn", "paths": ["secrets/key.rs"]}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+        assert!(
+            !ToolCheck::evaluate(
+                &read_deny,
+                "ast",
+                &serde_json::json!({"action": "search", "pattern": "fn", "paths": ["src/ok.rs"]}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+        read_deny.rules.push(ToolRule::Ordered(OrderedRule {
+            tool: "ast".into(),
+            permission: ToolPermission::Allow,
+            project: Some("p".into()),
+            literal: false,
+            resource: PermissionResource {
+                path: Some("secrets/key.rs".into()),
+                ..Default::default()
+            },
+        }));
+        assert!(
+            ToolCheck::evaluate(
+                &read_deny,
+                "ast",
+                &serde_json::json!({"action": "search", "pattern": "fn", "paths": ["secrets/key.rs"]}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+
+        // default: deny with explicit ast allow is not blocked by absent read rules.
+        let mut default_deny = PermissionSet::new(ToolPermission::Deny);
+        default_deny.rules.push(ToolRule::Ordered(OrderedRule {
+            tool: "ast".into(),
+            permission: ToolPermission::Allow,
+            project: Some("p".into()),
+            literal: false,
+            resource: PermissionResource {
+                path: Some("src/*".into()),
+                ..Default::default()
+            },
+        }));
+        assert!(
+            !ToolCheck::evaluate(
+                &default_deny,
+                "ast",
+                &serde_json::json!({"action": "search", "pattern": "fn", "paths": ["src/ok.rs"]}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+
+        // provider_web_search resolves Gemini's default endpoint when endpoint is None.
+        let mut host_deny = PermissionSet::new(ToolPermission::Allow);
+        host_deny.rules.push(ToolRule::Ordered(OrderedRule {
+            tool: "provider_web_search".into(),
+            permission: ToolPermission::Deny,
+            project: Some("p".into()),
+            literal: false,
+            resource: PermissionResource {
+                host: Some("generativelanguage.googleapis.com".into()),
+                ..Default::default()
+            },
+        }));
+        assert!(
+            ToolCheck::evaluate(
+                &host_deny,
+                "provider_web_search",
+                &serde_json::json!({"query": "test", "provider_id": default_gemini.id}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+
+        std::env::remove_var("ENTROPY_UNIT_DEFAULT_GEM_KEY");
         std::fs::remove_dir_all(root).ok();
     }
 }

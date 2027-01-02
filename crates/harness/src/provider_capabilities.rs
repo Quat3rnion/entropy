@@ -122,6 +122,16 @@ pub fn pick_provider(
 
 // ---------- Gemini (generativelanguage or Antigravity cloudcode) ----------
 
+pub(crate) fn effective_endpoint(provider: &ProviderConfig) -> Option<&str> {
+    match provider.endpoint.as_deref().map(str::trim) {
+        Some(endpoint) if !endpoint.is_empty() => Some(endpoint),
+        _ if provider.protocol == ProviderProtocol::Gemini => {
+            Some("https://generativelanguage.googleapis.com")
+        }
+        _ => None,
+    }
+}
+
 /// Gemini grounded search: generateContent with the google_search tool.
 /// Returns the model's grounded answer plus citation URLs.
 fn gemini_search(
@@ -130,10 +140,7 @@ fn gemini_search(
     query: &str,
     destinations: Option<&crate::browser_proxy::Destinations>,
 ) -> Result<Value, String> {
-    let base = provider
-        .endpoint
-        .as_deref()
-        .unwrap_or("https://generativelanguage.googleapis.com");
+    let base = effective_endpoint(provider).unwrap_or("https://generativelanguage.googleapis.com");
     let model = if provider.model.trim().is_empty() {
         "gemini-2.5-flash"
     } else {
@@ -199,10 +206,7 @@ fn gemini_image(
     prompt: &str,
     input_image: Option<(&str, &str)>,
 ) -> Result<Value, String> {
-    let base = provider
-        .endpoint
-        .as_deref()
-        .unwrap_or("https://generativelanguage.googleapis.com");
+    let base = effective_endpoint(provider).unwrap_or("https://generativelanguage.googleapis.com");
     let model = if provider.model.trim().is_empty() {
         "gemini-2.5-flash-image"
     } else {
