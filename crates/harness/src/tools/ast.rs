@@ -63,7 +63,14 @@ fn cap_output(notice: &str, output: String) -> String {
 }
 
 fn is_zero_match_exit(status: &std::process::ExitStatus, stderr: &str) -> bool {
-    (status.code() == Some(1) && stderr.trim().is_empty()) || stderr.contains("No files found")
+    status.code() == Some(1) && (stderr.trim().is_empty() || stderr.contains("No files found"))
+}
+
+fn is_ignored_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | ".next"
+    ) || name.ends_with(".db")
 }
 
 fn walk_allowed(
@@ -80,7 +87,7 @@ fn walk_allowed(
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".git" || name == "target" || name.ends_with(".db") {
+        if is_ignored_entry(&name) {
             continue;
         }
         let Ok(kind) = entry.file_type() else {
@@ -678,7 +685,7 @@ pub(super) fn walk(root: &PathBuf) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".git" || name == "target" || name.ends_with(".db") {
+            if is_ignored_entry(&name) {
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
@@ -692,4 +699,107 @@ pub(super) fn walk(root: &PathBuf) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .status()
+            .unwrap()
+    }
+
+    #[test]
+    fn is_zero_match_exit_requires_exit_code_one() {
+        let exit_0 = exit_status(0);
+        let exit_1 = exit_status(1);
+        let exit_2 = exit_status(2);
+
+        assert!(is_zero_match_exit(&exit_1, ""));
+        assert!(is_zero_match_exit(&exit_1, "  \n"));
+        assert!(is_zero_match_exit(&exit_1, "No files found"));
+        assert!(!is_zero_match_exit(&exit_1, "parse error"));
+        assert!(!is_zero_match_exit(&exit_2, "No files found"));
+        assert!(!is_zero_match_exit(&exit_2, ""));
+        assert!(!is_zero_match_exit(&exit_0, "No files found"));
+    }
+
+    #[test]
+    fn walk_and_walk_allowed_skip_generated_dirs() {
+        let repo = crate::fixture::DisposableRepo::new("ast-walk-ignores");
+        for file in [
+            "src/ok.rs",
+            "node_modules/pkg/a.js",
+            ".venv/lib/b.py",
+            "__pycache__/c.txt",
+            ".next/server/d.js",
+        ] {
+            let path = repo.root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x\n").unwrap();
+        }
+
+        let walked = walk(&repo.root);
+        let walked_rels: Vec<String> = walked
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&repo.root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            walked_rels.iter().any(|p| p == "src/ok.rs"),
+            "{walked_rels:?}"
+        );
+        for ignored in ["node_modules", ".venv", "__pycache__", ".next"] {
+            assert!(
+                !walked_rels.iter().any(|p| p.contains(ignored)),
+                "walk should skip {ignored}: {walked_rels:?}"
+            );
+        }
+
+        let mut settings = crate::sandbox::ProjectSettings::default();
+        settings.sandbox.workspace = crate::sandbox::WorkspaceMode::Managed;
+        settings.sandbox.workspace_rules.read = vec!["**".into()];
+        let access = crate::sandbox::workspace_access(&settings, None)
+            .unwrap()
+            .unwrap();
+        let canonical_root = repo.root.canonicalize().unwrap();
+        let mut allowed = Vec::new();
+        let mut denied_any = false;
+        walk_allowed(
+            &canonical_root,
+            &canonical_root,
+            &access,
+            false,
+            &mut allowed,
+            &mut denied_any,
+        );
+        let allowed_rels: Vec<String> = allowed
+            .iter()
+            .map(|p| {
+                Path::new(p)
+                    .strip_prefix(&canonical_root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            allowed_rels.iter().any(|p| p == "src/ok.rs"),
+            "{allowed_rels:?}"
+        );
+        for ignored in ["node_modules", ".venv", "__pycache__", ".next"] {
+            assert!(
+                !allowed_rels.iter().any(|p| p.contains(ignored)),
+                "walk_allowed should skip {ignored}: {allowed_rels:?}"
+            );
+        }
+    }
 }

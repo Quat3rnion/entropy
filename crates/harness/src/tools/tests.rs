@@ -234,3 +234,50 @@ fn store_image_and_render_enforces_plan_read_only_write_access_and_symlinks() {
         web::store_image_and_render(&payload, &ctx, "test", Some(&allow_access), false).unwrap();
     assert!(out.contains(".entropy-images/gen-"), "{out}");
 }
+
+#[test]
+fn read_line_mode_preserves_revision_and_model_preview() {
+    let repo = crate::fixture::DisposableRepo::new("read-stream-preview");
+    let content = format!(
+        "alpha line\r\nbeta {}\ngamma line without trailing newline",
+        "x".repeat(200)
+    );
+    std::fs::write(repo.root.join("doc.txt"), &content).unwrap();
+    let ctx = scratch_context(&repo);
+    let registry = ToolRegistry::builtins();
+    registry.set_preview_limit(180);
+    let mut preview = None;
+    let result = registry
+        .call_in_run(
+            "read",
+            &json!({"path": "doc.txt", "offset": 1, "limit": 2}),
+            &ctx,
+            &ToolEgress {
+                policy: NetworkPolicy::Offline,
+            },
+            None,
+            None,
+            None,
+            None,
+            "",
+            Some(&mut preview),
+        )
+        .unwrap();
+    assert_eq!(
+        result.revision,
+        Some(crate::types::revision_of(content.as_bytes()))
+    );
+    assert!(result
+        .output
+        .contains(&format!("     2\tbeta {}\n", "x".repeat(200))));
+    assert!(result
+        .output
+        .contains("     3\tgamma line without trailing newline\n"));
+    assert!(result.output.contains("[1-3 of 3 lines] (end of file)"));
+    assert!(
+        preview.as_deref().is_some_and(
+            |p| p.contains("bytes 12-") && p.contains(&format!(" of {}]", content.len()))
+        ),
+        "unexpected preview: {preview:?}"
+    );
+}

@@ -146,3 +146,74 @@ fn filesystem_endpoints_decode_encoded_paths() {
     assert_eq!(read["path"], format!("my dir/{file}"));
     assert_eq!(read["text"], "special name");
 }
+
+#[test]
+fn read_and_read_project_bound_memory_and_list_project_canonicalizes_root() {
+    use harness::tools::{
+        NetworkPolicy, ToolContext, ToolEgress, ToolError, ToolRegistry, ToolServices,
+    };
+    use std::io::Write;
+
+    let real = scratch_root().join(format!("m16-real-{}", Uuid::new_v4()));
+    let link = scratch_root().join(format!("m16-link-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(real.join("src")).unwrap();
+    std::fs::write(real.join("src/hello.txt"), "hello world\n").unwrap();
+    let mut huge = std::fs::File::create(real.join("huge.txt")).unwrap();
+    huge.write_all(b"prefix-0123456789abcdef").unwrap();
+    huge.set_len(16 * 1024 * 1024 + 1).unwrap();
+    drop(huge);
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let explorer = FileExplorer::new(vec![real.clone()]);
+    #[cfg(unix)]
+    {
+        let root_entries = explorer.list_project(&link, "").unwrap();
+        let src_entry = root_entries.iter().find(|e| e.name == "src").unwrap();
+        assert_eq!(src_entry.path, "src");
+        let nested_entries = explorer.list_project(&link, "src").unwrap();
+        let file_entry = nested_entries
+            .iter()
+            .find(|e| e.name == "hello.txt")
+            .unwrap();
+        assert_eq!(file_entry.path, "src/hello.txt");
+    }
+
+    let (text, truncated) = explorer.read_project(&real, "huge.txt", 16).unwrap();
+    assert!(truncated);
+    assert_eq!(text, "prefix-012345678");
+
+    let ctx = ToolContext {
+        root: real.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(real.clone())),
+        card_id: "card-1".to_string(),
+        owner: "A".to_string(),
+        services: ToolServices::default(),
+        board: None,
+        journal: None,
+    };
+    let egress = ToolEgress {
+        policy: NetworkPolicy::Offline,
+    };
+    let err = ToolRegistry::builtins()
+        .call("read", &json!({"path": "huge.txt"}), &ctx, &egress)
+        .unwrap_err();
+    assert!(
+        matches!(err, ToolError::BadArguments(ref msg) if msg.contains("byte_offset")),
+        "expected BadArguments redirecting to byte_offset, got {err:?}"
+    );
+    let page = ToolRegistry::builtins()
+        .call(
+            "read",
+            &json!({"path": "huge.txt", "byte_offset": 0, "max_bytes": 16}),
+            &ctx,
+            &egress,
+        )
+        .unwrap();
+    assert!(page.output.contains("prefix-012345678"), "{}", page.output);
+
+    #[cfg(unix)]
+    std::fs::remove_file(&link).ok();
+    std::fs::remove_dir_all(&real).ok();
+}

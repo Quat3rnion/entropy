@@ -2,7 +2,7 @@
 
 use crate::subagents::Cancellation;
 use crate::tools::{ToolContext, ToolError, ToolResult};
-use regex_lite::Regex;
+use regex_lite::RegexBuilder;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -170,21 +170,31 @@ pub(crate) fn search(
     let pattern = args["pattern"]
         .as_str()
         .ok_or_else(|| ToolError::BadArguments("missing or invalid pattern".into()))?;
-    let mode = match args["mode"].as_str() {
-        Some("files_with_matches") => Mode::Files,
-        Some("count") => Mode::Count,
-        _ => Mode::Content,
+    let mode = match args.get("mode") {
+        None | Some(Value::Null) => Mode::Content,
+        Some(value) => match value.as_str() {
+            Some("content") => Mode::Content,
+            Some("files_with_matches") => Mode::Files,
+            Some("count") => Mode::Count,
+            Some(other) => {
+                return Err(ToolError::BadArguments(format!(
+                    "unknown mode '{other}': expected content, files_with_matches, or count"
+                )));
+            }
+            None => {
+                return Err(ToolError::BadArguments(
+                    "mode must be a string: content, files_with_matches, or count".into(),
+                ));
+            }
+        },
     };
     let filter = args["glob"].as_str().unwrap_or("").trim();
     let case_sensitive = args["case_sensitive"].as_bool().unwrap_or(true);
     let context = args["context"].as_u64().unwrap_or(0).min(10) as usize;
     let head = args["head_limit"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
-    let pattern = if case_sensitive {
-        pattern.to_owned()
-    } else {
-        pattern.to_lowercase()
-    };
-    let regex = Regex::new(&pattern)
+    let regex = RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
         .map_err(|err| ToolError::BadArguments(format!("invalid pattern: {err}")))?;
     let sources: Box<dyn Iterator<Item = (String, Option<PathBuf>, File)>> =
         if filter.starts_with(PREFIX) {
@@ -262,11 +272,7 @@ pub(crate) fn search(
             let Ok(text) = std::str::from_utf8(&raw) else {
                 continue;
             };
-            let count = if case_sensitive {
-                regex.find_iter(text).count()
-            } else {
-                regex.find_iter(&text.to_lowercase()).count()
-            };
+            let count = regex.find_iter(text).count();
             if count != 0 {
                 total += count;
                 matching_files += 1;
@@ -323,21 +329,8 @@ pub(crate) fn search(
             let line = raw_line
                 .strip_suffix('\n')
                 .map_or(raw_line, |line| line.strip_suffix('\r').unwrap_or(line));
-            let folded;
-            let haystack = if case_sensitive {
-                line
-            } else {
-                folded = line.to_lowercase();
-                folded.as_str()
-            };
-            let matched = regex.find(haystack);
-            let index = matched.as_ref().map_or(0, |found| {
-                if case_sensitive {
-                    found.start()
-                } else {
-                    original_offset(line, found.start())
-                }
-            });
+            let matched = regex.find(line);
+            let index = matched.as_ref().map_or(0, |found| found.start());
             let (redacted, index) = if is_saved_result {
                 (std::borrow::Cow::Borrowed(line), index)
             } else {
@@ -352,29 +345,31 @@ pub(crate) fn search(
                     b"\n".as_slice()
                 };
                 saved.record(&[prefix.as_bytes(), redacted.as_bytes(), suffix])?;
+                if mode == Mode::Files {
+                    if file_matches == 1 && preview.wants() {
+                        preview.records += 1;
+                        preview.push(&format!("{relative}\n"));
+                    }
+                    break;
+                }
                 if preview.wants() {
                     preview.records += 1;
-                    if mode == Mode::Files {
-                        preview.push(&format!("{relative}\n"));
-                    } else {
-                        if context > 0
-                            && last_shown != 0
-                            && last_shown + 1 < line_number.saturating_sub(context)
-                        {
-                            preview.push("--\n");
-                        }
-                        if last_shown == 0 && !preview.reserve_metadata(&relative) {
-                            continue;
-                        }
-                        for (n, row, clipped) in before.drain(..).filter(|(n, ..)| *n > last_shown)
-                        {
-                            preview.row(&relative, n, &row, false);
-                            preview.clipped |= clipped;
-                        }
-                        preview.line(&relative, line_number, &redacted, Some(index));
-                        after_until = line_number + context;
-                        last_shown = line_number;
+                    if context > 0
+                        && last_shown != 0
+                        && last_shown + 1 < line_number.saturating_sub(context)
+                    {
+                        preview.push("--\n");
                     }
+                    if last_shown == 0 && !preview.reserve_metadata(&relative) {
+                        continue;
+                    }
+                    for (n, row, clipped) in before.drain(..).filter(|(n, ..)| *n > last_shown) {
+                        preview.row(&relative, n, &row, false);
+                        preview.clipped |= clipped;
+                    }
+                    preview.line(&relative, line_number, &redacted, Some(index));
+                    after_until = line_number + context;
+                    last_shown = line_number;
                 }
             } else if !preview.limited && mode == Mode::Content && context > 0 {
                 if line_number <= after_until {
@@ -469,20 +464,6 @@ pub(crate) fn search(
         log_handle: uri,
         revision: None,
     })
-}
-
-fn original_offset(line: &str, offset: usize) -> usize {
-    if line.is_ascii() {
-        return offset;
-    }
-    let mut consumed = 0;
-    for (i, ch) in line.char_indices() {
-        consumed += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-        if consumed > offset {
-            return i;
-        }
-    }
-    line.len()
 }
 
 fn snippet(line: &str, offset: usize) -> (String, bool) {

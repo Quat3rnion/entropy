@@ -179,9 +179,11 @@ impl FileExplorer {
         if rel.contains("\0") || rel.split('/').any(|part| part == "..") {
             return Err(FsError::Escape(rel.to_string()));
         }
-        let target = self.contained(root, &root.join(rel))?;
+        let canonical_root =
+            fs::canonicalize(root).map_err(|_| FsError::NotFound(root.display().to_string()))?;
+        let target = self.contained(&canonical_root, &root.join(rel))?;
         self.list_dir(&target, |path| {
-            path.strip_prefix(root)
+            path.strip_prefix(&canonical_root)
                 .unwrap_or(path)
                 .to_string_lossy()
                 .to_string()
@@ -229,7 +231,12 @@ impl FileExplorer {
         if !target.is_file() {
             return Err(FsError::NotFound(rel.to_string()));
         }
-        let bytes = fs::read(&target).map_err(|e| FsError::Io(e.to_string()))?;
+        use std::io::Read;
+        let file = fs::File::open(&target).map_err(|e| FsError::Io(e.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| FsError::Io(e.to_string()))?;
         let truncated = bytes.len() > max_bytes;
         let text = String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).to_string();
         Ok((TraceStore::redact(&text), truncated))

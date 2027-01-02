@@ -1362,3 +1362,174 @@ fn agent_loop_uses_the_new_tool_surface_end_to_end() {
     let content = std::fs::read_to_string(repo.root.join("app.rs")).unwrap();
     assert!(content.contains("pub fn fresh()"));
 }
+
+#[test]
+fn grep_case_insensitive_preserves_regex_classes_and_named_groups() {
+    let repo = DisposableRepo::new("m35-grep-ci-classes");
+    std::fs::write(repo.root.join("sample.txt"), "   \n12345\nABC\nFOO_bar\n").unwrap();
+    let ctx = context(&repo);
+
+    let non_space = call(
+        "grep",
+        json!({"pattern": r"^\S+$", "case_sensitive": false}),
+        &ctx,
+    );
+    assert!(non_space.contains("sample.txt:2:12345"), "{non_space}");
+    assert!(non_space.contains("sample.txt:3:ABC"), "{non_space}");
+    assert!(non_space.contains("sample.txt:4:FOO_bar"), "{non_space}");
+    assert!(!non_space.contains("sample.txt:1:"), "{non_space}");
+
+    let non_digit = call(
+        "grep",
+        json!({"pattern": r"^\D+$", "case_sensitive": false}),
+        &ctx,
+    );
+    assert!(non_digit.contains("sample.txt:3:ABC"), "{non_digit}");
+    assert!(non_digit.contains("sample.txt:4:FOO_bar"), "{non_digit}");
+    assert!(!non_digit.contains("sample.txt:2:"), "{non_digit}");
+
+    let named = call(
+        "grep",
+        json!({"pattern": r"(?P<Name>foo)", "case_sensitive": false}),
+        &ctx,
+    );
+    assert!(named.contains("sample.txt:4:FOO_bar"), "{named}");
+
+    let named_count = call(
+        "grep",
+        json!({"pattern": r"(?P<Name>foo)", "case_sensitive": false, "mode": "count"}),
+        &ctx,
+    );
+    assert!(
+        named_count.contains("1 matches in 1 files"),
+        "{named_count}"
+    );
+}
+
+#[test]
+fn grep_files_with_matches_deduplicates_paths_and_rejects_invalid_mode() {
+    let repo = DisposableRepo::new("m35-grep-files-dedup");
+    std::fs::write(repo.root.join("a.txt"), "needle\n".repeat(250)).unwrap();
+    std::fs::write(repo.root.join("b.txt"), "needle\n").unwrap();
+    let ctx = context(&repo);
+
+    let files = call(
+        "grep",
+        json!({"pattern": "needle", "mode": "files_with_matches"}),
+        &ctx,
+    );
+    assert!(files.contains("2 matches in 2 files"), "{files}");
+    assert_eq!(
+        files.lines().skip(1).collect::<Vec<_>>(),
+        vec!["a.txt", "b.txt"],
+        "{files}"
+    );
+
+    let err = registry()
+        .call(
+            "grep",
+            &json!({"pattern": "needle", "mode": "bogus"}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, harness::tools::ToolError::BadArguments(_)),
+        "expected BadArguments, got {err:?}"
+    );
+
+    let non_string = registry()
+        .call(
+            "grep",
+            &json!({"pattern": "needle", "mode": 42}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(non_string, harness::tools::ToolError::BadArguments(_)),
+        "expected BadArguments, got {non_string:?}"
+    );
+
+    let explicit_content = call(
+        "grep",
+        json!({"pattern": "needle", "mode": "content", "glob": "b.txt"}),
+        &ctx,
+    );
+    assert!(
+        explicit_content.contains("b.txt:1:needle"),
+        "{explicit_content}"
+    );
+}
+
+#[test]
+fn symbol_navigation_stops_at_200_globally_sorts_and_matches_modifiers() {
+    let repo = DisposableRepo::new("m35-symbol-cap-mod");
+    let b_body: String = (1..=120)
+        .map(|i| format!("pub(crate) fn item_{i:03}() {{}}\n"))
+        .collect();
+    let a_body: String = (1..=120)
+        .map(|i| format!("async fn item_{i:03}() {{}}\n"))
+        .collect();
+    std::fs::write(repo.root.join("b.rs"), b_body).unwrap();
+    std::fs::write(repo.root.join("a.rs"), a_body).unwrap();
+    std::fs::write(
+        repo.root.join("mods.rs"),
+        "pub(crate) fn mod_pub_crate() {}\nasync fn mod_async() {}\nunsafe fn mod_unsafe() {}\n// mod_comment\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.root.join("mods.ts"),
+        "export function mod_export_fn() {}\ninterface mod_iface {}\nexport interface mod_export_iface {}\n",
+    )
+    .unwrap();
+    let ctx = context(&repo);
+
+    let capped = call("symbol_navigation", json!({"pattern": "item_"}), &ctx);
+    let lines: Vec<&str> = capped.lines().collect();
+    assert_eq!(lines.len(), 201, "{capped}");
+    assert!(lines[0].starts_with("a.rs:1:"), "{first}", first = lines[0]);
+    assert!(capped.contains("a.rs:120:"), "{capped}");
+    assert!(capped.contains("b.rs:80:"), "{capped}");
+    assert!(!capped.contains("b.rs:81:"), "{capped}");
+    assert_eq!(
+        capped.matches("[stopped at 200 definitions]").count(),
+        1,
+        "{capped}"
+    );
+
+    let mods = call("symbol_navigation", json!({"pattern": "mod_"}), &ctx);
+    for expected in [
+        "mod_pub_crate",
+        "mod_async",
+        "mod_unsafe",
+        "mod_export_fn",
+        "mod_iface",
+        "mod_export_iface",
+    ] {
+        assert!(mods.contains(expected), "missing {expected} in:\n{mods}");
+    }
+    assert!(!mods.contains("mod_comment"), "{mods}");
+}
+
+#[test]
+fn walk_skips_node_modules_and_venv() {
+    let repo = DisposableRepo::new("m35-walk-ignores");
+    for file in [
+        "src/ok.rs",
+        "node_modules/pkg/a.js",
+        ".venv/lib/b.py",
+        "__pycache__/c.txt",
+        ".next/server/d.js",
+    ] {
+        let path = repo.root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "walk_needle\n").unwrap();
+    }
+    let out = call("grep", json!({"pattern": "walk_needle"}), &context(&repo));
+    assert!(out.contains("1 matches in 1 files"), "{out}");
+    assert!(out.contains("src/ok.rs:1:walk_needle"), "{out}");
+    for ignored in ["node_modules", ".venv", "__pycache__", ".next"] {
+        assert!(!out.contains(ignored), "should skip {ignored}: {out}");
+    }
+}

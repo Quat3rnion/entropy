@@ -1061,60 +1061,12 @@ impl Builtin {
                     }
                     return byte_page(file, path, args, registry.preview_limit());
                 }
-                let full = std::fs::read_to_string(workspace_path(
-                    &ctx.root,
-                    path,
-                    access.as_ref(),
-                    false,
-                )?)
-                .map_err(|e| read_error(path, e))?;
+                let file = File::open(workspace_path(&ctx.root, path, access.as_ref(), false)?)
+                    .map_err(|e| read_error(path, e))?;
                 if let Some(paths) = touched {
                     paths.insert(ctx.root.join(path));
                 }
-                let revision = Some(crate::types::revision_of(full.as_bytes()));
-                // [CC]-style bounded reads: numbered lines, a window, and an
-                // explicit continuation notice instead of an unbounded dump.
-                let total = full.lines().count();
-                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-                let limit = args["limit"]
-                    .as_u64()
-                    .map(|value| value.clamp(1, 2000) as usize)
-                    .unwrap_or(2000);
-                let start = offset.min(total);
-                let end = (start + limit).min(total);
-                let mut out = String::new();
-                for (index, line) in full.lines().enumerate().skip(start).take(end - start) {
-                    out.push_str(&format!("{:>6}\t{}\n", index + 1, line));
-                }
-                if out.is_empty() {
-                    out.push_str(&format!(
-                        "{path} has {total} lines; nothing at offset {start}\n"
-                    ));
-                } else if end < total {
-                    out.push_str(&format!(
-                        "[{start}-{end} of {total} lines] continue with offset {end}\n"
-                    ));
-                } else {
-                    out.push_str(&format!("[{start}-{end} of {total} lines] (end of file)\n"));
-                }
-                let cap = registry.preview_limit();
-                if let Some(preview) = model_preview {
-                    if crate::tool_text::model("read", &out).len() > cap {
-                        let mut lines = full.split_inclusive('\n');
-                        let offset = lines.by_ref().take(start).map(str::len).sum();
-                        let len: usize = lines.take(end - start).map(str::len).sum();
-                        let page = &full[offset..offset + len];
-                        let page = &page[..page.floor_char_boundary(page.len().min(cap))];
-                        *preview =
-                            format_byte_page(path, page, offset as u64, full.len() as u64, cap)
-                                .ok();
-                    }
-                }
-                Ok(ToolResult {
-                    output: out,
-                    log_handle: None,
-                    revision,
-                })
+                read_line_window(file, path, args, registry.preview_limit(), model_preview)
             }
             Self::Glob => {
                 let pattern = Self::arg_str(args, "pattern")?;
@@ -1211,9 +1163,11 @@ impl Builtin {
                 // Real symbol lookup via the tree-sitter-free definition scan:
                 // fn/struct/enum/trait/impl/type/const declarations.
                 let needle = Self::arg_str(args, "pattern")?;
+                let mut files = walk(&ctx.root);
+                files.sort_unstable();
                 let mut output = String::new();
                 let mut count = 0usize;
-                for entry in walk(&ctx.root) {
+                'outer: for entry in files {
                     let relative = entry.strip_prefix(&ctx.root).unwrap().display().to_string();
                     // A Managed allowlist narrows the scanned set.
                     if access
@@ -1227,27 +1181,14 @@ impl Builtin {
                     };
                     for (index, line) in text.lines().enumerate() {
                         let trimmed = line.trim_start();
-                        let is_def = trimmed.starts_with("fn ")
-                            || trimmed.starts_with("pub fn ")
-                            || trimmed.starts_with("struct ")
-                            || trimmed.starts_with("pub struct ")
-                            || trimmed.starts_with("enum ")
-                            || trimmed.starts_with("pub enum ")
-                            || trimmed.starts_with("trait ")
-                            || trimmed.starts_with("pub trait ")
-                            || trimmed.starts_with("impl ")
-                            || trimmed.starts_with("type ")
-                            || trimmed.starts_with("const ")
-                            || trimmed.starts_with("def ")
-                            || trimmed.starts_with("class ");
-                        if !is_def || !trimmed.contains(&needle) {
+                        if !is_symbol_definition(trimmed) || !trimmed.contains(&needle) {
                             continue;
                         }
                         count += 1;
                         output.push_str(&format!("{}:{}:{}\n", relative, index + 1, trimmed));
                         if count >= 200 {
                             output.push_str("[stopped at 200 definitions]\n");
-                            break;
+                            break 'outer;
                         }
                     }
                 }
@@ -2568,6 +2509,161 @@ fn workspace_path(
         }
     }
     Ok(file)
+}
+
+const READ_SCAN_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn is_symbol_definition(trimmed: &str) -> bool {
+    let mut rest = trimmed;
+    loop {
+        if let Some(after) = rest.strip_prefix("pub ") {
+            rest = after.trim_start();
+        } else if let Some(after) = rest.strip_prefix("pub(") {
+            let Some((_, tail)) = after.split_once(')') else {
+                break;
+            };
+            if tail.is_empty() || !tail.starts_with(char::is_whitespace) {
+                break;
+            }
+            rest = tail.trim_start();
+        } else if let Some(after) = rest.strip_prefix("async ") {
+            rest = after.trim_start();
+        } else if let Some(after) = rest.strip_prefix("unsafe ") {
+            rest = after.trim_start();
+        } else if let Some(after) = rest.strip_prefix("export ") {
+            rest = after.trim_start();
+        } else {
+            break;
+        }
+    }
+    [
+        "fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "type ",
+        "const ",
+        "def ",
+        "class ",
+        "function ",
+        "interface ",
+    ]
+    .iter()
+    .any(|prefix| rest.starts_with(prefix))
+}
+
+fn read_line_window(
+    file: File,
+    path: &str,
+    args: &Value,
+    cap: usize,
+    model_preview: Option<&mut Option<String>>,
+) -> Result<ToolResult, ToolError> {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader};
+
+    let file_len = file.metadata().map_err(|e| read_error(path, e))?.len();
+    if file_len > READ_SCAN_LIMIT {
+        return Err(ToolError::BadArguments(format!(
+            "{path} is {file_len} bytes (over the {READ_SCAN_LIMIT} byte line-read limit). Use byte_offset and max_bytes to read it in pages."
+        )));
+    }
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = args["limit"]
+        .as_u64()
+        .map(|value| value.clamp(1, 2000) as usize)
+        .unwrap_or(2000);
+    let window_end = offset.saturating_add(limit);
+
+    let mut reader = BufReader::new(file);
+    let mut raw = Vec::new();
+    let mut hasher = Sha256::new();
+    let mut scanned_bytes = 0u64;
+    let mut total = 0usize;
+    let mut selected = 0usize;
+    let mut out = String::new();
+    let mut page_start = 0u64;
+    let mut page_buf = String::new();
+    let wants_preview = model_preview.is_some();
+
+    loop {
+        let line_start = scanned_bytes;
+        raw.clear();
+        let mut has_bytes = false;
+        loop {
+            let buf = reader.fill_buf().map_err(|e| read_error(path, e))?;
+            if buf.is_empty() {
+                break;
+            }
+            let newline = buf.iter().position(|&b| b == b'\n');
+            let take = newline.map_or(buf.len(), |pos| pos + 1);
+            scanned_bytes = scanned_bytes.saturating_add(take as u64);
+            if scanned_bytes > READ_SCAN_LIMIT {
+                return Err(ToolError::BadArguments(format!(
+                    "{path} exceeds the {READ_SCAN_LIMIT} byte line-read limit. Use byte_offset and max_bytes to read it in pages."
+                )));
+            }
+            let chunk = &buf[..take];
+            hasher.update(chunk);
+            raw.extend_from_slice(chunk);
+            reader.consume(take);
+            has_bytes = true;
+            if newline.is_some() {
+                break;
+            }
+        }
+        if !has_bytes {
+            break;
+        }
+        let raw_line = std::str::from_utf8(&raw)
+            .map_err(|_| read_error(path, std::io::ErrorKind::InvalidData.into()))?;
+        let line = raw_line
+            .strip_suffix('\n')
+            .map_or(raw_line, |s| s.strip_suffix('\r').unwrap_or(s));
+        if total == offset {
+            page_start = line_start;
+        }
+        if total >= offset && total < window_end {
+            out.push_str(&format!("{:>6}\t{}\n", total + 1, line));
+            selected += 1;
+            if wants_preview && page_buf.len() < cap {
+                let remaining = cap - page_buf.len();
+                let take = raw_line.floor_char_boundary(raw_line.len().min(remaining));
+                page_buf.push_str(&raw_line[..take]);
+            }
+        }
+        total += 1;
+    }
+
+    let start = offset.min(total);
+    let end = start + selected;
+    if out.is_empty() {
+        out.push_str(&format!(
+            "{path} has {total} lines; nothing at offset {start}\n"
+        ));
+    } else if end < total {
+        out.push_str(&format!(
+            "[{start}-{end} of {total} lines] continue with offset {end}\n"
+        ));
+    } else {
+        out.push_str(&format!("[{start}-{end} of {total} lines] (end of file)\n"));
+    }
+    if let Some(preview) = model_preview {
+        if crate::tool_text::model("read", &out).len() > cap {
+            *preview = format_byte_page(path, &page_buf, page_start, scanned_bytes, cap).ok();
+        }
+    }
+    let digest = hasher.finalize();
+    let mut revision = String::with_capacity(64);
+    for byte in digest.iter() {
+        revision.push_str(&format!("{byte:02x}"));
+    }
+    Ok(ToolResult {
+        output: out,
+        log_handle: None,
+        revision: Some(revision),
+    })
 }
 
 fn byte_page(
