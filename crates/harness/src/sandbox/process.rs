@@ -60,14 +60,18 @@ impl Invocation {
         }
     }
 
-    pub(super) fn spawn(mut self) -> Result<Child, String> {
+    pub(super) fn spawn_with_stderr(mut self, capture_stderr: bool) -> Result<Child, String> {
         use std::io::{BufRead, BufReader};
         self.prepare();
         let mut child = self
             .command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if capture_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .spawn()
             .map_err(|err| format!("cannot start bwrap: {err}"))?;
         drop(self.status_write);

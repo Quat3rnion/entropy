@@ -9,6 +9,7 @@ pub(super) fn call_mcp(
     args: &Value,
     ctx: &ToolContext,
     sandbox: &Sandbox,
+    cancellation: Option<&crate::subagents::Cancellation>,
 ) -> Result<ToolResult, ToolError> {
     use crate::extension_catalog::ExtensionStatus;
 
@@ -42,16 +43,25 @@ pub(super) fn call_mcp(
             })
             .unwrap_or_default()
     };
-    let action = string_arg(args, "action")?;
-    let output = match action {
-        "list" => json!(servers
-            .iter()
-            .map(|record| json!({"server": record.name, "scope": record.scope.key(), "tools": read_only(record)}))
-            .collect::<Vec<_>>())
-        .to_string(),
-        "call" => {
-            let server = string_arg(args, "server")?;
-            let tool = string_arg(args, "tool")?;
+    let tool_detail = |record: &crate::extension_catalog::ExtensionRecord, name: &str| -> Value {
+        let meta = record.config["tools"].as_array().and_then(|tools| {
+            tools
+                .iter()
+                .find(|item| item["name"].as_str() == Some(name))
+        });
+        let mut entry = json!({"name": name});
+        if let Some(meta) = meta {
+            if let Some(desc) = meta.get("description") {
+                entry["description"] = desc.clone();
+            }
+            if let Some(schema) = meta.get("inputSchema") {
+                entry["inputSchema"] = schema.clone();
+            }
+        }
+        entry
+    };
+    let resolve_server =
+        |server: &str| -> Result<&crate::extension_catalog::ExtensionRecord, ToolError> {
             // Match the exact scoped identity. A bare name is only enough
             // when exactly one visible server carries it; an ambiguous name
             // fails closed instead of resolving to the first record.
@@ -59,39 +69,72 @@ pub(super) fn call_mcp(
                 .iter()
                 .filter(|record| record.name == server)
                 .collect();
-            let record = match args.get("scope") {
-                Some(scope) => {
-                    let wanted = scope.as_str().ok_or_else(|| {
-                        ToolError::BadArguments("scope must be a string".to_string())
-                    })?;
-                    *candidates
+            match args.get("scope") {
+            Some(scope) => {
+                let wanted = scope.as_str().ok_or_else(|| {
+                    ToolError::BadArguments("scope must be a string".to_string())
+                })?;
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|record| record.scope.key() == wanted)
+                    .ok_or_else(|| {
+                        ToolError::Workspace(format!(
+                            "no trusted, enabled MCP server '{server}' in scope '{wanted}'"
+                        ))
+                    })
+            }
+            None => match candidates.len() {
+                0 => Err(ToolError::Workspace(format!(
+                    "no trusted, enabled MCP server '{server}'"
+                ))),
+                1 => Ok(candidates[0]),
+                _ => Err(ToolError::BadArguments(format!(
+                    "server '{server}' exists in several scopes ({}); pass the 'scope' value from the mcp list",
+                    candidates
                         .iter()
-                        .find(|record| record.scope.key() == wanted)
-                        .ok_or_else(|| {
-                            ToolError::Workspace(format!(
-                                "no trusted, enabled MCP server '{server}' in scope '{wanted}'"
-                            ))
-                        })?
-                }
-                None => match candidates.len() {
-                    0 => {
-                        return Err(ToolError::Workspace(format!(
-                            "no trusted, enabled MCP server '{server}'"
-                        )))
-                    }
-                    1 => candidates[0],
-                    _ => {
-                        return Err(ToolError::BadArguments(format!(
-                            "server '{server}' exists in several scopes ({}); pass the 'scope' value from the mcp list",
-                            candidates
-                                .iter()
-                                .map(|record| record.scope.key())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )))
-                    }
-                },
-            };
+                        .map(|record| record.scope.key())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))),
+            },
+        }
+        };
+    let action = string_arg(args, "action")?;
+    let output = match action {
+        "list" => json!(servers
+            .iter()
+            .map(|record| {
+                let tools = read_only(record);
+                let tool_details: Vec<Value> =
+                    tools.iter().map(|name| tool_detail(record, name)).collect();
+                json!({
+                    "server": record.name,
+                    "scope": record.scope.key(),
+                    "tools": tools,
+                    "tool_details": tool_details,
+                })
+            })
+            .collect::<Vec<_>>())
+        .to_string(),
+        "describe" => {
+            let server = string_arg(args, "server")?;
+            let tool = string_arg(args, "tool")?;
+            let record = resolve_server(server)?;
+            if !read_only(record).iter().any(|name| name == tool) {
+                return Err(ToolError::BadArguments(format!(
+                    "tool '{tool}' is not classified read-only by an operator"
+                )));
+            }
+            let mut detail = tool_detail(record, tool);
+            detail["server"] = json!(record.name);
+            detail["scope"] = json!(record.scope.key());
+            detail.to_string()
+        }
+        "call" => {
+            let server = string_arg(args, "server")?;
+            let tool = string_arg(args, "tool")?;
+            let record = resolve_server(server)?;
             if !read_only(record).iter().any(|name| name == tool) {
                 return Err(ToolError::BadArguments(format!(
                     "tool '{tool}' is not classified read-only by an operator"
@@ -109,14 +152,18 @@ pub(super) fn call_mcp(
             let credential = crate::mcp_secrets::resolve_delivery(secrets, record)
                 .map_err(ToolError::Workspace)?
                 .into_credential();
-            let (mut result, notice) = crate::mcp_runtime::call_tool_in(
+            let called = crate::mcp_runtime::call_tool_in(
                 &record.config,
                 tool,
                 &arguments,
                 Some((sandbox, &ctx.root)),
                 credential.as_ref(),
-            )
-            .map_err(ToolError::Workspace)?;
+                cancellation,
+            );
+            if let Some(reason) = cancellation.and_then(|token| token.reason()) {
+                return Err(ToolError::Interrupted(reason));
+            }
+            let (mut result, notice) = called.map_err(ToolError::Workspace)?;
             prepare_mcp_images(&mut result, ctx.services.attachment_scope.as_ref())?;
             let text = bound_mcp_result(result);
             format!(
@@ -207,6 +254,68 @@ pub(super) fn prepare_mcp_images(
     Ok(())
 }
 
+fn truncate_head_tail_chars(text: &str, max_chars: usize) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    let worst_marker = format!("\n...[truncated {total_chars} chars]...\n");
+    let marker_len = worst_marker.chars().count();
+    if max_chars <= marker_len + 2 {
+        return text.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - marker_len;
+    let head_chars = keep / 2;
+    let tail_chars = keep - head_chars;
+    let omitted = total_chars.saturating_sub(head_chars + tail_chars);
+    let head_end = text
+        .char_indices()
+        .nth(head_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let tail_start = if tail_chars == 0 {
+        text.len()
+    } else {
+        text.char_indices()
+            .nth(total_chars.saturating_sub(tail_chars))
+            .map(|(i, _)| i)
+            .unwrap_or(text.len())
+    };
+    format!(
+        "{}\n...[truncated {omitted} chars]...\n{}",
+        &text[..head_end],
+        &text[tail_start..]
+    )
+}
+
+fn truncate_text_part(part: &Value, budget: usize) -> Option<(Value, usize)> {
+    let text = part.get("text").and_then(Value::as_str)?;
+    let mut probe = part.clone();
+    probe["text"] = Value::String(String::new());
+    let empty_size = probe.to_string().chars().count() + 1;
+    if empty_size + 48 > budget {
+        return None;
+    }
+    let mut lo = 1usize;
+    let mut hi = text.chars().count().min(budget.saturating_sub(empty_size));
+    let mut best: Option<(Value, usize)> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut candidate = part.clone();
+        candidate["text"] = Value::String(truncate_head_tail_chars(text, mid));
+        let size = candidate.to_string().chars().count() + 1;
+        if size <= budget {
+            best = Some((candidate, size));
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
 pub(super) fn bound_mcp_result(result: Value) -> String {
     let full = result.to_string();
     if full.chars().take(MCP_RESULT_CHARS + 1).count() <= MCP_RESULT_CHARS {
@@ -227,6 +336,11 @@ pub(super) fn bound_mcp_result(result: Value) -> String {
             if size <= budget {
                 budget -= size;
                 parts.push(part.clone());
+            } else if part["type"] == "text" {
+                if let Some((truncated, used)) = truncate_text_part(part, budget) {
+                    budget -= used;
+                    parts.push(truncated);
+                }
             }
         }
     }

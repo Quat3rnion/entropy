@@ -70,8 +70,8 @@ fn permission_summary(controller: &Controller, agent: &str) -> Value {
     if !saved {
         return json!({
             "saved": false,
-            "default": "allow",
-            "note": "No saved policy: the default allow-all applies and exact calls still need their approvals."
+            "default": "deny",
+            "note": "No saved policy: the built-in deny-all default applies until a policy is saved."
         });
     }
     match controller.permissions.get(agent) {
@@ -153,30 +153,52 @@ pub fn agent_show(
         }
     }
     let project_id = project(ctx)?;
-    let mut found = controller
-        .agents
-        .resolve(name, project_id)
-        .map_err(ToolError::Workspace)?;
-    if scope == Some("global") {
-        found = None;
-    }
-    let agent = match found {
-        Some(agent) => agent,
-        None if scope.is_none_or(|scope| scope == "global")
-            && name
-                == controller
+    let agent = match scope {
+        Some("project") => controller
+            .agents
+            .list_for_project(project_id)
+            .map_err(ToolError::Workspace)?
+            .into_iter()
+            .find(|agent| {
+                agent.name == name && matches!(agent.scope, crate::agents::AgentScope::Project(_))
+            })
+            .ok_or_else(|| {
+                ToolError::Denied(format!(
+                    "No project-scoped agent named '{name}' in this project."
+                ))
+            })?,
+        Some("global") => {
+            let orchestrator = controller.agents.global().map_err(ToolError::Workspace)?;
+            if name == orchestrator.name {
+                orchestrator
+            } else {
+                controller
                     .agents
-                    .global()
+                    .global_agents()
                     .map_err(ToolError::Workspace)?
-                    .name =>
+                    .into_iter()
+                    .find(|agent| agent.name == name)
+                    .ok_or_else(|| ToolError::Denied(format!("No global agent named '{name}'.")))?
+            }
+        }
+        None => match controller
+            .agents
+            .resolve(name, project_id)
+            .map_err(ToolError::Workspace)?
         {
-            controller.agents.global().map_err(ToolError::Workspace)?
-        }
-        None => {
-            return Err(ToolError::Denied(format!(
-                "No agent named '{name}' in this project."
-            )))
-        }
+            Some(agent) => agent,
+            None => {
+                let orchestrator = controller.agents.global().map_err(ToolError::Workspace)?;
+                if name == orchestrator.name {
+                    orchestrator
+                } else {
+                    return Err(ToolError::Denied(format!(
+                        "No agent named '{name}' in this project."
+                    )));
+                }
+            }
+        },
+        Some(_) => unreachable!("validated above"),
     };
     let profiles = controller
         .profiles
@@ -199,8 +221,8 @@ pub fn agent_show(
             .map(|set| json!({"saved": true, "policy": set})),
         Ok(false) => Ok(json!({
             "saved": false,
-            "default": "allow",
-            "note": "No saved policy: the default allow-all applies."
+            "default": "deny",
+            "note": "No saved policy: the built-in deny-all default applies until a policy is saved."
         })),
         Err(err) => Err(err),
     }
@@ -291,7 +313,7 @@ pub fn tool_catalog(
         if known.contains_key(tool) {
             continue;
         }
-        let visible = tool_allow.is_empty()
+        let visible = (tool_allow.is_empty() || tool_allow.iter().any(|t| t == tool))
             && match &policy {
                 Some(set) => set.advertises(scope_project.as_deref().unwrap_or_default(), tool),
                 None => true,
@@ -311,7 +333,7 @@ pub fn tool_catalog(
         if known.contains_key(tool) {
             continue;
         }
-        let visible = tool_allow.is_empty()
+        let visible = (tool_allow.is_empty() || tool_allow.iter().any(|t| t == tool))
             && match &policy {
                 Some(set) => set.advertises(scope_project.as_deref().unwrap_or_default(), tool),
                 None => true,
@@ -448,8 +470,8 @@ pub fn permissions_show(
     } else {
         json!({
             "saved": false,
-            "default": "allow",
-            "note": "No saved policy: the default allow-all applies."
+            "default": "deny",
+            "note": "No saved policy: the built-in deny-all default applies until a policy is saved."
         })
     };
     let mut pending = controller
@@ -533,6 +555,11 @@ pub fn providers_list(args: &Value, ctx: &ToolContext<'_>) -> Result<ToolResult,
             models.retain(|id| !id.trim().is_empty() && !id.starts_with("capability:"));
             models.sort();
             models.dedup();
+            let concurrency = ctx
+                .services
+                .concurrency
+                .as_deref()
+                .and_then(|gate| gate.limit_for(&provider.id).ok().flatten());
             json!({
                 "id": provider.id,
                 "name": provider.name,
@@ -541,6 +568,7 @@ pub fn providers_list(args: &Value, ctx: &ToolContext<'_>) -> Result<ToolResult,
                 "models": models,
                 "enabled": provider.enabled,
                 "default_model": Some(provider.model).filter(|model| !model.trim().is_empty()),
+                "concurrency": concurrency,
                 "auth": auth_summary(&provider.auth),
             })
         })
@@ -631,6 +659,7 @@ pub fn card_transcript_read(
     ok(json!({
         "card_id": card_id,
         "session_id": session,
+        "sessions": sessions,
         "session_count": sessions.len(),
         "total_entries": total,
         "offset": offset,

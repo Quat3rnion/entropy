@@ -84,6 +84,33 @@ pub(super) fn call_event_memory(
     })
 }
 
+fn unit_float(operation: &Value, key: &str, default: f64) -> Result<f64, ToolError> {
+    match operation.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => {
+            let v = value.as_f64().ok_or_else(|| {
+                ToolError::BadArguments(format!("{key} must be a finite number in 0.0..=1.0"))
+            })?;
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(ToolError::BadArguments(format!(
+                    "{key} must be a finite number in 0.0..=1.0"
+                )));
+            }
+            Ok(v)
+        }
+    }
+}
+
+fn nonempty_string_arg<'a>(value: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+    let text = string_arg(value, key)?;
+    if text.is_empty() {
+        return Err(ToolError::BadArguments(format!(
+            "'{key}' must be non-empty"
+        )));
+    }
+    Ok(text)
+}
+
 pub(super) fn call_memory(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
     let store = ctx
         .services
@@ -133,8 +160,8 @@ pub(super) fn call_memory(args: &Value, ctx: &ToolContext) -> Result<ToolResult,
                             quote: content.to_string(),
                             source: format!("tool:memory:{}", ctx.card_id),
                         }],
-                        salience: operation["salience"].as_f64().unwrap_or(0.7),
-                        confidence: operation["confidence"].as_f64().unwrap_or(0.7),
+                        salience: unit_float(operation, "salience", 0.7)?,
+                        confidence: unit_float(operation, "confidence", 0.7)?,
                         status: MemoryStatus::Active,
                         superseded_by: None,
                         pinned: false,
@@ -145,7 +172,7 @@ pub(super) fn call_memory(args: &Value, ctx: &ToolContext) -> Result<ToolResult,
                     }))
                 }
                 "patch" => {
-                    let old = string_arg(operation, "old_text")?;
+                    let old = nonempty_string_arg(operation, "old_text")?;
                     let content = string_arg(operation, "content")?;
                     scan_content(content)?;
                     Ok(MemoryBatch::Patch {
@@ -154,7 +181,7 @@ pub(super) fn call_memory(args: &Value, ctx: &ToolContext) -> Result<ToolResult,
                     })
                 }
                 "remove" => Ok(MemoryBatch::Remove {
-                    old: string_arg(operation, "old_text")?.to_string(),
+                    old: nonempty_string_arg(operation, "old_text")?.to_string(),
                 }),
                 other => Err(ToolError::BadArguments(format!(
                     "unknown memory action '{other}'"

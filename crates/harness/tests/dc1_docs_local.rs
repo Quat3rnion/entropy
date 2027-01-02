@@ -489,3 +489,55 @@ fn stored_secret_values_and_credential_patterns_are_masked() {
     );
     assert!(output.contains("[redacted]"), "{output}");
 }
+
+#[test]
+fn docs_list_distinguishes_query_miss_from_empty_cache_and_errors_when_unavailable() {
+    let dir = state_dir("dc1-list-errors");
+    let docs = store(&dir);
+
+    let empty = call(&docs, "docs_list", json!({}));
+    assert!(
+        empty.contains("No documentation libraries are cached yet"),
+        "{empty}"
+    );
+
+    let (_docs, _library, _folder) = fixture_library(&dir, "fixture-docs");
+    let miss = call(&docs, "docs_list", json!({"query": "nonexistent-lib"}));
+    assert!(
+        !miss.contains("No documentation libraries are cached yet"),
+        "query miss must not claim cache is empty: {miss}"
+    );
+    assert!(
+        miss.contains("nonexistent-lib") && miss.contains("1 cached"),
+        "query miss should report query and cached count: {miss}"
+    );
+
+    let registry = ToolRegistry::builtins();
+    let root = harness::types::scratch_root();
+    let ctx = ToolContext {
+        root: root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(root)),
+        card_id: "dc1-docs-none".to_string(),
+        owner: "test".to_string(),
+        services: ToolServices {
+            docs: None,
+            ..ToolServices::default()
+        },
+        board: None,
+        journal: None,
+    };
+    let err = registry
+        .call(
+            "docs_list",
+            &json!({}),
+            &ctx,
+            &ToolEgress {
+                policy: NetworkPolicy::Offline,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, harness::tools::ToolError::Workspace(_)),
+        "expected ToolError::Workspace when docs store is None, got: {err:?}"
+    );
+}

@@ -178,6 +178,12 @@ pub(super) fn call_provider_capability(
             let result = crate::provider_capabilities::provider_search_in(
                 store, preferred, query, None, meter,
             )?;
+            if !result["error"].is_null() {
+                return Err(ToolError::Workspace(format!(
+                    "provider_web_search provider error: {}",
+                    result["error"]
+                )));
+            }
             crate::provider_capabilities::render_search_result(&result)
         }
         crate::provider_capabilities::Capability::ImageGenerate => {

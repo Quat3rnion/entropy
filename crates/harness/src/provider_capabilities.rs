@@ -171,8 +171,21 @@ fn gemini_search(
                 .collect::<String>()
         ));
     }
-    let parsed: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let parsed = oauth::gemini_response(provider, &parsed);
+    let raw_parsed: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let parsed = oauth::gemini_response(provider, &raw_parsed);
+    let upstream_error = parsed
+        .get("error")
+        .filter(|value| !value.is_null())
+        .or_else(|| raw_parsed.get("error").filter(|value| !value.is_null()));
+    if let Some(error) = upstream_error {
+        return Ok(json!({
+            "provider": provider.name,
+            "error": crate::traces::TraceStore::redact(&error.to_string())
+                .chars()
+                .take(300)
+                .collect::<String>(),
+        }));
+    }
     let answer = parsed["candidates"][0]["content"]["parts"]
         .as_array()
         .and_then(|parts| {

@@ -34,6 +34,7 @@ fn context<'a>(controller: &'a Controller, project: &'a str, owner: &str) -> Too
             platform: harness::platform::PlatformCapabilities::default(),
             project: Some(project.to_string()),
             providers: Some(&controller.providers),
+            concurrency: Some(controller.gate.clone()),
             memory: Some(controller.memory.clone()),
             ..ToolServices::default()
         },
@@ -74,10 +75,11 @@ fn agents_list_summarizes_and_masks() {
         .expect("orchestrator listed");
     assert_eq!(orchestrator["scope"], "global");
     assert_eq!(orchestrator["permissions"]["saved"], false);
+    assert_eq!(orchestrator["permissions"]["default"], "deny");
     assert!(orchestrator["permissions"]["note"]
         .as_str()
         .unwrap()
-        .contains("allow-all"));
+        .contains("deny-all"));
     let reviewer = agents
         .iter()
         .find(|row| row["name"] == "reviewer")
@@ -630,4 +632,238 @@ fn memory_search_recalls_bounded_hits_and_respects_memory_mode() {
     bare.services.memory = None;
     assert!(state_tools::memory_search(&json!({"query": "deploy"}), &bare).is_err());
     assert!(state_tools::memory_search(&json!({}), &ctx).is_err());
+}
+
+#[test]
+fn state_tools_reports_deny_default_for_unsaved_agent_fixes_scope_and_lists_transcript_sessions() {
+    let (controller, project) = fixture("state-task14");
+    let ctx = context(&controller, &project, "orchestrator");
+
+    // 1. Unsaved agent reports deny default across agents_list, agent_show, and permissions_show.
+    controller
+        .create_named_agent(&agent("proj_only", AgentScope::Project(project.clone())))
+        .unwrap();
+    let list = parsed(state_tools::agents_list(&controller, &json!({}), &ctx).unwrap());
+    let row = list["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "proj_only")
+        .unwrap();
+    assert_eq!(row["permissions"]["saved"], false);
+    assert_eq!(row["permissions"]["default"], "deny");
+
+    let shown =
+        parsed(state_tools::agent_show(&controller, &json!({"name": "proj_only"}), &ctx).unwrap());
+    assert_eq!(shown["permissions"]["saved"], false);
+    assert_eq!(shown["permissions"]["default"], "deny");
+
+    let perms = parsed(
+        state_tools::permissions_show(&controller, &json!({"agent": "proj_only"}), &ctx).unwrap(),
+    );
+    assert_eq!(perms["policy"]["saved"], false);
+    assert_eq!(perms["policy"]["default"], "deny");
+
+    // 2. agent_show filters strictly by scope and supports non-orchestrator global agents.
+    controller
+        .agents
+        .upsert_global(&agent("shared_global", AgentScope::Global))
+        .unwrap();
+    let mut shadow = agent("shared_global", AgentScope::Project(project.clone()));
+    shadow.system_prompt = "project override".into();
+    controller.agents.upsert(&shadow).unwrap();
+
+    controller
+        .agents
+        .upsert_global(&agent("only_global", AgentScope::Global))
+        .unwrap();
+    assert!(state_tools::agent_show(
+        &controller,
+        &json!({"name": "only_global", "scope": "project"}),
+        &ctx
+    )
+    .is_err());
+    assert!(state_tools::agent_show(
+        &controller,
+        &json!({"name": "orchestrator", "scope": "project"}),
+        &ctx
+    )
+    .is_err());
+    assert!(state_tools::agent_show(
+        &controller,
+        &json!({"name": "proj_only", "scope": "global"}),
+        &ctx
+    )
+    .is_err());
+    let global_only = parsed(
+        state_tools::agent_show(
+            &controller,
+            &json!({"name": "only_global", "scope": "global"}),
+            &ctx,
+        )
+        .unwrap(),
+    );
+    assert_eq!(global_only["scope"], "global");
+    assert_eq!(global_only["name"], "only_global");
+    let global_shadowed = parsed(
+        state_tools::agent_show(
+            &controller,
+            &json!({"name": "shared_global", "scope": "global"}),
+            &ctx,
+        )
+        .unwrap(),
+    );
+    assert_eq!(global_shadowed["scope"], "global");
+    assert_eq!(global_shadowed["system_prompt"], "prompt");
+    let proj_shadowed = parsed(
+        state_tools::agent_show(
+            &controller,
+            &json!({"name": "shared_global", "scope": "project"}),
+            &ctx,
+        )
+        .unwrap(),
+    );
+    assert_eq!(proj_shadowed["scope"], "project");
+    assert_eq!(proj_shadowed["system_prompt"], "project override");
+
+    // 3. tool_catalog respects explicit allow-list entries for fallback tools.
+    let allow = vec!["agent_edit".to_string(), "skill_create".to_string()];
+    let catalog = parsed(state_tools::tool_catalog(&controller, &json!({}), &ctx, &allow).unwrap());
+    let tools = catalog["tools"].as_array().unwrap();
+    let vis = |name: &str| {
+        tools.iter().find(|row| row["name"] == name).unwrap()["visible_to_current_agent"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(vis("agent_edit"), "explicitly allowed agent_edit hidden");
+    assert!(
+        vis("skill_create"),
+        "explicitly allowed skill_create hidden"
+    );
+    assert!(!vis("agent_delete"), "disallowed agent_delete shown");
+
+    // 4. card_transcript_read returns the sessions list.
+    let card = controller
+        .board
+        .create_card(&project, "Transcript card", "Body", 2, &[])
+        .unwrap();
+    let session = controller
+        .sessions
+        .create("worker", &project, "Run")
+        .unwrap();
+    controller
+        .sessions
+        .link_card(&card.id, &session.id)
+        .unwrap();
+    controller
+        .sessions
+        .append(&session.id, "user", "hello")
+        .unwrap();
+    let transcript = parsed(
+        state_tools::card_transcript_read(&controller, &json!({"card_id": card.id}), &ctx).unwrap(),
+    );
+    assert_eq!(transcript["sessions"], json!([session.id]));
+    assert_eq!(transcript["session_count"], 1);
+
+    // 5. providers_list includes the concurrency field (null when unset, 0 when paused, n when limited).
+    controller
+        .providers
+        .upsert(&harness::provider_config::ProviderConfig {
+            id: "prv-conc".into(),
+            name: "Conc".into(),
+            kind: ProviderKind::Local,
+            model: "m1".into(),
+            endpoint: None,
+            auth: AuthSource::None,
+            protocol: ProviderProtocol::OpenAI,
+            models: vec!["m1".into()],
+            model_source: None,
+            context_windows: Default::default(),
+            modalities: Default::default(),
+            models_dev_provider: None,
+            enabled: true,
+            headers: Default::default(),
+            request_timeout_secs: None,
+            max_retries: None,
+            retry_base_delay_ms: None,
+            reasoning_effort: Default::default(),
+            tls_skip_verify: false,
+        })
+        .unwrap();
+    let get_conc = || {
+        let listed = parsed(state_tools::providers_list(&json!({}), &ctx).unwrap());
+        listed["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "prv-conc")
+            .unwrap()["concurrency"]
+            .clone()
+    };
+    assert_eq!(get_conc(), Value::Null);
+    controller.gate.set_limit("prv-conc", Some(3)).unwrap();
+    assert_eq!(get_conc(), json!(3));
+    controller.gate.set_limit("prv-conc", Some(0)).unwrap();
+    assert_eq!(get_conc(), json!(0));
+    controller.gate.set_limit("prv-conc", None).unwrap();
+    assert_eq!(get_conc(), Value::Null);
+}
+
+#[test]
+fn memory_validates_salience_confidence_and_nonempty_old_text() {
+    let (controller, project) = fixture("memory-validate");
+    let ctx = context(&controller, &project, "orchestrator");
+    let registry = harness::tools::ToolRegistry::builtins();
+    let egress = harness::tools::ToolEgress {
+        policy: harness::tools::NetworkPolicy::Offline,
+    };
+
+    for bad in [json!(-0.1), json!(1.5), json!("high")] {
+        for key in ["salience", "confidence"] {
+            let mut op = json!({"action": "add", "content": "fact"});
+            op[key] = bad.clone();
+            let err = registry
+                .call(
+                    "memory",
+                    &json!({"target": "project", "operations": [op]}),
+                    &ctx,
+                    &egress,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, harness::tools::ToolError::BadArguments(_)),
+                "{key}={bad}: {err}"
+            );
+        }
+    }
+    // Empty old_text in patch and remove must be rejected as BadArguments.
+    for op in [
+        json!({"action": "patch", "old_text": "", "content": "updated"}),
+        json!({"action": "remove", "old_text": ""}),
+    ] {
+        let err = registry
+            .call(
+                "memory",
+                &json!({"target": "project", "operations": [op]}),
+                &ctx,
+                &egress,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, harness::tools::ToolError::BadArguments(_)),
+            "{op}: {err}"
+        );
+    }
+    // Valid boundary values succeed.
+    assert!(registry
+        .call(
+            "memory",
+            &json!({
+                "target": "project",
+                "operations": [{"action": "add", "content": "edge fact", "salience": 0.0, "confidence": 1.0}]
+            }),
+            &ctx,
+            &egress,
+        )
+        .is_ok());
 }

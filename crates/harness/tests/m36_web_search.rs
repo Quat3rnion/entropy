@@ -350,3 +350,80 @@ fn setting_kind_covers_every_declared_field() {
         let _ = PluginSetting::validate_value(setting, &setting.default);
     }
 }
+
+#[test]
+fn web_lookup_surfaces_upstream_provider_error_instead_of_egress_denied() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let address = server.server_addr().to_string();
+    let base = format!("http://{address}");
+    std::thread::spawn(move || {
+        while let Ok(request) = server.recv() {
+            let reply = json!({
+                "error": {"code": 429, "message": "upstream quota exceeded"}
+            })
+            .to_string();
+            let response = Response::from_string(reply)
+                .with_header(Header::from_bytes("Content-Type", "application/json").unwrap());
+            if request.respond(response).is_err() {
+                break;
+            }
+        }
+    });
+    let store = Arc::new(harness::provider_config::ProviderStore::open_in_memory().unwrap());
+    std::env::set_var("ENTROPY_M36_GEM_ERR", "key");
+    let provider = store
+        .create_with_protocol(
+            "gemini-err",
+            harness::provider_config::ProviderKind::Hosted,
+            "gemini-2.5-flash",
+            Some(&base),
+            harness::provider_config::AuthSource::Env {
+                var: "ENTROPY_M36_GEM_ERR".to_string(),
+            },
+            harness::provider_config::ProviderProtocol::Gemini,
+        )
+        .unwrap();
+    let mut marked = provider.clone();
+    marked.models = vec!["capability:web_search".to_string()];
+    store.upsert(&marked).unwrap();
+
+    let root = PathBuf::from("/arboretum/entropy-web-lookup-err");
+    std::fs::create_dir_all(&root).unwrap();
+    let board = Arc::new(harness::board::Board::open_in_memory().unwrap());
+    let project = board.create_project("web lookup err").unwrap().id;
+    let mut settings = board.project_settings(&project).unwrap();
+    settings.sandbox.browser_allowlist = vec![address];
+    board.set_project_settings(&project, &settings).unwrap();
+    let ctx = ToolContext {
+        root: root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(root)),
+        card_id: "card-err".to_string(),
+        owner: "worker".to_string(),
+        services: ToolServices {
+            providers: Some(&store),
+            project: Some(project),
+            ..ToolServices::default()
+        },
+        board: Some(board),
+        journal: None,
+    };
+    let err = ToolRegistry::builtins()
+        .call(
+            "web_lookup",
+            &json!({"query": "entropy harness"}),
+            &ctx,
+            &ToolEgress {
+                policy: harness::tools::NetworkPolicy::Online,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, harness::tools::ToolError::Workspace(_)),
+        "expected ToolError::Workspace, got: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("web_lookup provider error")
+            && err.to_string().contains("upstream quota exceeded"),
+        "unexpected error: {err}"
+    );
+}

@@ -61,10 +61,13 @@ pub(crate) fn docs_list(
     secrets: Option<&SecretStore>,
 ) -> Result<ToolResult, ToolError> {
     let Some(docs) = docs else {
-        return Ok(unavailable());
+        return Err(ToolError::Workspace(
+            "The documentation cache is not available on this controller.".into(),
+        ));
     };
     let filter = optional_str(args, "query")?;
     let libraries = docs.list_libraries().map_err(ToolError::Workspace)?;
+    let total = libraries.len();
     let mut out = String::from("Documentation libraries cached on this controller.\n");
     let mut shown = 0;
     for library in libraries {
@@ -123,7 +126,14 @@ pub(crate) fn docs_list(
     }
     if shown == 0 {
         out.clear();
-        out.push_str("No documentation libraries are cached yet.\n");
+        if total == 0 {
+            out.push_str("No documentation libraries are cached yet.\n");
+        } else {
+            out.push_str(&format!(
+                "No cached documentation libraries matched query '{}'. ({total} cached)\n",
+                masked(filter.unwrap_or_default(), secrets)
+            ));
+        }
     }
     Ok(ok(out))
 }

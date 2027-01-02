@@ -923,10 +923,31 @@ impl Sandbox {
         args: &[String],
         secrets: &[(&str, &str)],
     ) -> Result<(SpawnedChild, SpawnPlan), String> {
+        self.spawn_inner(root, program, args, secrets, false)
+    }
+
+    pub(crate) fn spawn_with_stderr(
+        &self,
+        root: &Path,
+        program: &str,
+        args: &[String],
+        secrets: &[(&str, &str)],
+    ) -> Result<(SpawnedChild, SpawnPlan), String> {
+        self.spawn_inner(root, program, args, secrets, true)
+    }
+
+    fn spawn_inner(
+        &self,
+        root: &Path,
+        program: &str,
+        args: &[String],
+        secrets: &[(&str, &str)],
+        capture_stderr: bool,
+    ) -> Result<(SpawnedChild, SpawnPlan), String> {
         match self.decide(root, program, args, secrets)? {
             #[cfg(target_os = "linux")]
             SpawnDecision::Confined(invocation, plan) => invocation
-                .spawn()
+                .spawn_with_stderr(capture_stderr)
                 .map(|child| (child, SpawnPlan::Confined(plan))),
             #[cfg(windows)]
             SpawnDecision::Confined(worker, plan) => worker
@@ -934,8 +955,7 @@ impl Sandbox {
                 .and_then(|worker| worker.spawn())
                 .map(|child| (child, SpawnPlan::Confined(plan))),
             // A WSL2 run spawns the built argv. Like the Linux confined
-            // spawn, stderr is dropped so a failed confinement cannot
-            // deadlock a caller that never reads it. The secret references
+            // spawn, stderr is dropped unless the caller drains it. The secret references
             // and forwarded values ride the launcher's process environment,
             // gated by the one-way WSLENV list the launcher assembles here
             // at launch: in memory, private to the tree, never an argv and
@@ -949,7 +969,11 @@ impl Sandbox {
                 command
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
+                    .stderr(if capture_stderr {
+                        Stdio::piped()
+                    } else {
+                        Stdio::null()
+                    });
                 let child = command
                     .spawn()
                     .map_err(|err| format!("cannot start WSL worker: {err}"))?;
@@ -982,7 +1006,11 @@ impl Sandbox {
                     .envs(secrets.iter().copied())
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
+                    .stderr(if capture_stderr {
+                        Stdio::piped()
+                    } else {
+                        Stdio::null()
+                    })
                     .spawn()
                     .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
                 // On Windows both arms return one type; the unconfined child

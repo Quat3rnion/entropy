@@ -23,6 +23,7 @@ use crate::windows_isolation::{ConfinedChild as Child, ConfinedChildStdin as Chi
 use std::process::{Child, ChildStdin};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const VERSION: &str = "2025-11-25";
@@ -33,6 +34,8 @@ const TIMEOUT: Duration = Duration::from_secs(25);
 /// memory without bound.
 const MESSAGE_LIMIT: usize = 8 * 1024 * 1024;
 const MESSAGE_LIMIT_TEXT: &str = "8 MiB";
+/// Upper bound for captured stderr appended to stdio startup/disconnect errors.
+const STDERR_LIMIT: usize = 4 * 1024;
 
 /// Names malformed lines skipped on the way to an answer, so a failure can
 /// say how much of the stream was unreadable.
@@ -108,10 +111,39 @@ struct StdioTransport {
     /// Reader-thread outcomes: a line, a bounded-read failure, or channel
     /// close when the server reaches end of output.
     lines: Receiver<Result<String, String>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_done: Option<Receiver<()>>,
+    cancellation: Option<crate::subagents::Cancellation>,
     /// An unconfined server's session, with the helpers it started. A
     /// confined server's helpers end with its `--die-with-parent` launcher.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     session: Option<crate::resource_guard::process::Group>,
+}
+
+impl StdioTransport {
+    fn check_cancelled(&self) -> Result<(), String> {
+        if let Some(reason) = self.cancellation.as_ref().and_then(|c| c.reason()) {
+            return Err(reason.to_string());
+        }
+        Ok(())
+    }
+
+    fn stderr_note(&self) -> String {
+        if let Some(done) = &self.stderr_done {
+            let _ = done.recv_timeout(Duration::from_millis(50));
+        }
+        let raw = self
+            .stderr
+            .lock()
+            .map(|buf| buf.clone())
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&raw).trim().to_string();
+        if text.is_empty() {
+            String::new()
+        } else {
+            format!("; stderr: {}", crate::traces::TraceStore::redact(&text))
+        }
+    }
 }
 
 impl Drop for StdioTransport {
@@ -128,13 +160,14 @@ impl Drop for StdioTransport {
 
 impl McpTransport for StdioTransport {
     fn exchange(&mut self, message: Value) -> Result<Option<Value>, String> {
+        self.check_cancelled()?;
         let wanted = message.get("id").cloned();
         let mut line = serde_json::to_string(&message).map_err(|e| e.to_string())?;
         line.push('\n');
         self.stdin
             .write_all(line.as_bytes())
             .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("server closed its input: {e}"))?;
+            .map_err(|e| format!("server closed its input: {e}{}", self.stderr_note()))?;
         let Some(wanted) = wanted else {
             return Ok(None);
         };
@@ -143,6 +176,7 @@ impl McpTransport for StdioTransport {
         let deadline = Instant::now() + TIMEOUT;
         let mut ignored = 0usize;
         loop {
+            self.check_cancelled()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             // recv_timeout(0) still delivers a queued message.
             if remaining.is_zero() {
@@ -151,19 +185,16 @@ impl McpTransport for StdioTransport {
                     malformed_note(ignored)
                 ));
             }
-            let raw = match self.lines.recv_timeout(remaining) {
+            let slice = remaining.min(Duration::from_millis(100));
+            let raw = match self.lines.recv_timeout(slice) {
                 Ok(Ok(line)) => line,
                 Ok(Err(reason)) => return Err(reason),
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(format!(
-                        "server did not answer in time{}",
-                        malformed_note(ignored)
-                    ));
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(format!(
-                        "server closed its output before answering{}",
-                        malformed_note(ignored)
+                        "server closed its output before answering{}{}",
+                        malformed_note(ignored),
+                        self.stderr_note()
                     ));
                 }
             };
@@ -288,6 +319,7 @@ fn open_transport(
     config: &Value,
     worker: Option<(&crate::sandbox::Sandbox, &std::path::Path)>,
     credential: Option<&McpCredential>,
+    cancellation: Option<&crate::subagents::Cancellation>,
 ) -> Result<(Box<dyn McpTransport>, Option<String>), String> {
     if let Some(url) = config["url"].as_str().filter(|value| !value.is_empty()) {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -346,7 +378,7 @@ fn open_transport(
         .map(|(name, value)| (*name, value.as_str()))
         .collect::<Vec<_>>();
     let (mut child, unconfined) = if let Some((sandbox, root)) = worker {
-        let (child, plan) = sandbox.spawn(root, command, &args, &secrets)?;
+        let (child, plan) = sandbox.spawn_with_stderr(root, command, &args, &secrets)?;
         (child, plan.unconfined_reason().map(str::to_string))
     } else {
         // An explicit operator connection probe is not a worker invocation.
@@ -364,7 +396,7 @@ fn open_transport(
             .current_dir(&scratch)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("could not start '{command}': {e}"))?;
         // On Windows both arms return one type; the probe child is wrapped
@@ -381,6 +413,29 @@ fn open_transport(
         .flatten();
     let stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_done = child.stderr.take().map(|mut stderr| {
+        let buf = stderr_buf.clone();
+        let (done_tx, done_rx) = mpsc::sync_channel(0);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = buf.lock() {
+                            let room = STDERR_LIMIT.saturating_sub(guard.len());
+                            if room > 0 {
+                                guard.extend_from_slice(&chunk[..n.min(room)]);
+                            }
+                        }
+                    }
+                }
+            }
+            drop(done_tx);
+        });
+        done_rx
+    });
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
@@ -411,6 +466,9 @@ fn open_transport(
             child,
             stdin,
             lines: rx,
+            stderr: stderr_buf,
+            stderr_done,
+            cancellation: cancellation.cloned(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             session,
         }),
@@ -482,7 +540,7 @@ fn list_tools(transport: &mut dyn McpTransport) -> Result<Vec<Value>, String> {
 
 /// Connect, negotiate and list tools. Never calls a tool.
 pub fn probe(config: &Value, credential: Option<&McpCredential>) -> McpProbe {
-    let mut transport = match open_transport(config, None, credential) {
+    let mut transport = match open_transport(config, None, credential, None) {
         Ok((transport, _)) => transport,
         Err(err) => return McpProbe::failure(err),
     };
@@ -510,7 +568,7 @@ pub fn call_tool(
     arguments: &Value,
     credential: Option<&McpCredential>,
 ) -> Result<Value, String> {
-    call_tool_in(config, tool, arguments, None, credential).map(|(result, _)| result)
+    call_tool_in(config, tool, arguments, None, credential, None).map(|(result, _)| result)
 }
 
 pub(crate) fn call_tool_in(
@@ -519,11 +577,12 @@ pub(crate) fn call_tool_in(
     arguments: &Value,
     worker: Option<(&crate::sandbox::Sandbox, &std::path::Path)>,
     credential: Option<&McpCredential>,
+    cancellation: Option<&crate::subagents::Cancellation>,
 ) -> Result<(Value, Option<String>), String> {
     if !arguments.is_object() {
         return Err("tool arguments must be an object".to_string());
     }
-    let (mut transport, notice) = open_transport(config, worker, credential)?;
+    let (mut transport, notice) = open_transport(config, worker, credential, cancellation)?;
     let result = handshake(transport.as_mut()).and_then(|_| {
         rpc(
             transport.as_mut(),
@@ -562,6 +621,7 @@ mod session_tests {
             &json!({"command": server.to_str().unwrap()}),
             Some((&sandbox, &root)),
             None,
+            None,
         )
         .unwrap();
         assert!(unconfined.is_some());
@@ -579,5 +639,33 @@ mod session_tests {
         let after = size();
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(after, stopped, "the helper still writes");
+    }
+
+    #[test]
+    fn stdio_exchange_respects_cancellation() {
+        let (cancellation, signals) = crate::subagents::Cancellation::detached_controlled();
+        let config = json!({
+            "command": "python3",
+            "args": ["-c", "import sys, time\nsys.stdin.readline()\ntime.sleep(10)\n"],
+            "env_names": []
+        });
+        let (mut transport, _) = open_transport(&config, None, None, Some(&cancellation)).unwrap();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            signals
+                .stopped
+                .store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = transport
+            .exchange(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        stopper.join().unwrap();
+        assert!(err.contains("stopped"), "unexpected cancel error: {err}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cancellation took too long: {elapsed:?}"
+        );
     }
 }

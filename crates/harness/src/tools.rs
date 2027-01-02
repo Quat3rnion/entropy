@@ -169,6 +169,7 @@ pub struct ToolServices<'a> {
     pub plugins: Option<Arc<crate::plugin_api::PluginStore>>,
     pub lsp: Option<Arc<crate::lsp::LspSettings>>,
     pub providers: Option<&'a crate::provider_config::ProviderStore>,
+    pub concurrency: Option<Arc<crate::concurrency::ConcurrencyGate>>,
     pub agent: Option<String>,
     pub project: Option<String>,
     pub attachment_scope: Option<(Arc<AttachmentStore>, String)>,
@@ -1952,6 +1953,10 @@ impl Builtin {
                                 revision: None,
                             });
                         }
+                        return Err(ToolError::Workspace(format!(
+                            "web_lookup provider error: {}",
+                            result["error"]
+                        )));
                     }
                 }
                 Err(ToolError::EgressDenied(
@@ -2300,7 +2305,7 @@ impl Builtin {
             Self::SkillsList => call_skills_list(ctx),
             Self::SkillView => call_skill_view(args, ctx),
             Self::Schedule => call_schedule(args, ctx, run.map(|run| run.interaction.controller)),
-            Self::Mcp => call_mcp(args, ctx, sandbox),
+            Self::Mcp => call_mcp(args, ctx, sandbox, run.and_then(|run| run.cancellation)),
             Self::Ast => call_ast(args, ctx, sandbox, checkpoint, access.as_ref()),
             Self::WebSearch => call_web_search(args, ctx, run.and_then(|run| run.cancellation)),
             Self::PluginSettings => call_plugin_settings(args, ctx),

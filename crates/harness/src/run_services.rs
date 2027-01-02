@@ -41,6 +41,7 @@ impl Controller {
             }
         }
         services.providers = Some(self.providers.as_ref());
+        services.concurrency = Some(self.gate.clone());
         services.plugins = Some(self.plugins.clone());
         services.lsp = Some(self.lsp.clone());
         services.state_dir = Some(self.dir.clone());
