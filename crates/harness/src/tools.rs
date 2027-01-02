@@ -2553,6 +2553,19 @@ fn is_symbol_definition(trimmed: &str) -> bool {
     .any(|prefix| rest.starts_with(prefix))
 }
 
+fn append_preview_line(page_buf: &mut String, page_full: &mut bool, raw_line: &str, cap: usize) {
+    if *page_full || page_buf.len() >= cap {
+        *page_full = true;
+        return;
+    }
+    let remaining = cap - page_buf.len();
+    let take = raw_line.floor_char_boundary(raw_line.len().min(remaining));
+    page_buf.push_str(&raw_line[..take]);
+    if take < raw_line.len() {
+        *page_full = true;
+    }
+}
+
 fn read_line_window(
     file: File,
     path: &str,
@@ -2585,6 +2598,7 @@ fn read_line_window(
     let mut out = String::new();
     let mut page_start = 0u64;
     let mut page_buf = String::new();
+    let mut page_full = false;
     let wants_preview = model_preview.is_some();
 
     loop {
@@ -2627,10 +2641,8 @@ fn read_line_window(
         if total >= offset && total < window_end {
             out.push_str(&format!("{:>6}\t{}\n", total + 1, line));
             selected += 1;
-            if wants_preview && page_buf.len() < cap {
-                let remaining = cap - page_buf.len();
-                let take = raw_line.floor_char_boundary(raw_line.len().min(remaining));
-                page_buf.push_str(&raw_line[..take]);
+            if wants_preview {
+                append_preview_line(&mut page_buf, &mut page_full, raw_line, cap);
             }
         }
         total += 1;

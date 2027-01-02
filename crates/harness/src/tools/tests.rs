@@ -281,3 +281,29 @@ fn read_line_mode_preserves_revision_and_model_preview() {
         "unexpected preview: {preview:?}"
     );
 }
+
+#[test]
+fn append_preview_line_does_not_splice_across_multibyte_cap_boundary() {
+    let mut page_buf = String::new();
+    let mut page_full = false;
+    append_preview_line(&mut page_buf, &mut page_full, "abcdé\n", 5);
+    assert_eq!(page_buf, "abcd");
+    assert!(page_full);
+    append_preview_line(&mut page_buf, &mut page_full, "z\n", 5);
+    assert_eq!(page_buf, "abcd");
+
+    let mut tiny_buf = String::new();
+    let mut tiny_full = false;
+    append_preview_line(&mut tiny_buf, &mut tiny_full, "é\n", 1);
+    assert_eq!(tiny_buf, "");
+    assert!(tiny_full);
+    append_preview_line(&mut tiny_buf, &mut tiny_full, "z\n", 1);
+    assert_eq!(tiny_buf, "");
+
+    let mut multi_buf = String::new();
+    let mut multi_full = false;
+    append_preview_line(&mut multi_buf, &mut multi_full, "ab\n", 10);
+    append_preview_line(&mut multi_buf, &mut multi_full, "cd\n", 10);
+    assert_eq!(multi_buf, "ab\ncd\n");
+    assert!(!multi_full);
+}
