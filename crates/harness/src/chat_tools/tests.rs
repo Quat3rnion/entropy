@@ -816,7 +816,7 @@ mod think_splitter_and_completion_tests {
 #[cfg(test)]
 mod task6_provider_replay_and_wire_tests {
     use super::*;
-    use crate::agent::{ImageInput, ModelMessage, ModelResponse, Reply, ToolCall};
+    use crate::agent::{ModelMessage, ModelResponse, Reply, ToolCall};
     use crate::provider_config::{AuthSource, ProviderProtocol};
 
     const TEST_WAIT: Duration = Duration::from_secs(60);
@@ -1173,11 +1173,6 @@ mod task6_provider_replay_and_wire_tests {
         let mut empty = Vec::new();
         wire::mark_chat(&mut empty, true);
         assert!(empty.is_empty());
-
-        let _ = ImageInput {
-            mime: "image/png".into(),
-            data_base64: "AA==".into(),
-        };
     }
 
     #[test]
@@ -1646,5 +1641,42 @@ mod task6_provider_replay_and_wire_tests {
         assert_eq!(turn.reply.items[0]["thinking"], "abcd");
         assert_eq!(turn.reply.items[0]["signature"], "s1s2");
         assert_eq!(turn.reply.items[1]["text"], "hello");
+    }
+
+    #[test]
+    fn run_send_does_not_dispatch_when_already_cancelled() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let sessions = crate::sessions::SessionRegistry::open_in_memory().unwrap();
+        let session = sessions.create("test", "project", "pre-cancel").unwrap();
+        sessions.stop(&session.id, None).unwrap();
+        let token = crate::subagents::Cancellation::new(&sessions, &session.id);
+        let store = ProviderStore::open_in_memory().unwrap();
+        let provider = make_provider(
+            &store,
+            "local-pre-cancel",
+            ProviderKind::Local,
+            ProviderProtocol::OpenAI,
+            "m",
+            &endpoint,
+        );
+        let io = RequestIo::build(
+            Some(&token),
+            RequestIo::provider_client_for(Some(&provider)),
+            None,
+        )
+        .unwrap();
+        let res = io.run_send(|| io.client.post(&endpoint).json(&json!({"hi": true})).send());
+        assert!(
+            matches!(res, Err(ChatModelError::Http(_))),
+            "expected cancellation error, got {res:?}"
+        );
+        assert!(
+            server
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap()
+                .is_none(),
+            "already-cancelled run_send must not send an outbound HTTP request"
+        );
     }
 }

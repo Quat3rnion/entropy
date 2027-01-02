@@ -270,12 +270,6 @@ impl ProviderAdapter {
         self
     }
 
-    /// This adapter sends one request: a cache write would not be read.
-    pub(crate) fn single_request(mut self) -> Self {
-        self.wire.get_mut().expect("new adapter").1.one_shot = true;
-        self
-    }
-
     pub(crate) fn with_cancellation(
         mut self,
         cancellation: crate::subagents::Cancellation,

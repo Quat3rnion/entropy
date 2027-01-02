@@ -492,15 +492,26 @@ impl<'a> RequestIo<'a> {
         request: impl FnOnce() -> F,
     ) -> Result<T, ChatModelError> {
         self.runtime.block_on(async {
-            let request = request();
             let Some(token) = self.cancellation else {
-                return request.await.map_err(transport_error);
+                return request().await.map_err(transport_error);
             };
-            let mut request = std::pin::pin!(request);
+            // Check cancellation before constructing/polling the send future so
+            // an already-cancelled session never starts a new outbound request.
+            if let Some(reason) = token.reason() {
+                return Err(ChatModelError::Http(reason.into()));
+            }
+            let mut request = std::pin::pin!(request());
             let mut wake = tokio::time::interval(Duration::from_millis(50));
+            let mut started = false;
             poll_fn(|cx| {
-                // Poll first so an already-arrived HTTP rejection (e.g. 429)
-                // is classified accurately instead of looking like an
+                if !started {
+                    if let Some(reason) = token.reason() {
+                        return Poll::Ready(Err(ChatModelError::Http(reason.into())));
+                    }
+                    started = true;
+                }
+                // Once started, poll first so an already-arrived HTTP rejection
+                // (e.g. 429) is classified accurately instead of looking like an
                 // ambiguous post-send cancellation.
                 if let Poll::Ready(result) = request.as_mut().poll(cx) {
                     return Poll::Ready(result.map_err(transport_error));
