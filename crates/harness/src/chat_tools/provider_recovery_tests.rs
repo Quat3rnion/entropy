@@ -1062,8 +1062,13 @@ fn http_429_sets_rejected_before_inference_true_and_allows_failover() {
                 );
             }
         });
+        let fallback_wait = if should_failover {
+            TEST_WAIT
+        } else {
+            Duration::from_secs(2)
+        };
         std::thread::spawn(move || {
-            if let Ok(Some(mut req)) = fallback_srv.recv_timeout(Duration::from_secs(2)) {
+            if let Ok(Some(mut req)) = fallback_srv.recv_timeout(fallback_wait) {
                 let mut sink = String::new();
                 let _ = req.as_reader().read_to_string(&mut sink);
                 let _ = req.respond(tiny_http::Response::from_string(

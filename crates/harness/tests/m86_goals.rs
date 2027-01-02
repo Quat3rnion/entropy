@@ -378,3 +378,56 @@ fn exhausted_budget_pauses_heartbeat_and_only_operator_can_close() {
         "completed"
     );
 }
+
+#[test]
+fn heartbeat_fails_closed_on_non_final_anthropic_stop_reasons() {
+    for (reason, expected_fragment) in [
+        ("model_context_window_exceeded", "context window"),
+        ("server_timeout", "server timeout"),
+        ("refusal", "refused"),
+        ("mystery_stop", "unknown stop reason"),
+    ] {
+        let f = Fixture::new();
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let endpoint = format!("http://{}", server.server_addr());
+        f.api
+            .controller
+            .providers
+            .create_with_protocol(
+                "Mock",
+                ProviderKind::Hosted,
+                "claude-test",
+                Some(&endpoint),
+                AuthSource::None,
+                ProviderProtocol::Anthropic,
+            )
+            .unwrap();
+        let srv = server.clone();
+        let reply = json!({
+            "content": [{"type": "text", "text": "partial next action"}],
+            "stop_reason": reason,
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let worker = std::thread::spawn(move || {
+            if let Ok(Some(mut request)) = srv.recv_timeout(TEST_WAIT) {
+                let mut sink = String::new();
+                let _ = request.as_reader().read_to_string(&mut sink);
+                let _ = request.respond(tiny_http::Response::from_string(reply.to_string()));
+            }
+        });
+        let goal = f.create(100.0);
+        let path = format!("/api/goals/{}/run", goal["id"].as_str().unwrap());
+        let run = f.request("POST", &path, json!({}), 200);
+        server.unblock();
+        worker.join().unwrap();
+        assert_eq!(run["ok"], false, "{reason}: {run}");
+        let err = run["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(
+            err.contains(expected_fragment),
+            "{reason}: expected '{expected_fragment}' in {run}"
+        );
+    }
+}

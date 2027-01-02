@@ -18,7 +18,7 @@
 //! `MAX_PEER_WAKE_PER_HOUR` peer wakes per agent per rolling hour, and the
 //! excess stays unread.
 
-use crate::agent::{ModelAdapter, ModelMessage, ModelResponse, ProjectPolicy};
+use crate::agent::{ModelAdapter, ModelMessage, ModelResponse, ProjectPolicy, StopKind};
 use crate::agents::AgentDefinition;
 use crate::board_tools::Command;
 use crate::chat_tools::{Failover, ProviderAdapter};
@@ -947,7 +947,35 @@ impl Controller {
                     message,
                 })?;
             match adapter.infer_with_spending(&messages, Some(&spend)) {
-                Ok(ModelResponse::Text(_)) => return Ok(()),
+                Ok(ModelResponse::Text(_)) => {
+                    if let Some(reply) = adapter.take_reply() {
+                        let message = match reply.stop {
+                            StopKind::ContextExceeded => {
+                                Some("Coordination response reached the model context window.")
+                            }
+                            StopKind::ServerTimeout => Some(
+                                "Coordination response stopped due to a provider server timeout.",
+                            ),
+                            StopKind::Refused => {
+                                Some("Coordination request was refused by the model.")
+                            }
+                            StopKind::Unknown => {
+                                Some("Coordination response ended with an unknown stop reason.")
+                            }
+                            StopKind::Truncated => {
+                                Some("Coordination response reached the model output limit.")
+                            }
+                            StopKind::Final | StopKind::Commentary | StopKind::Empty => None,
+                        };
+                        if let Some(message) = message {
+                            return Err(WakeTurnFailure {
+                                release: false,
+                                message: message.into(),
+                            });
+                        }
+                    }
+                    return Ok(());
+                }
                 Ok(ModelResponse::Truncated(_)) => {
                     return Err(WakeTurnFailure {
                         release: false,
@@ -1162,5 +1190,102 @@ impl Controller {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stop_reason_tests {
+    use super::*;
+    use crate::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    use std::io::Read;
+
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    #[test]
+    fn wake_turn_fails_closed_on_non_final_anthropic_stop_reasons() {
+        for (reason, expected_fragment) in [
+            ("model_context_window_exceeded", Some("context window")),
+            ("server_timeout", Some("server timeout")),
+            ("refusal", Some("refused")),
+            ("mystery_stop", Some("unknown stop reason")),
+            ("end_turn", None),
+        ] {
+            let root = Controller::scratch("wake-stop-reason");
+            let controller = Controller::open_fixture(&root, 1).unwrap();
+            let project = controller.board.create_project("wake").unwrap();
+            controller
+                .agents
+                .upsert(&AgentDefinition {
+                    name: "scout".into(),
+                    soul_md: String::new(),
+                    system_prompt: "Coordinate.".into(),
+                    model: String::new(),
+                    planner_model: None,
+                    editor_model: None,
+                    tool_allow: vec![],
+                    scope: crate::agents::AgentScope::Project(project.id.clone()),
+                })
+                .unwrap();
+            let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+            let endpoint = format!("http://{}", server.server_addr());
+            controller
+                .providers
+                .create_with_protocol(
+                    "Mock",
+                    ProviderKind::Hosted,
+                    "claude-test",
+                    Some(&endpoint),
+                    AuthSource::None,
+                    ProviderProtocol::Anthropic,
+                )
+                .unwrap();
+            let srv = server.clone();
+            let reply = json!({
+                "content": [{"type": "text", "text": "partial reply"}],
+                "stop_reason": reason,
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            });
+            let worker = std::thread::spawn(move || {
+                if let Ok(Some(mut request)) = srv.recv_timeout(TEST_WAIT) {
+                    let mut sink = String::new();
+                    let _ = request.as_reader().read_to_string(&mut sink);
+                    let _ = request.respond(tiny_http::Response::from_string(reply.to_string()));
+                }
+            });
+            let wake = PendingWake {
+                project: project.id,
+                worker: "scout".into(),
+                message_id: 1,
+                sender: "operator".into(),
+                from_operator: true,
+                causal_depth: 0,
+                kind: WakeKind::Direct,
+                body: "check".into(),
+                channel: None,
+                card: None,
+                session: None,
+            };
+            let prepared = match controller.prepare_wake_turn(&wake, None) {
+                Ok(prepared) => prepared,
+                Err(_) => panic!("{reason}: failed to prepare wake turn"),
+            };
+            let result = controller.run_wake_turn(&wake, prepared);
+            server.unblock();
+            worker.join().unwrap();
+            match expected_fragment {
+                Some(fragment) => {
+                    let failure = result
+                        .err()
+                        .unwrap_or_else(|| panic!("{reason}: wake turn must fail closed"));
+                    assert!(!failure.release, "{reason}: claim must stay kept");
+                    assert!(
+                        failure.message.to_ascii_lowercase().contains(fragment),
+                        "{reason}: expected '{fragment}' in '{}'",
+                        failure.message
+                    );
+                }
+                None => assert!(result.is_ok(), "{reason}: expected Ok"),
+            }
+        }
     }
 }

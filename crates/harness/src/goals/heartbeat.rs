@@ -1,5 +1,7 @@
 use super::*;
-use crate::agent::{InferenceRoute, ModelAdapter, ModelMessage, ModelResponse, ProjectPolicy};
+use crate::agent::{
+    InferenceRoute, ModelAdapter, ModelMessage, ModelResponse, ProjectPolicy, StopKind,
+};
 use crate::board::CardStatus;
 use crate::chat_tools::{Failover, ProviderAdapter};
 use crate::controller::ScheduleRun;
@@ -268,7 +270,30 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
             .infer_with_spending(&messages, Some(&spend))
             .map_err(error)?
         {
-            ModelResponse::Text(text) => return super::text(&text, "Next action", 8192),
+            ModelResponse::Text(text) => {
+                if let Some(reply) = adapter.take_reply() {
+                    let message = match reply.stop {
+                        StopKind::ContextExceeded => {
+                            Some("Heartbeat response reached the model context window.")
+                        }
+                        StopKind::ServerTimeout => {
+                            Some("Heartbeat response stopped due to a provider server timeout.")
+                        }
+                        StopKind::Refused => Some("Heartbeat request was refused by the model."),
+                        StopKind::Unknown => {
+                            Some("Heartbeat response ended with an unknown stop reason.")
+                        }
+                        StopKind::Truncated => {
+                            Some("Heartbeat response reached the model output limit.")
+                        }
+                        StopKind::Final | StopKind::Commentary | StopKind::Empty => None,
+                    };
+                    if let Some(message) = message {
+                        return Err(message.into());
+                    }
+                }
+                return super::text(&text, "Next action", 8192);
+            }
             ModelResponse::Truncated(_) => {
                 return Err("Heartbeat response reached the model output limit.".into())
             }
