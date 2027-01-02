@@ -67,16 +67,52 @@ impl Controller {
                 .fail(&run.id, "heartbeat expired")
                 .map_err(|e| e.to_string())?;
             result.failed_runs += 1;
+            let failures = self
+                .lifecycle
+                .card_failure_count(&run.card_id)
+                .map_err(|e| e.to_string())?
+                .max(failed.failures);
+            let open_attempt = self.board.attempts(&run.card_id).ok().and_then(|attempts| {
+                attempts
+                    .into_iter()
+                    .find(|a| a.id == run.attempt_id && a.finished_at.is_none())
+            });
+            let block_card = failures >= failure_limit;
+            if block_card {
+                let blocked_in_board = if let Some(attempt) = open_attempt {
+                    self.board
+                        .release_attempt_with_block(
+                            &attempt.id,
+                            Some((crate::board::BlockKind::Transient, "heartbeat expired")),
+                        )
+                        .is_ok_and(|closed| closed)
+                        || self.board.block(&run.card_id).is_ok()
+                } else {
+                    self.board.block(&run.card_id).is_ok()
+                };
+                if blocked_in_board {
+                    let _ = self.stop_card_sessions(&run.card_id);
+                    if let Err(err) = self.resources.end_card(&run.card_id) {
+                        eprintln!("{err}");
+                    }
+                    result.blocked.insert(run.card_id.clone());
+                }
+            } else {
+                if let Some(attempt) = open_attempt {
+                    let _ = self.board.release_attempt_and_hold(&attempt.id);
+                    let _ = self.stop_card_sessions(&run.card_id);
+                    if let Err(err) = self.resources.end_card(&run.card_id) {
+                        eprintln!("{err}");
+                    }
+                }
+                result.reclaimed.insert(run.card_id.clone());
+            }
+            if let Err(err) = self.lifecycle.terminal(&run.id, TerminalKind::Blocked) {
+                eprintln!("{err}");
+            }
             // A hung run must not keep its slots until the maximum hold.
             if let Err(err) = self.resources.end_run(&run.id) {
                 eprintln!("{err}");
-            }
-            if failed.failures >= failure_limit {
-                if self.board.block(&run.card_id).is_ok() {
-                    result.blocked.insert(run.card_id);
-                }
-            } else {
-                result.reclaimed.insert(run.card_id);
             }
         }
         result.reclaimed.retain(|id| !result.blocked.contains(id));
@@ -153,9 +189,13 @@ impl Controller {
         &self,
         card_id: &str,
     ) -> Result<crate::board::Card, crate::board::BoardError> {
-        self.board
+        let card = self
+            .board
             .archive(card_id)
-            .and_then(|card| self.end_moved_card(card))
+            .and_then(|card| self.end_moved_card(card))?;
+        self.stop_card_sessions(card_id)
+            .map_err(crate::board::BoardError::Io)?;
+        Ok(card)
     }
 
     pub(crate) fn end_moved_card(

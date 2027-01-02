@@ -409,10 +409,12 @@ impl Lifecycle {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| LifecycleError::Io(e.to_string()))?;
         Self::require_run(&tx, id)?.require_open()?;
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        let lease_expires_at = (now + Duration::hours(4)).to_rfc3339();
+        let now = now.to_rfc3339();
         tx.execute(
-            "UPDATE worker_runs SET state = 'active', last_heartbeat = ?1 WHERE id = ?2",
-            params![now, id],
+            "UPDATE worker_runs SET state = 'active', last_heartbeat = ?1, lease_expires_at = ?2 WHERE id = ?3",
+            params![now, lease_expires_at, id],
         )
         .map_err(|e| LifecycleError::Io(e.to_string()))?;
         tx.execute(
@@ -561,7 +563,27 @@ impl Lifecycle {
         )
         .map_err(|e| LifecycleError::Io(e.to_string()))?;
         tx.commit().map_err(|e| LifecycleError::Io(e.to_string()))?;
+        drop(conn);
+        if let Some(store) = &self.resources {
+            if let Err(err) = store.end_run(run_id) {
+                eprintln!("{err}");
+            }
+        }
         Ok(action)
+    }
+
+    pub(crate) fn card_failure_count(&self, card_id: &str) -> Result<u32, LifecycleError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT COALESCE(SUM(failures), 0) FROM worker_runs
+             WHERE card_id = ?1
+               AND rowid > COALESCE((SELECT MAX(rowid) FROM worker_runs
+                                     WHERE card_id = ?1 AND terminal IN ('completed','review')), 0)",
+            params![card_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|n| n.max(0) as u32)
+        .map_err(|e| LifecycleError::Io(e.to_string()))
     }
 
     /// A live heartbeat prevents reclaim even after the runtime limit.

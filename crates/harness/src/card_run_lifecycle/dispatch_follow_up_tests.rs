@@ -921,10 +921,20 @@ fn startup_leaves_parked_stopped_and_unproven_attempts() {
     let cards = [parked, stopped, external, unconfined];
     let state: Vec<_> = cards.iter().map(|card| before(&f.c, card)).collect();
     let c = reopen(reopen(f.c));
-    for (card, state) in cards.iter().zip(state) {
-        assert_eq!(before(&c, card), state);
+    for (index, (card, state)) in cards.iter().zip(state).enumerate() {
+        if index == 1 && cfg!(any(target_os = "linux", target_os = "android")) {
+            assert_eq!(c.board.card(card).unwrap().status, CardStatus::Blocked);
+            assert!(c.board.attempts(card).unwrap()[0].finished_at.is_some());
+        } else {
+            assert_eq!(before(&c, card), state);
+        }
     }
-    for (card, expected) in cards.iter().zip([0, 0, 1, 1]) {
+    let expected_notes = if cfg!(any(target_os = "linux", target_os = "android")) {
+        [0, 0, 1, 1]
+    } else {
+        [0, 1, 1, 1]
+    };
+    for (card, expected) in cards.iter().zip(expected_notes) {
         assert_eq!(notes(&c, card, "Running card needs a release"), expected);
     }
     let body = c
@@ -1622,7 +1632,7 @@ fn the_service_proof_leaves_stopped_sessions_and_recipes() {
     }
     let c = host.run(SERVICE, || reopen(f.c));
     assert_eq!(c.board.card(&control).unwrap().status, CardStatus::Blocked);
-    for (card, attempt) in left {
+    for (index, (card, attempt)) in left.into_iter().enumerate() {
         assert_eq!(c.board.card(&card).unwrap().status, CardStatus::Running);
         assert!(c
             .board
@@ -1630,7 +1640,12 @@ fn the_service_proof_leaves_stopped_sessions_and_recipes() {
             .unwrap()
             .iter()
             .any(|a| a.id == attempt && a.finished_at.is_none()));
-        assert_eq!(notes(&c, &card, "Running card needs a release"), 0);
+        // An operator-stopped Running card whose death cannot be proven is
+        // reported so it is never silently skipped; recipes keep their own path.
+        assert_eq!(
+            notes(&c, &card, "Running card needs a release"),
+            usize::from(index == 0)
+        );
     }
 }
 

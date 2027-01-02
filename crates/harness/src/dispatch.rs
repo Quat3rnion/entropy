@@ -478,16 +478,20 @@ impl Dispatcher {
         } else {
             format!("worker-{card_id}")
         };
-        if !tracked_run {
-            let run = if let Some(lifecycle) = lifecycle {
-                lifecycle.start(card_id, attempt_id, &worker)
-            } else {
-                Lifecycle::initialize(&tx)
-                    .and_then(|()| Lifecycle::start_in(&tx, card_id, attempt_id, &worker))
-            };
-            run.map_err(|e| BoardError::Io(e.to_string()))?;
+        let start_external = !tracked_run && lifecycle.is_some();
+        if !tracked_run && lifecycle.is_none() {
+            Lifecycle::initialize(&tx)
+                .and_then(|()| Lifecycle::start_in(&tx, card_id, attempt_id, &worker))
+                .map_err(|e| BoardError::Io(e.to_string()))?;
         }
         tx.commit().map_err(db_error)?;
+        if start_external {
+            if let Some(lifecycle) = lifecycle {
+                lifecycle
+                    .start(card_id, attempt_id, &worker)
+                    .map_err(|e| BoardError::Io(e.to_string()))?;
+            }
+        }
         Ok(Some(attempt))
     }
 }

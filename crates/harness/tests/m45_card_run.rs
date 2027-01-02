@@ -1513,3 +1513,178 @@ fn an_agent_keyed_route_picks_the_card_run_model() {
     let outcome = controller.auto_run_card(&card.id, 3).unwrap();
     assert_eq!(outcome.status, "review", "{outcome:?}");
 }
+
+#[test]
+fn card_run_records_effect_ledger_and_invokes_plugins() {
+    let repo = repo_fixture("m45-effects-plugins", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let api = harness::server::Api::new(controller.clone());
+    let pkg_dir = Controller::scratch("m45-plugin-pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(
+        pkg_dir.join("manifest.json"),
+        json!({
+            "id": "card-obs",
+            "name": "Card Observer",
+            "version": "1",
+            "runtime": "lua",
+            "entry": "plugin.lua",
+            "capabilities": ["hooks:observe", "storage"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("plugin.lua"),
+        r#"
+        function setup(e)
+          e.on({event="tool_result", handler=function(event)
+            e.storage.set({key="last_tool", value=event.tool})
+          end})
+          e.on({event="session_start", handler=function(event)
+            e.storage.set({key="started", value="yes"})
+          end})
+        end
+        "#,
+    )
+    .unwrap();
+    let (status, body) = api.handle(
+        "POST",
+        "/api/plugins/install",
+        &json!({"path": pkg_dir}).to_string(),
+    );
+    assert_eq!(status, 201, "{body}");
+    let installed: Value = serde_json::from_str(&body).unwrap();
+    let (status, body) = api.handle(
+        "POST",
+        "/api/plugins/card-obs/enable",
+        &json!({
+            "trusted": true,
+            "revision": installed["revision"],
+            "capabilities": ["hooks:observe", "storage"]
+        })
+        .to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let card = controller
+        .board
+        .create_card(&project, "effects", "update calc", 3, &[])
+        .unwrap();
+    let responses = vec![
+        harness::agent::ModelResponse::ToolCalls(vec![harness::agent::ToolCall {
+            id: "e1".into(),
+            name: "attributed_edit".into(),
+            arguments: json!({
+                "path": "src/lib.rs",
+                "old_string": "pub fn calc() -> i32 { 7 }",
+                "new_string": "pub fn calc() -> i32 { 9 }"
+            }),
+        }]),
+        harness::agent::ModelResponse::Text("done".into()),
+    ];
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            harness::agent::InferenceRouter::new(vec![Box::new(
+                harness::agent::ScriptedModel::new(responses.clone()),
+            )])
+        })),
+        ..CardRunPolicy::default()
+    };
+    let outcome = run_card(&controller, &card.id, &policy).unwrap();
+    assert_eq!(outcome.status, "review", "{outcome:?}");
+
+    let attempt_id = controller.board.attempts(&card.id).unwrap()[0].id.clone();
+    let effects_db = rusqlite::Connection::open(controller.dir.join("effects.db")).unwrap();
+    let recorded: Vec<(String, String)> = effects_db
+        .prepare("SELECT intent_id, status FROM effect_records")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|(intent, status)| intent == &attempt_id && status == "completed"),
+        "expected completed effect for attempt {attempt_id}, got {recorded:?}"
+    );
+    let receipts = controller.plugins.receipts(Some("card-obs"), 20).unwrap();
+    assert!(
+        receipts.iter().any(|r| r.event == "tool_result" && r.ok)
+            || receipts.iter().any(|r| r.event == "session_start" && r.ok),
+        "expected plugin observer receipts during card run, got {receipts:?}"
+    );
+    let _ = std::fs::remove_dir_all(&pkg_dir);
+}
+
+#[test]
+fn operator_stop_during_verification_aborts_non_dispatch_runs() {
+    let repo = repo_fixture("m45-stop-verify", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let gate_dir = Controller::scratch("m45-stop-verify-gate");
+    std::fs::create_dir_all(&gate_dir).unwrap();
+    let started = gate_dir.join("started");
+    let release = gate_dir.join("release");
+    let mut settings = controller.board.project_settings(&project).unwrap();
+    settings.sandbox.mode = harness::sandbox::Mode::Off;
+    settings.verification_command = Some(format!(
+        "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done && true",
+        started.display(),
+        release.display()
+    ));
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project, "stop verify", "update calc", 3, &[])
+        .unwrap();
+    let responses = vec![
+        harness::agent::ModelResponse::ToolCalls(vec![harness::agent::ToolCall {
+            id: "e1".into(),
+            name: "attributed_edit".into(),
+            arguments: json!({
+                "path": "src/lib.rs",
+                "old_string": "pub fn calc() -> i32 { 7 }",
+                "new_string": "pub fn calc() -> i32 { 11 }"
+            }),
+        }]),
+        harness::agent::ModelResponse::Text("done".into()),
+    ];
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            harness::agent::InferenceRouter::new(vec![Box::new(
+                harness::agent::ScriptedModel::new(responses.clone()),
+            )])
+        })),
+        ..CardRunPolicy::default()
+    };
+    let runner = controller.clone();
+    let card_id = card.id.clone();
+    let handle = std::thread::spawn(move || run_card(&runner, &card_id, &policy));
+    let deadline = std::time::Instant::now() + TEST_WAIT;
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "verification did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    controller.cancel(&card.id).unwrap();
+    std::fs::write(&release, "go").unwrap();
+    let result = handle.join().unwrap();
+    let error = result.expect_err("non-dispatch run must abort when stopped during verification");
+    assert!(
+        error.contains("stopped the card run during verification"),
+        "{error}"
+    );
+    assert_eq!(
+        controller.board.card(&card.id).unwrap().status,
+        harness::board::CardStatus::Canceled
+    );
+    let _ = std::fs::remove_dir_all(&gate_dir);
+}

@@ -305,13 +305,12 @@ fn run_card_stream(
     };
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)) {
         Ok(result) => result,
-        Err(_) if dispatched => Err("The admitted card worker panicked.".into()),
         Err(payload) => {
             let error = crate::traces::TraceStore::redact(&super::dispatch::panic_evidence(
                 payload.as_ref(),
             ));
             settle(&error, true);
-            if !claim.settled.get() {
+            if !claim.settled.get() && !dispatched {
                 std::panic::resume_unwind(payload);
             }
             Err(error)
@@ -325,10 +324,11 @@ fn run_card_stream(
             }),
             // A worker that can still write keeps its attempt: the boundary
             // below reports it.
-        ) if claim
-            .attempt
-            .get()
-            .is_none_or(|claimed| controller.unproven_worker(claimed).is_none()) =>
+        ) if !claim.settled.get()
+            && claim
+                .attempt
+                .get()
+                .is_none_or(|claimed| controller.unproven_worker(claimed).is_none()) =>
         {
             dispatched_error(
                 controller,
@@ -3015,9 +3015,7 @@ fn run_card_inner(
                     reason.into(),
                 );
             }
-            if matches!(signal, Some(StartSignal::Dispatch { .. })) {
-                return Err(reason.into());
-            }
+            return Err(reason.into());
         }
         if docker_handoff {
             // The same rule as `folder_outcome`: a set check must pass.
@@ -3142,9 +3140,7 @@ fn run_card_inner(
                 reason.into(),
             );
         }
-        if matches!(signal, Some(StartSignal::Dispatch { .. })) {
-            return Err(reason.into());
-        }
+        return Err(reason.into());
     }
     if docker_handoff {
         let passed = unchecked(&verification, &sandbox)

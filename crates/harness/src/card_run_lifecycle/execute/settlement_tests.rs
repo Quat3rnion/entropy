@@ -745,3 +745,68 @@ fn a_paused_autonomous_run_frees_the_card_for_the_next_run() {
     );
     assert_eq!(open(), 0);
 }
+
+#[test]
+fn dispatched_worker_panic_settles_with_panicked_true() {
+    // Part 1: dispatched panic preserves redacted panic evidence in worker_error.
+    let f = fixture("settle-dispatch-panic-evidence");
+    let card = f.card();
+    let c = f.c.clone();
+    BEFORE_MODEL_CONTEXT.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            let _ = &c;
+            panic!("boom token=sk-1234567890abcdefghijklmnop");
+        })))
+    });
+    f.c.tick(&f.project).unwrap();
+    let events = f.c.board.events(&card).unwrap();
+    let outcome = events
+        .iter()
+        .find(|e| e.kind == "attempt.run_outcome")
+        .expect("attempt.run_outcome recorded");
+    assert!(
+        outcome.detail.contains("boom"),
+        "expected panic evidence in outcome detail, got {}",
+        outcome.detail
+    );
+    assert!(
+        !outcome.detail.contains("sk-1234567890abcdefghijklmnop"),
+        "panic evidence must be redacted: {}",
+        outcome.detail
+    );
+
+    // Part 2: dispatched ACP panic calls settle(..., true), so even a confined
+    // attempt is treated as unproven and left open with a release notification.
+    let f = fixture("settle-dispatch-acp-panic");
+    let card = f.card();
+    let attempt = format!("attempt-{}", uuid::Uuid::new_v4());
+    let policy = CardRunPolicy {
+        acp: Some(crate::acp_client::card::AcpCardTarget {
+            agent: "fixture-acp".into(),
+            model_id: None,
+        }),
+        ..Default::default()
+    };
+    let session = std::cell::OnceCell::new();
+    let reserved = || {
+        panic!("acp boom sk-1234567890abcdefghijklmnop");
+    };
+    let result = run_card_stream(
+        &f.c,
+        &card,
+        &policy,
+        None,
+        None,
+        None,
+        false,
+        Some(StartSignal::Dispatch {
+            attempt: &attempt,
+            reserved: &reserved,
+            session: &session,
+            queue_head: None,
+            unattended: false,
+        }),
+    );
+    let _ = result;
+    f.assert_left_open(&card, "The external agent process was not ended");
+}

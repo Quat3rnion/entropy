@@ -138,7 +138,209 @@ fn reclaim_reports_both_retryable_and_blocked_cards() {
     for run_id in [first.id, second.id] {
         let (status, body) = api.handle("GET", &format!("/api/runs/{run_id}"), "");
         assert_eq!(status, 200, "{body}");
-        assert_eq!(parsed(&body)["state"], "stale");
+        assert_eq!(parsed(&body)["state"], "blocked");
+        assert_eq!(parsed(&body)["terminal"], "blocked");
+    }
+}
+
+#[test]
+fn reclaim_stale_closes_attempt_and_transitions_card_out_of_running() {
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m50-reclaim-close"), 1).unwrap());
+    let (project, card) = running_card(&controller);
+    let age = |run_id: &str| {
+        let aged = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        controller
+            .lifecycle
+            .conn_for_test()
+            .execute(
+                "UPDATE worker_runs SET last_heartbeat = ?1 WHERE id = ?2",
+                rusqlite::params![aged, run_id],
+            )
+            .unwrap();
+    };
+
+    let run1 = controller.lifecycle.run_for_card(&card).unwrap().unwrap();
+    age(&run1.id);
+    let first = controller
+        .reclaim_stale(chrono::Duration::seconds(1), 2, None)
+        .unwrap();
+    assert!(first.reclaimed.contains(&card), "{first:?}");
+    assert!(!first.blocked.contains(&card), "{first:?}");
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        CardStatus::Ready
+    );
+    assert!(controller.board.attempts(&card).unwrap()[0]
+        .finished_at
+        .is_some());
+    let closed1 = controller.lifecycle.get(&run1.id).unwrap().unwrap();
+    assert_eq!(closed1.state, harness::lifecycle::RunState::Blocked);
+    assert_eq!(
+        closed1.terminal,
+        Some(harness::lifecycle::TerminalKind::Blocked)
+    );
+
+    // Re-dispatch and expire again: failure_limit=2 must count across attempts.
+    let tick = controller.tick_external(&project).unwrap();
+    assert!(tick.reserved.contains(&card), "{tick:?}");
+    let run2 = controller.lifecycle.run_for_card(&card).unwrap().unwrap();
+    assert_ne!(run2.id, run1.id);
+    age(&run2.id);
+    let second = controller
+        .reclaim_stale(chrono::Duration::seconds(1), 2, None)
+        .unwrap();
+    assert!(second.blocked.contains(&card), "{second:?}");
+    assert!(!second.reclaimed.contains(&card), "{second:?}");
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        CardStatus::Blocked
+    );
+    assert!(controller
+        .board
+        .attempts(&card)
+        .unwrap()
+        .iter()
+        .all(|a| a.finished_at.is_some()));
+    let closed2 = controller.lifecycle.get(&run2.id).unwrap().unwrap();
+    assert_eq!(closed2.state, harness::lifecycle::RunState::Blocked);
+    assert_eq!(
+        closed2.terminal,
+        Some(harness::lifecycle::TerminalKind::Blocked)
+    );
+}
+
+#[test]
+fn release_card_stops_session_and_closes_worker_run_terminal() {
+    use harness::agent::{InferenceRouter, ModelResponse, ScriptedModel};
+    use harness::card_run::{run_card, CardRunPolicy};
+    use harness::fixture::DisposableRepo;
+    use harness::sessions::SessionStatus;
+    use std::sync::mpsc;
+
+    let repo = DisposableRepo::new("m50-release-stops");
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m50-release-stops"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap().id;
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project, "stuck-session", "body", 3, &[])
+        .unwrap()
+        .id;
+    controller.board.ready(&card).unwrap();
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let gate_rx = Arc::new(std::sync::Mutex::new(gate_rx));
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = gate_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10));
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                ModelResponse::Text("done".into()),
+            ]))])
+        })),
+        ..Default::default()
+    };
+    let runner = controller.clone();
+    let card_id = card.clone();
+    let handle = std::thread::spawn(move || run_card(&runner, &card_id, &policy));
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("worker started");
+    let session_ids = controller.sessions.card_sessions(&card).unwrap();
+    assert!(!session_ids.is_empty());
+    let run = controller.lifecycle.run_for_card(&card).unwrap().unwrap();
+
+    let released = controller.release_card(&card).unwrap();
+    assert_eq!(released.status, CardStatus::Ready);
+    let _ = gate_tx.send(());
+    let _ = handle.join().unwrap();
+
+    let session = controller.sessions.get(&session_ids[0]).unwrap().unwrap();
+    assert_eq!(session.status, SessionStatus::Stopped);
+    let closed_run = controller.lifecycle.get(&run.id).unwrap().unwrap();
+    assert_eq!(closed_run.state, harness::lifecycle::RunState::Blocked);
+    assert_eq!(
+        closed_run.terminal,
+        Some(harness::lifecycle::TerminalKind::Blocked)
+    );
+}
+
+#[test]
+fn restart_recovery_handles_operator_stopped_running_card() {
+    use harness::card_run::{run_card, CardRunPolicy};
+    use harness::fixture::DisposableRepo;
+
+    let dir = Controller::scratch("m50-restart-stopped");
+    let repo = DisposableRepo::new("m50-restart-stopped-repo");
+    let card_id;
+    {
+        let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+        let project = controller.board.create_project("demo").unwrap().id;
+        harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+            .unwrap();
+        let card = controller
+            .board
+            .create_card(&project, "stopped-running", "body", 3, &[])
+            .unwrap();
+        controller.board.ready(&card.id).unwrap();
+        card_id = card.id;
+        let c = controller.clone();
+        let id = card_id.clone();
+        let policy = CardRunPolicy {
+            router_builder: Some(Box::new(move || {
+                for sid in c.sessions.card_sessions(&id).unwrap() {
+                    c.sessions
+                        .set_status(&sid, harness::sessions::SessionStatus::Stopped)
+                        .unwrap();
+                }
+                panic!("stop worker while leaving operator-stopped attempt open");
+            })),
+            ..Default::default()
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_card(&controller, &card_id, &policy)
+        }));
+        assert_eq!(
+            controller.board.card(&card_id).unwrap().status,
+            CardStatus::Running
+        );
+        assert!(controller.board.attempts(&card_id).unwrap()[0]
+            .finished_at
+            .is_none());
+    }
+
+    // Reopen triggers recover_stopped_work. Confined Linux attempts are proven
+    // ended with the controller and must be closed instead of silently skipped.
+    let reopened = Controller::open_fixture(&dir, 1).unwrap();
+    let card = reopened.board.card(&card_id).unwrap();
+    let attempts = reopened.board.attempts(&card_id).unwrap();
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert_eq!(card.status, CardStatus::Blocked);
+        assert!(attempts[0].finished_at.is_some());
+        let run = reopened.lifecycle.run_for_card(&card_id).unwrap().unwrap();
+        assert_eq!(
+            run.terminal,
+            Some(harness::lifecycle::TerminalKind::Blocked)
+        );
+    } else {
+        let notes = reopened
+            .notifications
+            .list(false)
+            .unwrap()
+            .into_iter()
+            .filter(|n| {
+                n.card_id.as_deref() == Some(card_id.as_str())
+                    && n.title == "Running card needs a release"
+            })
+            .count();
+        assert_eq!(notes, 1);
     }
 }
 

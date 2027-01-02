@@ -628,6 +628,31 @@ impl Board {
         Ok(())
     }
 
+    /// Return a queued Draft card to Draft after a temporary admission refusal.
+    pub(crate) fn revert_scheduled_draft(&self, id: &str) -> Result<bool, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        let has_open_attempt = tx
+            .prepare("SELECT 1 FROM attempts WHERE card_id = ?1 AND status = 'reserved' LIMIT 1")
+            .and_then(|mut stmt| stmt.exists([id]))
+            .map_err(board_io)?;
+        if card.status != CardStatus::Ready
+            || has_open_attempt
+            || Self::active_block_source(&tx, id)?.is_some()
+            || Self::auto_dispatch_held_in(&tx, id)?
+        {
+            return Ok(false);
+        }
+        card.status = CardStatus::Draft;
+        Self::save(&tx, &card)?;
+        Self::event(&tx, id, "card.draft", "draft")?;
+        tx.commit().map_err(board_io)?;
+        Ok(true)
+    }
+
     pub fn mark_running(&self, id: &str) -> Result<Card, BoardError> {
         self.transition(id, CardStatus::Running, "card.dispatched")
     }

@@ -614,7 +614,7 @@ impl Board {
         Ok(true)
     }
 
-    pub(super) fn release_attempt_with_block(
+    pub(crate) fn release_attempt_with_block(
         &self,
         attempt_id: &str,
         reason: Option<(BlockKind, &str)>,

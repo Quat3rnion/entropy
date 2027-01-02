@@ -121,7 +121,7 @@ fn reclaim_changes_only_the_runs_of_the_chosen_project() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(parsed(&body)["reclaimed"], json!([card]));
     let state = |id: &str| controller.run_state(id).unwrap().unwrap();
-    assert_eq!(json!(state(&run)), "stale");
+    assert_eq!(json!(state(&run)), "blocked");
     assert_eq!(json!(state(&other_run)), "active");
 
     let (status, body) = reclaim(json!({}));

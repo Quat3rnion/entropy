@@ -397,8 +397,30 @@ impl Controller {
         let attempts = self.board.attempts(card_id).map_err(|e| e.to_string())?;
         if card.status != CardStatus::Running {
             let mut released = false;
+            let mut stop_error = None;
             for attempt in &attempts {
                 if self.left_open(&card, attempt)? {
+                    if let Some(error) = self.stop_card_sessions(card_id).err() {
+                        if stop_error.is_none() {
+                            stop_error = Some(error);
+                        }
+                    }
+                    for s in self.attempt_sessions(attempt)? {
+                        if matches!(
+                            s.status,
+                            crate::sessions::SessionStatus::Running
+                                | crate::sessions::SessionStatus::Waiting
+                        ) {
+                            if let Err(error) = self
+                                .sessions
+                                .set_status(&s.id, crate::sessions::SessionStatus::Stopped)
+                            {
+                                if stop_error.is_none() {
+                                    stop_error = Some(error.to_string());
+                                }
+                            }
+                        }
+                    }
                     let session = self
                         .board
                         .run_session(&attempt.id)
@@ -420,19 +442,64 @@ impl Controller {
                 ));
             }
             self.resources.end_card(card_id)?;
+            if let Some(error) = stop_error {
+                return Err(error);
+            }
             return self.board.card(card_id).map_err(|e| e.to_string());
         }
-        for attempt in attempts.iter().filter(|a| a.finished_at.is_none()) {
+        let open_attempts: Vec<_> = attempts
+            .iter()
+            .filter(|a| a.finished_at.is_none())
+            .cloned()
+            .collect();
+        let mut sessions_to_stop = Vec::new();
+        for attempt in &open_attempts {
+            sessions_to_stop.extend(self.attempt_sessions(attempt)?);
+        }
+        for attempt in &open_attempts {
             // Requeue and hold in one transaction: the sweep must not start
             // the card between the two writes.
             self.board
                 .release_attempt_and_hold(&attempt.id)
                 .map_err(|e| e.to_string())?;
         }
+        let mut stop_error = self.stop_card_sessions(card_id).err();
+        for session in sessions_to_stop {
+            if matches!(
+                session.status,
+                crate::sessions::SessionStatus::Running | crate::sessions::SessionStatus::Waiting
+            ) {
+                if let Err(error) = self
+                    .sessions
+                    .set_status(&session.id, crate::sessions::SessionStatus::Stopped)
+                {
+                    if stop_error.is_none() {
+                        stop_error = Some(error.to_string());
+                    }
+                }
+            }
+        }
+        for attempt in &open_attempts {
+            if let Ok(Some(run)) = self.lifecycle.run_for_attempt(&attempt.id) {
+                if self.lifecycle.needs_terminal(&run.id).unwrap_or(false) {
+                    let _ = self
+                        .lifecycle
+                        .terminal(&run.id, crate::lifecycle::TerminalKind::Blocked);
+                }
+            }
+        }
         if let Ok(Some(run)) = self.lifecycle.run_for_card(card_id) {
-            let _ = self.lifecycle.fail(&run.id, "released by the operator");
+            if self.lifecycle.needs_terminal(&run.id).unwrap_or(false) {
+                let _ = self
+                    .lifecycle
+                    .terminal(&run.id, crate::lifecycle::TerminalKind::Blocked);
+            }
         }
         self.resources.end_card(card_id)?;
+        super::reconcile(self)?;
+        if let Some(error) = stop_error {
+            return Err(error);
+        }
         self.board.card(card_id).map_err(|e| e.to_string())
     }
 
@@ -1207,10 +1274,10 @@ impl Controller {
                     .board
                     .best_of_known(&card.id, &attempt.id)
                     .map_err(err)?
-                || self.stopped_by_operator(&attempt)?
             {
                 continue;
             }
+            let operator_stopped = self.stopped_by_operator(&attempt)?;
             // External workers and older attempts have no tracked state:
             // nothing proves that their worker ended. A confined command ends
             // with its controller. The service proof covers the others, also
@@ -1235,7 +1302,19 @@ impl Controller {
                 Ok(!used.is_empty() && used.iter().all(|directory| proof.covers(directory)))
             };
             if ends_with_controller || proven()? {
-                self.settle_attempt(&attempt, STOPPED_CONTROLLER, None)?;
+                if operator_stopped {
+                    let session = self.board.run_session(&attempt.id).map_err(err)?;
+                    super::execute::dispatched_error(
+                        self,
+                        &card.id,
+                        &attempt.id,
+                        session.as_deref(),
+                        "The operator stopped this run before the controller restarted.".into(),
+                    )?;
+                    self.resources.end_card(&card.id)?;
+                } else {
+                    self.settle_attempt(&attempt, STOPPED_CONTROLLER, None)?;
+                }
                 continue;
             }
             let why = match confined {
@@ -1470,20 +1549,35 @@ impl Controller {
                         self.queue.remove(&item.id)?;
                         continue;
                     }
-                    let accepted = self.board.ready_scheduled_card(&card.id).and_then(|_| {
-                        self.active_profile(&card.project_id, &card.owner_profile)?;
-                        let project = self.board.project(&card.project_id)?;
-                        if project.ssh_location.is_none()
-                            && !self
-                                .workspace_root(&project)?
-                                .is_some_and(|path| path.is_dir())
-                        {
-                            return Err(AdmissionRefusal::permanent(
-                                "the project has no enrolled directory",
-                            ));
-                        }
-                        self.dispatch_card_in(&item.project_id, &card.id, None, Some(&item.id))
-                    });
+                    let was_draft = card.status == CardStatus::Draft;
+                    let accepted: Result<(), AdmissionRefusal> = self
+                        .active_profile(&card.project_id, &card.owner_profile)
+                        .map_err(Into::into)
+                        .and_then(|_| {
+                            let project = self.board.project(&card.project_id)?;
+                            if project.ssh_location.is_none()
+                                && !self
+                                    .workspace_root(&project)?
+                                    .is_some_and(|path| path.is_dir())
+                            {
+                                return Err(AdmissionRefusal::permanent(
+                                    "the project has no enrolled directory",
+                                ));
+                            }
+                            self.board.ready_scheduled_card(&card.id)?;
+                            let dispatched = self.dispatch_card_in(
+                                &item.project_id,
+                                &card.id,
+                                None,
+                                Some(&item.id),
+                            );
+                            if was_draft
+                                && dispatched.as_ref().is_err_and(|refusal| refusal.temporary)
+                            {
+                                let _ = self.board.revert_scheduled_draft(&card.id);
+                            }
+                            dispatched
+                        });
                     match accepted {
                         Ok(()) => {
                             self.queue.remove(&item.id)?;
@@ -1498,6 +1592,9 @@ impl Controller {
                         // admitted: the card stays as it is.
                         Err(_) if !self.queue.contains(&item.id)? => continue,
                         Err(refusal) => {
+                            if was_draft {
+                                let _ = self.board.ready_scheduled_card(&card.id);
+                            }
                             self.board
                                 .block_queued_refusal(
                                     &card.id,

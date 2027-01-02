@@ -56,7 +56,11 @@ mod restart_tests {
                 panic!("fixture worker panic after claim");
             })
             .unwrap();
-        assert_eq!(outcome.status, "failed", "{outcome:?}");
+        assert_eq!(outcome.status, "worker_interrupted", "{outcome:?}");
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("fixture worker panic after claim")
+        );
         assert!(c.board.attempts(&card.id).unwrap()[0].finished_at.is_some());
         assert_eq!(
             c.lifecycle

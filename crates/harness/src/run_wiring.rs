@@ -96,13 +96,15 @@ impl<'a> RunWiring<'a> {
         Self {
             lifecycle: Some(&c.lifecycle),
             run_id: Some(&worker.id),
-            card_attempt: phase.map(|_| worker.attempt_id.as_str()),
+            card_attempt: Some(&worker.attempt_id),
             phase,
             providers: Some(&c.providers),
             traces: Some(&c.traces),
+            effects: Some(&c.effects),
+            plugins: Some(&c.plugins),
             usage_kind: UsageKind::Card,
             approval_wait: wait,
-            interaction_wait: wait,
+            interaction_wait: wait.or(c.interaction_wait),
             defer_terminal_handoff: comparing,
             phase_status,
             ..Self::controller(c, Some(card_id), Some(session_id))

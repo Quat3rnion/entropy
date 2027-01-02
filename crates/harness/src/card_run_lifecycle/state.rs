@@ -347,9 +347,11 @@ pub(crate) fn project_dispatch_failure_in(
     session: Option<&str>,
 ) -> Result<(), BoardError> {
     if let Some(mut state) = load(db, attempt)? {
-        state.projection.worker = Some(TerminalKind::Blocked);
-        state.projection.session = session.map(|id| (id.into(), SessionStatus::Failed));
-        save(db, attempt, &state)?;
+        if !matches!(state.progress, Progress::Closed(..)) {
+            state.projection.worker = Some(TerminalKind::Blocked);
+            state.projection.session = session.map(|id| (id.into(), SessionStatus::Failed));
+            save(db, attempt, &state)?;
+        }
     }
     Ok(())
 }
@@ -467,9 +469,11 @@ pub(crate) fn project_unknown_in(
     session: Option<&str>,
 ) -> Result<(), BoardError> {
     if let Some(mut state) = load(db, attempt)? {
-        state.projection.worker = Some(TerminalKind::Blocked);
-        state.projection.session = session.map(|id| (id.into(), SessionStatus::Unknown));
-        save(db, attempt, &state)?;
+        if !matches!(state.progress, Progress::Closed(..)) {
+            state.projection.worker = Some(TerminalKind::Blocked);
+            state.projection.session = session.map(|id| (id.into(), SessionStatus::Unknown));
+            save(db, attempt, &state)?;
+        }
     }
     Ok(())
 }
@@ -506,44 +510,42 @@ pub(super) fn reconcile(
     sessions: &SessionRegistry,
     workers: &Lifecycle,
 ) -> Result<(), BoardError> {
-    let mut db = board.conn_for_events()?;
-    if !db
-        .prepare("SELECT 1 FROM card_run_states WHERE needs_projection LIMIT 1")
-        .and_then(|mut stmt| stmt.exists([]))
-        .map_err(io)?
-    {
-        return Ok(());
-    }
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(io)?;
-    // Serialize cross-store projection with other board writers, including
-    // controllers with another connection to the same board.
-    let db = &tx;
     let pending = {
+        let db = board.conn_for_events()?;
         let mut stmt = db
-            .prepare("SELECT attempt_id,state FROM card_run_states WHERE needs_projection ORDER BY rowid")
+            .prepare(
+                "SELECT s.attempt_id, s.state, a.payload,
+                        (a.status='reserved' AND c.status='running')
+                 FROM card_run_states s
+                 JOIN attempts a ON a.id = s.attempt_id
+                 JOIN cards c ON c.id = a.card_id
+                 WHERE s.needs_projection
+                 ORDER BY s.rowid",
+            )
             .map_err(io)?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })
             .map_err(io)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(io)?
     };
-    for (attempt, raw) in pending {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    // Apply idempotent cross-store projections without holding board.db's
+    // write lock, then CAS-clear needs_projection only if state is unchanged.
+    for (attempt, raw, payload, owns) in pending {
         let state: State = serde_json::from_str(&raw).map_err(io)?;
-        if state.stage == Stage::Reserved && state.progress == Progress::Observed {
-            let payload: String = db
-                .query_row(
-                    "SELECT payload FROM attempts WHERE id=?1",
-                    [&attempt],
-                    |r| r.get(0),
-                )
+        if state.stage == Stage::Reserved && state.progress == Progress::Observed && owns {
+            workers
+                .ensure_reserved(&serde_json::from_str(&payload).map_err(io)?)
                 .map_err(io)?;
-            if board_owns(db, &attempt)? {
-                workers
-                    .ensure_reserved(&serde_json::from_str(&payload).map_err(io)?)
-                    .map_err(io)?;
-            }
         }
         if let Some(kind) = state.projection.worker {
             if let Some(worker) = workers.run_for_attempt(&attempt).map_err(io)? {
@@ -563,13 +565,14 @@ pub(super) fn reconcile(
                 sessions.set_status(&id, status).map_err(io)?;
             }
         }
+        let db = board.conn_for_events()?;
         db.execute(
-            "UPDATE card_run_states SET needs_projection=0 WHERE attempt_id=?1",
-            [&attempt],
+            "UPDATE card_run_states SET needs_projection=0 WHERE attempt_id=?1 AND state=?2",
+            params![attempt, raw],
         )
         .map_err(io)?;
     }
-    tx.commit().map_err(io)
+    Ok(())
 }
 
 fn board_owns(db: &Connection, attempt: &str) -> Result<bool, BoardError> {
