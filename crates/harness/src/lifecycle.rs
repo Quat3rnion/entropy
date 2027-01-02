@@ -572,13 +572,29 @@ impl Lifecycle {
         Ok(action)
     }
 
+    pub(crate) fn mark_stale_blocked(&self, run_id: &str) -> Result<(), LifecycleError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE worker_runs SET failure_kind = 'stale_blocked' WHERE id = ?1",
+            params![run_id],
+        )
+        .map_err(|e| LifecycleError::Io(e.to_string()))?;
+        Ok(())
+    }
+
     pub(crate) fn card_failure_count(&self, card_id: &str) -> Result<u32, LifecycleError> {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT COALESCE(SUM(failures), 0) FROM worker_runs
              WHERE card_id = ?1
-               AND rowid > COALESCE((SELECT MAX(rowid) FROM worker_runs
-                                     WHERE card_id = ?1 AND terminal IN ('completed','review')), 0)",
+               AND failure_kind IS NULL
+               AND rowid > COALESCE((
+                   SELECT MAX(rowid) FROM worker_runs
+                   WHERE card_id = ?1
+                     AND (terminal IN ('completed','review')
+                          OR failure_kind = 'stale_blocked'
+                          OR (failure_kind IS NOT NULL AND state = 'blocked'))
+               ), 0)",
             params![card_id],
             |row| row.get::<_, i64>(0),
         )
@@ -669,5 +685,48 @@ mod poison_tests {
             .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn card_failure_count_ignores_classify_failure_and_resets_after_block() {
+        let lifecycle = Lifecycle::open_in_memory()
+            .unwrap()
+            .with_failure_limits(3, 3);
+        let s1 = lifecycle.start("card-fc", "att-1", "w").unwrap();
+        assert_eq!(
+            lifecycle.classify_failure(&s1.id, FailureKind::Spawn, "spawn 1"),
+            Ok(RecoveryAction::Requeue)
+        );
+        let s2 = lifecycle.start("card-fc", "att-2", "w").unwrap();
+        assert_eq!(
+            lifecycle.classify_failure(&s2.id, FailureKind::Spawn, "spawn 2"),
+            Ok(RecoveryAction::Requeue)
+        );
+        // Cumulative Spawn failures (1, 2) must not be summed into card_failure_count.
+        assert_eq!(lifecycle.card_failure_count("card-fc").unwrap(), 0);
+
+        let r3 = lifecycle.start("card-fc", "att-3", "w").unwrap();
+        lifecycle.fail(&r3.id, "heartbeat expired").unwrap();
+        assert_eq!(lifecycle.card_failure_count("card-fc").unwrap(), 1);
+        lifecycle.terminal(&r3.id, TerminalKind::Blocked).unwrap();
+
+        let r4 = lifecycle.start("card-fc", "att-4", "w").unwrap();
+        lifecycle.fail(&r4.id, "heartbeat expired").unwrap();
+        assert_eq!(lifecycle.card_failure_count("card-fc").unwrap(), 2);
+        lifecycle.terminal(&r4.id, TerminalKind::Blocked).unwrap();
+        lifecycle.mark_stale_blocked(&r4.id).unwrap();
+
+        // After the card is blocked and later unblocked, the next stale run starts at 1.
+        let r5 = lifecycle.start("card-fc", "att-5", "w").unwrap();
+        lifecycle.fail(&r5.id, "heartbeat expired").unwrap();
+        assert_eq!(lifecycle.card_failure_count("card-fc").unwrap(), 1);
+
+        // A classify_failure block also resets stale failure count.
+        let s6 = lifecycle.start("card-fc", "att-6", "w").unwrap();
+        assert_eq!(
+            lifecycle.classify_failure(&s6.id, FailureKind::TerminalProvider, "bad key"),
+            Ok(RecoveryAction::Block)
+        );
+        assert_eq!(lifecycle.card_failure_count("card-fc").unwrap(), 0);
     }
 }

@@ -505,11 +505,23 @@ impl Claimed<'_> {
     }
 }
 
+static RECONCILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_ENSURE_RESERVED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn reconcile(
     board: &Board,
     sessions: &SessionRegistry,
     workers: &Lifecycle,
 ) -> Result<(), BoardError> {
+    // Serialize in-process reconcilers without holding any SQLite lock.
+    let _guard = RECONCILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let pending = {
         let db = board.conn_for_events()?;
         let mut stmt = db
@@ -543,9 +555,62 @@ pub(super) fn reconcile(
     for (attempt, raw, payload, owns) in pending {
         let state: State = serde_json::from_str(&raw).map_err(io)?;
         if state.stage == Stage::Reserved && state.progress == Progress::Observed && owns {
-            workers
-                .ensure_reserved(&serde_json::from_str(&payload).map_err(io)?)
-                .map_err(io)?;
+            let still_current = {
+                let db = board.conn_for_events()?;
+                let current_state: Option<String> = db
+                    .query_row(
+                        "SELECT state FROM card_run_states WHERE attempt_id=?1 AND needs_projection",
+                        [&attempt],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(io)?;
+                current_state.as_deref() == Some(raw.as_str()) && board_owns(&db, &attempt)?
+            };
+            if still_current {
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_ENSURE_RESERVED.with_borrow_mut(Option::take) {
+                    hook();
+                }
+                let attempt_record = serde_json::from_str(&payload).map_err(io)?;
+                workers.ensure_reserved(&attempt_record).map_err(io)?;
+                // Guard against cross-process close racing past the pre-check:
+                // if the attempt is no longer owned or has closed, close the
+                // worker run immediately so no orphaned active run survives.
+                let after = {
+                    let db = board.conn_for_events()?;
+                    let current_state: Option<String> = db
+                        .query_row(
+                            "SELECT state FROM card_run_states WHERE attempt_id=?1",
+                            [&attempt],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(io)?;
+                    (current_state, board_owns(&db, &attempt)?)
+                };
+                let closed_state = match after {
+                    (Some(after_raw), after_owns) => {
+                        let parsed: State = serde_json::from_str(&after_raw).map_err(io)?;
+                        (!after_owns || matches!(parsed.progress, Progress::Closed(..)))
+                            .then_some(parsed.projection.worker.unwrap_or(TerminalKind::Blocked))
+                    }
+                    (None, _) => Some(TerminalKind::Blocked),
+                };
+                if let Some(kind) = closed_state {
+                    if let Some(worker) = workers.run_for_attempt(&attempt).map_err(io)? {
+                        if workers.needs_terminal(&worker.id).map_err(io)? {
+                            match workers.terminal(&worker.id, kind) {
+                                Ok(_)
+                                | Err(crate::lifecycle::LifecycleError::InvalidHandoff {
+                                    ..
+                                }) => {}
+                                Err(error) => return Err(io(error)),
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some(kind) = state.projection.worker {
             if let Some(worker) = workers.run_for_attempt(&attempt).map_err(io)? {

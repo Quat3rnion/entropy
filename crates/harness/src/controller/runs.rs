@@ -72,39 +72,76 @@ impl Controller {
                 .card_failure_count(&run.card_id)
                 .map_err(|e| e.to_string())?
                 .max(failed.failures);
-            let open_attempt = self.board.attempts(&run.card_id).ok().and_then(|attempts| {
-                attempts
-                    .into_iter()
-                    .find(|a| a.id == run.attempt_id && a.finished_at.is_none())
-            });
+            let card_opt = match self.board.card(&run.card_id) {
+                Ok(card) => Some(card),
+                Err(crate::board::BoardError::NotFound(_)) => None,
+                Err(err) => return Err(err.to_string()),
+            };
+            let attempts = match self.board.attempts(&run.card_id) {
+                Ok(attempts) => attempts,
+                Err(crate::board::BoardError::NotFound(_)) => Vec::new(),
+                Err(err) => return Err(err.to_string()),
+            };
+            let matching_open = attempts
+                .iter()
+                .find(|a| a.id == run.attempt_id && a.finished_at.is_none());
+            let any_other_open = attempts
+                .iter()
+                .any(|a| a.id != run.attempt_id && a.finished_at.is_none());
             let block_card = failures >= failure_limit;
             if block_card {
-                let blocked_in_board = if let Some(attempt) = open_attempt {
-                    self.board
+                if let Some(attempt) = matching_open {
+                    let closed = self
+                        .board
                         .release_attempt_with_block(
                             &attempt.id,
                             Some((crate::board::BlockKind::Transient, "heartbeat expired")),
                         )
-                        .is_ok_and(|closed| closed)
-                        || self.board.block(&run.card_id).is_ok()
-                } else {
-                    self.board.block(&run.card_id).is_ok()
-                };
-                if blocked_in_board {
+                        .map_err(|err| err.to_string())?;
+                    if closed {
+                        self.lifecycle
+                            .mark_stale_blocked(&run.id)
+                            .map_err(|e| e.to_string())?;
+                        let _ = self.stop_card_sessions(&run.card_id);
+                        if let Err(err) = self.resources.end_card(&run.card_id) {
+                            eprintln!("{err}");
+                        }
+                        result.blocked.insert(run.card_id.clone());
+                    }
+                } else if !any_other_open
+                    && card_opt
+                        .as_ref()
+                        .is_some_and(|card| card.status == crate::board::CardStatus::Running)
+                {
+                    self.board
+                        .block(&run.card_id)
+                        .map_err(|err| err.to_string())?;
+                    self.lifecycle
+                        .mark_stale_blocked(&run.id)
+                        .map_err(|e| e.to_string())?;
                     let _ = self.stop_card_sessions(&run.card_id);
                     if let Err(err) = self.resources.end_card(&run.card_id) {
                         eprintln!("{err}");
                     }
                     result.blocked.insert(run.card_id.clone());
                 }
-            } else {
-                if let Some(attempt) = open_attempt {
-                    let _ = self.board.release_attempt_and_hold(&attempt.id);
+            } else if let Some(attempt) = matching_open {
+                let released = self
+                    .board
+                    .release_attempt_and_hold(&attempt.id)
+                    .map_err(|err| err.to_string())?;
+                if released {
                     let _ = self.stop_card_sessions(&run.card_id);
                     if let Err(err) = self.resources.end_card(&run.card_id) {
                         eprintln!("{err}");
                     }
+                    result.reclaimed.insert(run.card_id.clone());
                 }
+            } else if !any_other_open
+                && card_opt
+                    .as_ref()
+                    .is_none_or(|card| card.status != crate::board::CardStatus::Running)
+            {
                 result.reclaimed.insert(run.card_id.clone());
             }
             if let Err(err) = self.lifecycle.terminal(&run.id, TerminalKind::Blocked) {

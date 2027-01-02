@@ -518,3 +518,26 @@ fn approval_enqueues_the_exact_attempt_in_the_same_transaction() {
         "SQL enqueue can be retried after a rolled-back transaction"
     );
 }
+
+#[test]
+fn reconcile_does_not_resurrect_worker_run_for_closed_attempt() {
+    let fixture = Fixture::new();
+    let workers = Lifecycle::open(&fixture.dir.join("workers.db")).unwrap();
+    let sessions = SessionRegistry::open(&fixture.dir.join("sessions.db")).unwrap();
+    let board = fixture.board.clone();
+    let attempt = fixture.attempt.clone();
+    BEFORE_ENSURE_RESERVED.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            // Simulate a cross-process close completing after the pre-check
+            // and before ensure_reserved inserts a worker_runs row.
+            board.release_attempt_and_hold(&attempt).unwrap();
+        })));
+    });
+    reconcile(&fixture.board, &sessions, &workers).unwrap();
+    if let Some(worker) = workers.run_for_attempt(&fixture.attempt).unwrap() {
+        assert!(
+            worker.terminal.is_some(),
+            "orphaned active worker run survived close race: {worker:?}"
+        );
+    }
+}

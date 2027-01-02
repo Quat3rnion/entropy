@@ -485,11 +485,19 @@ impl Dispatcher {
                 .map_err(|e| BoardError::Io(e.to_string()))?;
         }
         tx.commit().map_err(db_error)?;
+        drop(conn);
         if start_external {
             if let Some(lifecycle) = lifecycle {
-                lifecycle
-                    .start(card_id, attempt_id, &worker)
-                    .map_err(|e| BoardError::Io(e.to_string()))?;
+                if let Err(err) = lifecycle.start(card_id, attempt_id, &worker) {
+                    // Compensate the committed reservation so the board never
+                    // holds a Running card and open attempt without a worker row.
+                    if let Err(comp_err) = self.board.retry_attempt(attempt_id) {
+                        return Err(BoardError::Io(format!(
+                            "{err}; compensation failed: {comp_err}"
+                        )));
+                    }
+                    return Err(BoardError::Io(err.to_string()));
+                }
             }
         }
         Ok(Some(attempt))
@@ -582,4 +590,39 @@ fn decide(
         decisions.push(Decision::candidate(card.id.clone()));
     }
     decisions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_in_compensates_board_when_external_lifecycle_start_fails() {
+        let board = Arc::new(Board::open_in_memory().unwrap());
+        let project = board.create_project("comp").unwrap();
+        let card = board.create_card(&project.id, "work", "", 1, &[]).unwrap();
+        board.ready(&card.id).unwrap();
+        let lifecycle = Lifecycle::open_in_memory().unwrap();
+        lifecycle
+            .conn_for_test()
+            .execute_batch(
+                "CREATE TRIGGER fail_start BEFORE INSERT ON worker_runs
+                 BEGIN SELECT RAISE(ABORT, 'lifecycle down'); END;",
+            )
+            .unwrap();
+        let dispatcher = Dispatcher::new(board.clone(), 1);
+        let plan = dispatcher.plan(&project.id).unwrap();
+        let [Decision::Reserved { attempt_id, .. }] = plan.as_slice() else {
+            panic!("expected one reservation: {plan:?}");
+        };
+        let err = dispatcher
+            .claim(&project.id, &card.id, attempt_id, &lifecycle)
+            .expect_err("claim must fail when external lifecycle.start fails");
+        assert!(err.to_string().contains("lifecycle down"), "{err}");
+        assert_eq!(board.card(&card.id).unwrap().status, CardStatus::Ready);
+        let attempts = board.attempts(&card.id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert!(attempts[0].finished_at.is_some());
+        assert!(lifecycle.list().unwrap().is_empty());
+    }
 }

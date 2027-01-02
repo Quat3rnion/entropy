@@ -629,6 +629,74 @@ impl Board {
         self.release_attempt_with_checkout(attempt_id, None, None, true)
     }
 
+    /// Release every listed open attempt of a Running card and requeue/hold
+    /// the card in a single transaction (handles corrupt/legacy cards with
+    /// multiple open attempts without failing on the second transition).
+    pub(crate) fn release_open_attempts_and_hold(
+        &self,
+        card_id: &str,
+        attempt_ids: &[String],
+    ) -> Result<bool, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        best_of::require_idle(&tx, card_id)?;
+        let mut card = Self::card_in(&tx, card_id)?;
+        if card.status != CardStatus::Running {
+            return Err(BoardError::InvalidTransition {
+                from: card.status,
+                to: CardStatus::Ready,
+            });
+        }
+        let target_status = if Self::has_open_parent(&tx, card_id)? {
+            CardStatus::Todo
+        } else {
+            CardStatus::Ready
+        };
+        let now = Utc::now();
+        let mut released_any = false;
+        use crate::card_run_lifecycle::Exit;
+        for attempt_id in attempt_ids {
+            let payload: Option<String> = tx
+                .query_row(
+                    "SELECT payload FROM attempts WHERE id = ?1 AND card_id = ?2",
+                    params![attempt_id, card_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(board_io)?;
+            let Some(payload) = payload else {
+                continue;
+            };
+            let mut attempt: Attempt =
+                serde_json::from_str(&payload).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+            if attempt.finished_at.is_some() {
+                continue;
+            }
+            attempt.finished_at = Some(now);
+            let updated =
+                serde_json::to_string(&attempt).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+            tx.execute(
+                "UPDATE attempts SET status = 'released', payload = ?1 WHERE id = ?2",
+                params![updated, attempt_id],
+            )
+            .map_err(board_io)?;
+            Self::event(&tx, card_id, "attempt.released", attempt_id)?;
+            crate::card_run_lifecycle::close_in(&tx, attempt_id, Exit::Released, target_status)?;
+            released_any = true;
+        }
+        if !released_any {
+            return Ok(false);
+        }
+        card.status = target_status;
+        Self::save(&tx, &card)?;
+        Self::event(&tx, card_id, "card.requeued", card.status.as_str())?;
+        Self::hold_in(&tx, card_id)?;
+        tx.commit().map_err(board_io)?;
+        Ok(true)
+    }
+
     pub(super) fn release_attempt_with_checkout(
         &self,
         attempt_id: &str,

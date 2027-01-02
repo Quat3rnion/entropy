@@ -456,13 +456,12 @@ impl Controller {
         for attempt in &open_attempts {
             sessions_to_stop.extend(self.attempt_sessions(attempt)?);
         }
-        for attempt in &open_attempts {
-            // Requeue and hold in one transaction: the sweep must not start
-            // the card between the two writes.
-            self.board
-                .release_attempt_and_hold(&attempt.id)
-                .map_err(|e| e.to_string())?;
-        }
+        let open_ids: Vec<String> = open_attempts.iter().map(|a| a.id.clone()).collect();
+        // Requeue and hold with all open attempts in one transaction so
+        // corrupt/legacy cards with multiple open attempts still complete cleanup.
+        self.board
+            .release_open_attempts_and_hold(card_id, &open_ids)
+            .map_err(|e| e.to_string())?;
         let mut stop_error = self.stop_card_sessions(card_id).err();
         for session in sessions_to_stop {
             if matches!(

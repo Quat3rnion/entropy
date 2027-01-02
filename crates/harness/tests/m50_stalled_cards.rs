@@ -344,6 +344,227 @@ fn restart_recovery_handles_operator_stopped_running_card() {
     }
 }
 
+#[test]
+fn reclaim_stale_resets_after_unblock_and_ignores_classify_failure() {
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m50-reclaim-reset"), 1).unwrap());
+    let (project, card) = running_card(&controller);
+    let age = |run_id: &str| {
+        let aged = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        controller
+            .lifecycle
+            .conn_for_test()
+            .execute(
+                "UPDATE worker_runs SET last_heartbeat = ?1 WHERE id = ?2",
+                rusqlite::params![aged, run_id],
+            )
+            .unwrap();
+    };
+
+    // Attempt 1 -> reclaimed (1/2)
+    let r1 = controller.lifecycle.run_for_card(&card).unwrap().unwrap();
+    age(&r1.id);
+    assert!(controller
+        .reclaim_stale(chrono::Duration::seconds(1), 2, None)
+        .unwrap()
+        .reclaimed
+        .contains(&card));
+    // Attempt 2 -> blocked (2/2)
+    assert!(controller
+        .tick_external(&project)
+        .unwrap()
+        .reserved
+        .contains(&card));
+    let r2 = controller.lifecycle.run_for_card(&card).unwrap().unwrap();
+    age(&r2.id);
+    assert!(controller
+        .reclaim_stale(chrono::Duration::seconds(1), 2, None)
+        .unwrap()
+        .blocked
+        .contains(&card));
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        CardStatus::Blocked
+    );
+
+    // Operator unblocks and starts attempt 3 -> must NOT immediately re-block.
+    controller.board.ready(&card).unwrap();
+    assert!(controller
+        .tick_external(&project)
+        .unwrap()
+        .reserved
+        .contains(&card));
+    let r3 = controller.lifecycle.run_for_card(&card).unwrap().unwrap();
+    age(&r3.id);
+    let res = controller
+        .reclaim_stale(chrono::Duration::seconds(1), 2, None)
+        .unwrap();
+    assert!(res.reclaimed.contains(&card), "{res:?}");
+    assert!(!res.blocked.contains(&card), "{res:?}");
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        CardStatus::Ready
+    );
+}
+
+#[test]
+fn reclaim_stale_does_not_block_newer_attempt_or_swallow_board_errors() {
+    // Case A: an older stale run must not block a card with a newer open attempt.
+    let dir_a = Controller::scratch("m50-reclaim-newer");
+    let controller = Arc::new(Controller::open_fixture(&dir_a, 1).unwrap());
+    let (_, card) = running_card(&controller);
+    let old_run = controller.lifecycle.run_for_card(&card).unwrap().unwrap();
+    let old_attempt = controller.board.attempts(&card).unwrap()[0].clone();
+    // Replace old attempt with a newer open attempt + active worker run.
+    let now = chrono::Utc::now();
+    let new_attempt = harness::board::Attempt {
+        id: "attempt-newer".into(),
+        card_id: card.clone(),
+        reserved_at: now,
+        finished_at: None,
+    };
+    let board_db = rusqlite::Connection::open(dir_a.join("board.db")).unwrap();
+    board_db
+        .execute(
+            "INSERT INTO attempts (id, card_id, status, payload) VALUES (?1, ?2, 'reserved', ?3)",
+            rusqlite::params![
+                new_attempt.id,
+                card,
+                serde_json::to_string(&new_attempt).unwrap()
+            ],
+        )
+        .unwrap();
+    let finished_old = harness::board::Attempt {
+        finished_at: Some(now),
+        ..old_attempt
+    };
+    board_db
+        .execute(
+            "UPDATE attempts SET status = 'released', payload = ?1 WHERE id = ?2",
+            rusqlite::params![
+                serde_json::to_string(&finished_old).unwrap(),
+                finished_old.id
+            ],
+        )
+        .unwrap();
+    drop(board_db);
+    let new_run = controller
+        .lifecycle
+        .start(&card, &new_attempt.id, "worker")
+        .unwrap();
+    let aged = (now - chrono::Duration::hours(1)).to_rfc3339();
+    controller
+        .lifecycle
+        .conn_for_test()
+        .execute(
+            "UPDATE worker_runs SET last_heartbeat = ?1 WHERE id = ?2",
+            rusqlite::params![aged, old_run.id],
+        )
+        .unwrap();
+    let res = controller
+        .reclaim_stale(chrono::Duration::seconds(1), 1, None)
+        .unwrap();
+    assert!(!res.blocked.contains(&card), "{res:?}");
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        CardStatus::Running
+    );
+    assert_eq!(
+        controller
+            .lifecycle
+            .get(&new_run.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        harness::lifecycle::RunState::Active
+    );
+    assert_eq!(
+        controller
+            .lifecycle
+            .get(&old_run.id)
+            .unwrap()
+            .unwrap()
+            .terminal,
+        Some(harness::lifecycle::TerminalKind::Blocked)
+    );
+
+    // Case B: board errors must propagate without closing the run or moving the card.
+    for limit in [2, 1] {
+        let dir_b = Controller::scratch(&format!("m50-reclaim-err-{limit}"));
+        let controller = Arc::new(Controller::open_fixture(&dir_b, 1).unwrap());
+        let (_, card) = running_card(&controller);
+        let run = controller.lifecycle.run_for_card(&card).unwrap().unwrap();
+        let board_db = rusqlite::Connection::open(dir_b.join("board.db")).unwrap();
+        board_db
+            .execute_batch(
+                "CREATE TRIGGER fail_release BEFORE UPDATE OF status ON attempts
+                 WHEN NEW.status = 'released'
+                 BEGIN SELECT RAISE(ABORT, 'injected release failure'); END;",
+            )
+            .unwrap();
+        drop(board_db);
+        controller
+            .lifecycle
+            .conn_for_test()
+            .execute(
+                "UPDATE worker_runs SET last_heartbeat = ?1 WHERE id = ?2",
+                rusqlite::params![aged, run.id],
+            )
+            .unwrap();
+        let err = controller
+            .reclaim_stale(chrono::Duration::seconds(1), limit, None)
+            .expect_err("reclaim_stale must propagate board errors");
+        assert!(err.contains("injected release failure"), "{err}");
+        assert_eq!(
+            controller.board.card(&card).unwrap().status,
+            CardStatus::Running
+        );
+        assert!(controller.board.attempts(&card).unwrap()[0]
+            .finished_at
+            .is_none());
+        let after = controller.lifecycle.get(&run.id).unwrap().unwrap();
+        assert_eq!(after.state, harness::lifecycle::RunState::Stale);
+        assert_eq!(after.terminal, None);
+    }
+}
+
+#[test]
+fn release_card_closes_multiple_open_attempts_and_finishes_cleanup() {
+    let dir = Controller::scratch("m50-release-multi");
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let (_, card) = running_card(&controller);
+    let run = controller.lifecycle.run_for_card(&card).unwrap().unwrap();
+    let second = harness::board::Attempt {
+        id: "attempt-second-open".into(),
+        card_id: card.clone(),
+        reserved_at: chrono::Utc::now(),
+        finished_at: None,
+    };
+    let board_db = rusqlite::Connection::open(dir.join("board.db")).unwrap();
+    board_db
+        .execute(
+            "INSERT INTO attempts (id, card_id, status, payload) VALUES (?1, ?2, 'reserved', ?3)",
+            rusqlite::params![second.id, card, serde_json::to_string(&second).unwrap()],
+        )
+        .unwrap();
+    drop(board_db);
+
+    let released = controller.release_card(&card).unwrap();
+    assert_eq!(released.status, CardStatus::Ready);
+    let attempts = controller.board.attempts(&card).unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(
+        attempts.iter().all(|a| a.finished_at.is_some()),
+        "{attempts:?}"
+    );
+    let closed_run = controller.lifecycle.get(&run.id).unwrap().unwrap();
+    assert_eq!(closed_run.state, harness::lifecycle::RunState::Blocked);
+    assert_eq!(
+        closed_run.terminal,
+        Some(harness::lifecycle::TerminalKind::Blocked)
+    );
+}
+
 #[allow(dead_code)]
 fn controller_is_send_and_sync() {
     fn check<T: Send + Sync>() {}
