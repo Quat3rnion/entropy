@@ -247,3 +247,437 @@ fn platform_hostile_paths_are_refused() {
     );
     std::fs::remove_dir_all(&fixture.root).ok();
 }
+
+#[test]
+fn provider_image_edit_rejects_traversal_and_symlinks_in_trusted_local() {
+    use harness::provider_config::ProviderStore;
+    use harness::sandbox::{ProjectSettings, WorkspaceMode};
+    use harness::tools::{
+        NetworkPolicy, ToolContext, ToolEgress, ToolError, ToolRegistry, ToolServices,
+    };
+    use harness::workspace::Workspace;
+
+    let fixture = fixture();
+    let parent = scratch_root().join(format!("fs-edit-parent-{}", Uuid::new_v4()));
+    let repo_root = parent.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let outside_img = parent.join("outside.png");
+    std::fs::write(&outside_img, [0x89, b'P', b'N', b'G']).unwrap();
+    std::os::unix::fs::symlink(&outside_img, repo_root.join("escape.png")).unwrap();
+    fixture
+        .controller
+        .board
+        .set_project_location(&fixture.project, repo_root.to_str().unwrap(), None, None)
+        .unwrap();
+
+    // Explicit default TrustedLocal mode.
+    let mut settings = ProjectSettings::default();
+    settings.sandbox.workspace = WorkspaceMode::TrustedLocal;
+    fixture
+        .controller
+        .board
+        .set_project_settings(&fixture.project, &settings)
+        .unwrap();
+
+    let providers = ProviderStore::open_in_memory().unwrap();
+    let ctx = ToolContext {
+        root: repo_root.clone(),
+        workspace: Arc::new(Workspace::new(repo_root)),
+        card_id: "card-img".into(),
+        owner: "agent".into(),
+        services: ToolServices {
+            project: Some(fixture.project.clone()),
+            providers: Some(&providers),
+            ..ToolServices::default()
+        },
+        board: Some(fixture.controller.board.clone()),
+        journal: None,
+    };
+    let egress = ToolEgress {
+        policy: NetworkPolicy::Online,
+    };
+    let registry = ToolRegistry::builtins();
+
+    for path in ["../outside.png", "escape.png"] {
+        let err = registry
+            .call(
+                "provider_image_edit",
+                &json!({"prompt": "tint blue", "image_path": path}),
+                &ctx,
+                &egress,
+            )
+            .expect_err(&format!("expected traversal/symlink rejection for {path}"));
+        assert!(
+            matches!(
+                err,
+                ToolError::BadArguments(_) | ToolError::Denied(_) | ToolError::Workspace(_)
+            ),
+            "unexpected error for {path}: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("relative to the workspace") || msg.contains("escapes the workspace"),
+            "unexpected message for {path}: {msg}"
+        );
+    }
+
+    std::fs::remove_dir_all(&parent).ok();
+    std::fs::remove_dir_all(&fixture.root).ok();
+}
+
+#[test]
+fn ast_rewrite_requires_fresh_preview_and_enforces_workspace_access() {
+    use harness::sandbox::{AgentWorkspaceRules, ProjectSettings, WorkspaceMode, WorkspaceRules};
+    use harness::tools::{NetworkPolicy, ToolContext, ToolEgress, ToolRegistry, ToolServices};
+    use harness::workspace::Workspace;
+
+    assert!(
+        std::process::Command::new("ast-grep")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success()),
+        "ast-grep must be installed for the ast tool"
+    );
+
+    let fixture = fixture();
+    let outside_dir = scratch_root().join(format!("ast-outside-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_rs = outside_dir.join("outside.rs");
+    std::fs::write(&outside_rs, "fn secret_outside() -> i32 { 1 }\n").unwrap();
+    std::os::unix::fs::symlink(&outside_rs, fixture.root.join("escape.rs")).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, fixture.root.join("escape-dir")).unwrap();
+
+    // A filename containing `..` inside the workspace must remain allowed.
+    std::fs::write(
+        fixture.root.join("foo..bar.rs"),
+        "fn target() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(fixture.root.join("allowed")).unwrap();
+    std::fs::create_dir_all(fixture.root.join("secret")).unwrap();
+    std::fs::create_dir_all(fixture.root.join("readonly")).unwrap();
+    std::fs::write(
+        fixture.root.join("allowed/ok.rs"),
+        "fn target() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.root.join("secret/hidden.rs"),
+        "fn target() -> i32 { 99 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.root.join("readonly/ro.rs"),
+        "fn target() -> i32 { 7 }\n",
+    )
+    .unwrap();
+
+    let ctx = ToolContext {
+        root: fixture.root.clone(),
+        workspace: Arc::new(Workspace::new(fixture.root.clone())),
+        card_id: "card-ast".into(),
+        owner: "agent".into(),
+        services: ToolServices {
+            project: Some(fixture.project.clone()),
+            agent: Some("worker".into()),
+            ..ToolServices::default()
+        },
+        board: Some(fixture.controller.board.clone()),
+        journal: None,
+    };
+    let egress = ToolEgress {
+        policy: NetworkPolicy::Online,
+    };
+    let registry = ToolRegistry::builtins();
+
+    // Symlink escaping ctx.root is rejected.
+    for path in ["escape.rs", "escape-dir/outside.rs"] {
+        let err = registry
+            .call(
+                "ast",
+                &json!({"action": "search", "pattern": "fn $N() -> i32 { $$$B }", "lang": "rs", "paths": [path]}),
+                &ctx,
+                &egress,
+            )
+            .expect_err(&format!("symlink path {path} must be rejected"));
+        assert!(
+            err.to_string().contains("escapes the workspace"),
+            "unexpected error for {path}: {err}"
+        );
+    }
+
+    // Non-string entries in `paths` are rejected rather than silently dropped.
+    assert!(
+        registry
+            .call(
+                "ast",
+                &json!({"action": "search", "pattern": "fn target() -> i32 { $$$B }", "lang": "rs", "paths": [123, "foo..bar.rs"]}),
+                &ctx,
+                &egress,
+            )
+            .is_err(),
+        "non-string paths entry must be rejected"
+    );
+
+    // Filenames containing `..` inside the workspace are allowed.
+    let res = registry
+        .call(
+            "ast",
+            &json!({"action": "search", "pattern": "fn target() -> i32 { $$$B }", "lang": "rs", "paths": ["foo..bar.rs"]}),
+            &ctx,
+            &egress,
+        )
+        .expect("foo..bar.rs must be allowed");
+    assert!(res.output.contains("target"), "{}", res.output);
+
+    // Invalid search syntax / flags surface stderr instead of claiming zero matches.
+    let bad_glob = registry
+        .call(
+            "ast",
+            &json!({"action": "search", "pattern": "fn target()", "lang": "rs", "glob": "[invalid"}),
+            &ctx,
+            &egress,
+        )
+        .expect_err("invalid glob must error with stderr");
+    assert!(
+        bad_glob.to_string().to_lowercase().contains("glob")
+            || bad_glob.to_string().contains("invalid"),
+        "expected stderr detail, got: {bad_glob}"
+    );
+    let bad_lang = registry
+        .call(
+            "ast",
+            &json!({"action": "search", "pattern": "fn target()", "lang": "notalang"}),
+            &ctx,
+            &egress,
+        )
+        .expect_err("invalid lang must error with stderr");
+    assert!(
+        bad_lang.to_string().contains("notalang") || bad_lang.to_string().contains("invalid"),
+        "expected stderr detail, got: {bad_lang}"
+    );
+
+    // Managed WorkspaceAccess: secret/hidden.rs is unreadable; readonly/ro.rs is read-only.
+    let mut settings = ProjectSettings::default();
+    settings.sandbox.workspace = WorkspaceMode::Managed;
+    settings.sandbox.workspace_rules = WorkspaceRules {
+        read: vec![
+            "allowed/**".into(),
+            "readonly/**".into(),
+            "foo..bar.rs".into(),
+        ],
+        write: vec!["allowed/**".into(), "foo..bar.rs".into()],
+        agents: [("worker".into(), AgentWorkspaceRules::default())]
+            .into_iter()
+            .collect(),
+    };
+    fixture
+        .controller
+        .board
+        .set_project_settings(&fixture.project, &settings)
+        .unwrap();
+
+    // Direct search on denied file is rejected; workspace-wide search omits it.
+    let denied_read = registry
+        .call(
+            "ast",
+            &json!({"action": "search", "pattern": "fn target() -> i32 { $$$B }", "lang": "rs", "paths": ["secret/hidden.rs"]}),
+            &ctx,
+            &egress,
+        )
+        .expect_err("denied path must be rejected");
+    assert!(
+        denied_read
+            .to_string()
+            .contains("denied by the workspace policy"),
+        "{denied_read}"
+    );
+    let broad = registry
+        .call(
+            "ast",
+            &json!({"action": "search", "pattern": "fn target() -> i32 { $$$B }", "lang": "rs"}),
+            &ctx,
+            &egress,
+        )
+        .unwrap();
+    assert!(broad.output.contains("ok.rs"), "{}", broad.output);
+    assert!(!broad.output.contains("hidden.rs"), "{}", broad.output);
+
+    // Direct rewrite apply on read-only file is rejected; file remains untouched.
+    let denied_write = registry
+        .call(
+            "ast",
+            &json!({"action": "rewrite", "pattern": "fn target() -> i32 { 7 }", "rewrite": "fn changed() -> i32 { 7 }", "lang": "rs", "paths": ["readonly/ro.rs"], "apply": true}),
+            &ctx,
+            &egress,
+        )
+        .expect_err("read-only path must not be writable");
+    assert!(
+        denied_write
+            .to_string()
+            .contains("denied by the workspace policy"),
+        "{denied_write}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("readonly/ro.rs")).unwrap(),
+        "fn target() -> i32 { 7 }\n"
+    );
+
+    // Preview then modify file -> apply must refuse (with and without preview_token).
+    let preview = registry
+        .call(
+            "ast",
+            &json!({"action": "rewrite", "pattern": "fn target() -> i32 { 1 }", "rewrite": "fn renamed() -> i32 { 1 }", "lang": "rs", "paths": ["allowed/ok.rs"]}),
+            &ctx,
+            &egress,
+        )
+        .unwrap();
+    let token = preview
+        .output
+        .lines()
+        .find_map(|line| line.strip_prefix("preview_token: "))
+        .map(str::trim)
+        .expect("preview output must contain preview_token")
+        .to_string();
+    std::fs::write(
+        fixture.root.join("allowed/ok.rs"),
+        "fn target() -> i32 { 1 } // concurrent edit\n",
+    )
+    .unwrap();
+    let stale_with_token = registry
+        .call(
+            "ast",
+            &json!({"action": "rewrite", "pattern": "fn target() -> i32 { 1 }", "rewrite": "fn renamed() -> i32 { 1 }", "lang": "rs", "paths": ["allowed/ok.rs"], "apply": true, "preview_token": token}),
+            &ctx,
+            &egress,
+        )
+        .expect_err("stale apply with preview_token must be refused");
+    assert!(
+        stale_with_token.to_string().contains("preview")
+            || stale_with_token.to_string().contains("changed"),
+        "{stale_with_token}"
+    );
+    let stale_without_token = registry
+        .call(
+            "ast",
+            &json!({"action": "rewrite", "pattern": "fn target() -> i32 { 1 }", "rewrite": "fn renamed() -> i32 { 1 }", "lang": "rs", "paths": ["allowed/ok.rs"], "apply": true}),
+            &ctx,
+            &egress,
+        )
+        .expect_err("stale apply without preview_token must be refused");
+    assert!(
+        stale_without_token.to_string().contains("preview")
+            || stale_without_token.to_string().contains("changed"),
+        "{stale_without_token}"
+    );
+    assert!(std::fs::read_to_string(fixture.root.join("allowed/ok.rs"))
+        .unwrap()
+        .contains("fn target()"));
+
+    // Fresh preview + apply succeeds and writes through workspace attribution.
+    let fresh = registry
+        .call(
+            "ast",
+            &json!({"action": "rewrite", "pattern": "fn target() -> i32 { 1 }", "rewrite": "fn renamed() -> i32 { 1 }", "lang": "rs", "paths": ["allowed/ok.rs"]}),
+            &ctx,
+            &egress,
+        )
+        .unwrap();
+    let fresh_token = fresh
+        .output
+        .lines()
+        .find_map(|line| line.strip_prefix("preview_token: "))
+        .map(str::trim)
+        .unwrap()
+        .to_string();
+    let applied = registry
+        .call(
+            "ast",
+            &json!({"action": "rewrite", "pattern": "fn target() -> i32 { 1 }", "rewrite": "fn renamed() -> i32 { 1 }", "lang": "rs", "paths": ["allowed/ok.rs"], "apply": true, "preview_token": fresh_token}),
+            &ctx,
+            &egress,
+        )
+        .unwrap();
+    assert!(
+        applied.output.contains("rewrite applied"),
+        "{}",
+        applied.output
+    );
+    assert!(std::fs::read_to_string(fixture.root.join("allowed/ok.rs"))
+        .unwrap()
+        .contains("fn renamed()"));
+
+    // Cap apply: true output at 32_000 bytes (plus truncation marker).
+    std::fs::create_dir_all(fixture.root.join("allowed/big")).unwrap();
+    for file_idx in 0..20 {
+        let mut content = String::new();
+        for i in 0..30 {
+            content.push_str(&format!("fn f_{file_idx:02}_{i:02}() -> i32 {{ {i} }}\n"));
+        }
+        std::fs::write(
+            fixture.root.join(format!("allowed/big/f_{file_idx:02}.rs")),
+            &content,
+        )
+        .unwrap();
+    }
+    let big_preview = registry
+        .call(
+            "ast",
+            &json!({"action": "rewrite", "pattern": "fn $N() -> i32 { $V }", "rewrite": "fn rewritten_$N() -> i32 { $V }", "lang": "rs", "paths": ["allowed/big"]}),
+            &ctx,
+            &egress,
+        )
+        .unwrap();
+    let big_token = big_preview
+        .output
+        .lines()
+        .find_map(|line| line.strip_prefix("preview_token: "))
+        .map(str::trim)
+        .unwrap()
+        .to_string();
+    let big_applied = registry
+        .call(
+            "ast",
+            &json!({"action": "rewrite", "pattern": "fn $N() -> i32 { $V }", "rewrite": "fn rewritten_$N() -> i32 { $V }", "lang": "rs", "paths": ["allowed/big"], "apply": true, "preview_token": big_token}),
+            &ctx,
+            &egress,
+        )
+        .unwrap();
+    // Formatter notices are appended after call_ast returns; the ast output
+    // itself before any formatter notice must stay within 32_000 bytes.
+    let ast_body = big_applied
+        .output
+        .split("\n[truncated at 32000 bytes]")
+        .next()
+        .unwrap_or(&big_applied.output);
+    let tail: String = big_applied
+        .output
+        .chars()
+        .rev()
+        .take(200)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    assert!(
+        big_applied.output.contains("[truncated at 32000 bytes]") && ast_body.len() <= 32_000,
+        "expected capped apply output, got len={} body_len={} tail={tail:?}",
+        big_applied.output.len(),
+        ast_body.len()
+    );
+    let after_marker = big_applied
+        .output
+        .split_once("[truncated at 32000 bytes]")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    assert!(
+        after_marker.trim().is_empty()
+            || after_marker.contains("formatted")
+            || after_marker.contains("rustfmt"),
+        "unexpected trailing bytes after truncation marker: len={} tail={tail:?}",
+        after_marker.len()
+    );
+
+    std::fs::remove_dir_all(&outside_dir).ok();
+    std::fs::remove_dir_all(&fixture.root).ok();
+}

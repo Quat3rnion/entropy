@@ -623,7 +623,9 @@ impl Builtin {
             | Self::Diagnostics
             | Self::GitStatus
             | Self::GitDiff
-            | Self::Mcp => true,
+            | Self::Mcp
+            | Self::ProviderImageGenerate
+            | Self::ProviderImageEdit => true,
             Self::Terminal => matches!(args["action"].as_str(), Some("reset" | "close")),
             Self::SkillManage => matches!(
                 args["action"].as_str(),
@@ -2206,7 +2208,7 @@ impl Builtin {
             Self::SkillView => call_skill_view(args, ctx),
             Self::Schedule => call_schedule(args, ctx, run.map(|run| run.interaction.controller)),
             Self::Mcp => call_mcp(args, ctx, sandbox),
-            Self::Ast => call_ast(args, ctx, sandbox, checkpoint),
+            Self::Ast => call_ast(args, ctx, sandbox, checkpoint, access.as_ref()),
             Self::WebSearch => call_web_search(args, ctx, run.and_then(|run| run.cancellation)),
             Self::PluginSettings => call_plugin_settings(args, ctx),
             Self::ProviderModelsList => call_provider_models_list(args, ctx),
@@ -2215,24 +2217,24 @@ impl Builtin {
                 ctx,
                 crate::provider_capabilities::Capability::Search,
                 run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
-                sandbox.settings.sandbox.workspace,
                 access.as_ref(),
+                run.is_some_and(|r| r.plan_read_only),
             ),
             Self::ProviderImageGenerate => call_provider_capability(
                 args,
                 ctx,
                 crate::provider_capabilities::Capability::ImageGenerate,
                 run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
-                sandbox.settings.sandbox.workspace,
                 access.as_ref(),
+                run.is_some_and(|r| r.plan_read_only),
             ),
             Self::ProviderImageEdit => call_provider_capability(
                 args,
                 ctx,
                 crate::provider_capabilities::Capability::ImageEdit,
                 run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
-                sandbox.settings.sandbox.workspace,
                 access.as_ref(),
+                run.is_some_and(|r| r.plan_read_only),
             ),
             Self::AgentsList => crate::state_tools::agents_list(state_controller(run)?, args, ctx),
             Self::AgentShow => crate::state_tools::agent_show(state_controller(run)?, args, ctx),
@@ -3014,13 +3016,16 @@ impl ToolRegistry {
                         .or(attachment_session)
                         .unwrap_or(&ctx.card_id),
                 });
-            let shell = matches!(builtin, Builtin::Shell | Builtin::ResourceRun);
-            let deltas_before = (shell && formatter.is_some())
+            let records_own_deltas = matches!(
+                builtin,
+                Builtin::Shell | Builtin::ResourceRun | Builtin::Ast
+            );
+            let deltas_before = (records_own_deltas && formatter.is_some())
                 .then(|| ctx.workspace.deltas_for(&ctx.card_id).len());
             let snapshot = formatter
                 .as_ref()
                 .filter(|_| {
-                    !shell
+                    !records_own_deltas
                         && builtin != Builtin::Edit
                         && builtin != Builtin::SkillManage
                         && builtin.may_write_workspace(args)

@@ -471,14 +471,15 @@ impl Profile {
                     .as_array()
                     .is_some_and(|grants| grants.iter().any(|id| id == &self.id));
         }
-        !self.specialist()
-            || (self.config.skill_ids.contains(&record.id)
-                && record.trusted
-                && record.status == crate::extension_catalog::ExtensionStatus::Enabled
-                && match &record.scope {
-                    crate::extension_catalog::ExtensionScope::User => true,
-                    crate::extension_catalog::ExtensionScope::Project(id) => id == &self.project_id,
-                })
+        let in_scope = match &record.scope {
+            crate::extension_catalog::ExtensionScope::User => true,
+            crate::extension_catalog::ExtensionScope::Project(id) => id == &self.project_id,
+        };
+        in_scope
+            && (!self.specialist()
+                || (self.config.skill_ids.contains(&record.id)
+                    && record.trusted
+                    && record.status == crate::extension_catalog::ExtensionStatus::Enabled))
     }
 }
 

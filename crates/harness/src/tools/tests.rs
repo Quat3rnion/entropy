@@ -183,3 +183,54 @@ fn a_panic_in_one_tool_call_is_a_tool_error_and_stays_unrecorded() {
         .unwrap();
     assert_eq!(statuses, ["pending"]);
 }
+
+#[test]
+fn provider_image_tools_report_may_write_workspace() {
+    let registry = ToolRegistry::builtins();
+    assert!(registry.may_write_workspace("provider_image_generate", &json!({})));
+    assert!(registry.may_write_workspace("provider_image_edit", &json!({})));
+}
+
+#[test]
+fn store_image_and_render_enforces_plan_read_only_write_access_and_symlinks() {
+    use base64::Engine;
+    let repo = crate::fixture::DisposableRepo::new("image-write-guard");
+    let ctx = scratch_context(&repo);
+    let payload = json!({
+        "mime": "image/png",
+        "data_base64": base64::engine::general_purpose::STANDARD.encode([0x89u8, b'P', b'N', b'G']),
+    });
+
+    let err = web::store_image_and_render(&payload, &ctx, "test", None, true).unwrap_err();
+    assert!(matches!(err, ToolError::EgressDenied(_)), "{err:?}");
+
+    let mut deny_settings = crate::sandbox::ProjectSettings::default();
+    deny_settings.sandbox.workspace = crate::sandbox::WorkspaceMode::Managed;
+    deny_settings.sandbox.workspace_rules.write = vec!["src/**".into()];
+    let deny_access = crate::sandbox::workspace_access(&deny_settings, None)
+        .unwrap()
+        .unwrap();
+    let err =
+        web::store_image_and_render(&payload, &ctx, "test", Some(&deny_access), false).unwrap_err();
+    assert!(matches!(err, ToolError::Workspace(_)), "{err:?}");
+    assert!(!repo.root.join(".entropy-images").exists());
+
+    let outside = crate::fixture::DisposableRepo::new("image-write-outside");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside.root, repo.root.join(".entropy-images")).unwrap();
+        let err = web::store_image_and_render(&payload, &ctx, "test", None, false).unwrap_err();
+        assert!(matches!(err, ToolError::BadArguments(_)), "{err:?}");
+        std::fs::remove_file(repo.root.join(".entropy-images")).unwrap();
+    }
+
+    let mut allow_settings = crate::sandbox::ProjectSettings::default();
+    allow_settings.sandbox.workspace = crate::sandbox::WorkspaceMode::Managed;
+    allow_settings.sandbox.workspace_rules.write = vec![".entropy-images/**".into()];
+    let allow_access = crate::sandbox::workspace_access(&allow_settings, None)
+        .unwrap()
+        .unwrap();
+    let out =
+        web::store_image_and_render(&payload, &ctx, "test", Some(&allow_access), false).unwrap();
+    assert!(out.contains(".entropy-images/gen-"), "{out}");
+}

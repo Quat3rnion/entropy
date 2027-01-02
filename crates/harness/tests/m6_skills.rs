@@ -117,3 +117,144 @@ fn later_cards_load_automatic_and_requested_revisions() {
     );
     println!("skills: later card consumed revision 1, then 2; disable survived restart; rollback restored 1 and its origin");
 }
+
+#[test]
+fn skills_list_and_skill_view_isolate_other_projects() {
+    use harness::extension_catalog::{ExtensionKind, ExtensionManager, ExtensionScope};
+    use harness::profiles::{Profile, ProfileConfig, GENERAL};
+    use harness::tools::{NetworkPolicy, ToolContext, ToolEgress, ToolRegistry, ToolServices};
+    use harness::workspace::Workspace;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    let manager = Arc::new(ExtensionManager::open_in_memory().unwrap());
+    let skill_doc =
+        "---\nname: secret-b\ndescription: Project B procedure\n---\n# Secret\nProject B only.\n";
+    let own_doc =
+        "---\nname: own-a\ndescription: Project A procedure\n---\n# Own\nProject A only.\n";
+    let user_doc =
+        "---\nname: shared-user\ndescription: User procedure\n---\n# Shared\nUser scope.\n";
+    let rec_b = manager
+        .add_catalog(
+            ExtensionKind::Skill,
+            "secret-b",
+            "operator",
+            ExtensionScope::Project("project-b".into()),
+            json!({"instructions": skill_doc, "files": {}}),
+        )
+        .unwrap();
+    manager.install(&rec_b.id, true, "reviewed").unwrap();
+    manager.set_enabled(&rec_b.id, true).unwrap();
+    let rec_a = manager
+        .add_catalog(
+            ExtensionKind::Skill,
+            "own-a",
+            "operator",
+            ExtensionScope::Project("project-a".into()),
+            json!({"instructions": own_doc, "files": {}}),
+        )
+        .unwrap();
+    manager.install(&rec_a.id, true, "reviewed").unwrap();
+    manager.set_enabled(&rec_a.id, true).unwrap();
+    let rec_u = manager
+        .add_catalog(
+            ExtensionKind::Skill,
+            "shared-user",
+            "operator",
+            ExtensionScope::User,
+            json!({"instructions": user_doc, "files": {}}),
+        )
+        .unwrap();
+    manager.install(&rec_u.id, true, "reviewed").unwrap();
+    manager.set_enabled(&rec_u.id, true).unwrap();
+
+    let root = scratch_root().join(format!("m6-skills-iso-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let general_a = Arc::new(Profile {
+        id: GENERAL.into(),
+        project_id: "project-a".into(),
+        archived: false,
+        config: ProfileConfig::default(),
+    });
+    let registry = ToolRegistry::builtins();
+    let egress = ToolEgress {
+        policy: NetworkPolicy::Offline,
+    };
+
+    for profile in [Some(general_a), None] {
+        let ctx = ToolContext {
+            root: root.clone(),
+            workspace: Arc::new(Workspace::new(root.clone())),
+            card_id: "card-a".into(),
+            owner: "agent".into(),
+            services: ToolServices {
+                extensions: Some(manager.clone()),
+                project: Some("project-a".into()),
+                profile,
+                ..ToolServices::default()
+            },
+            board: None,
+            journal: None,
+        };
+        let listed: Value = serde_json::from_str(
+            &registry
+                .call("skills_list", &json!({}), &ctx, &egress)
+                .unwrap()
+                .output,
+        )
+        .unwrap();
+        let names: Vec<&str> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&"secret-b"),
+            "project B skill leaked into project A skills_list: {names:?}"
+        );
+        assert!(names.contains(&"own-a"), "{names:?}");
+        assert!(names.contains(&"shared-user"), "{names:?}");
+
+        assert!(
+            registry
+                .call(
+                    "skill_view",
+                    &json!({"name": "secret-b", "scope": "project-b"}),
+                    &ctx,
+                    &egress,
+                )
+                .is_err(),
+            "skill_view must reject project-b scope from project-a"
+        );
+        assert!(
+            registry
+                .call(
+                    "skill_view",
+                    &json!({"name": "shared-user", "scope": "global"}),
+                    &ctx,
+                    &egress,
+                )
+                .is_err(),
+            "skill_view must reject scope outside project/user"
+        );
+        assert!(registry
+            .call(
+                "skill_view",
+                &json!({"name": "own-a", "scope": "project"}),
+                &ctx,
+                &egress,
+            )
+            .is_ok());
+        assert!(registry
+            .call(
+                "skill_view",
+                &json!({"name": "shared-user", "scope": "user"}),
+                &ctx,
+                &egress,
+            )
+            .is_ok());
+    }
+
+    std::fs::remove_dir_all(&root).ok();
+}

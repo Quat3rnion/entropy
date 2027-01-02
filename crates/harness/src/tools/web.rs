@@ -163,8 +163,8 @@ pub(super) fn call_provider_capability(
     ctx: &ToolContext,
     capability: crate::provider_capabilities::Capability,
     meter: crate::provider_capabilities::Meter<'_>,
-    workspace: crate::sandbox::WorkspaceMode,
     access: Option<&crate::sandbox::WorkspaceAccess>,
+    plan_read_only: bool,
 ) -> Result<ToolResult, ToolError> {
     let Some(store) = ctx.services.providers else {
         return Err(ToolError::Workspace(
@@ -181,23 +181,30 @@ pub(super) fn call_provider_capability(
             crate::provider_capabilities::render_search_result(&result)
         }
         crate::provider_capabilities::Capability::ImageGenerate => {
+            if plan_read_only {
+                return Err(ToolError::EgressDenied(
+                    "plan mode: read only (provider_image_generate)".into(),
+                ));
+            }
+            check_image_dir_write_access(access)?;
             let prompt = string_arg(args, "prompt")?;
             let result = crate::provider_capabilities::provider_image_generate_in(
                 store, preferred, prompt, meter,
             )?;
-            store_image_and_render(&result, ctx, prompt)?
+            store_image_and_render(&result, ctx, prompt, access, plan_read_only)?
         }
         crate::provider_capabilities::Capability::ImageEdit => {
+            if plan_read_only {
+                return Err(ToolError::EgressDenied(
+                    "plan mode: read only (provider_image_edit)".into(),
+                ));
+            }
             let prompt = string_arg(args, "prompt")?;
             let image_path = string_arg(args, "image_path")?;
-            // A workspace policy confines every file tool to the selected
-            // root; the legacy path keeps its lenient join. A Managed
-            // allowlist narrows the root further.
-            let source = if workspace.requires_enforcement() {
-                workspace_path(&ctx.root, &image_path, access, false)?
-            } else {
-                ctx.root.join(image_path.trim_start_matches('/'))
-            };
+            // Every workspace mode confines image reads to the selected root;
+            // a Managed allowlist narrows the root further.
+            let source = workspace_path(&ctx.root, &image_path, access, false)?;
+            check_image_dir_write_access(access)?;
             let data = std::fs::read(&source)
                 .map_err(|e| ToolError::Workspace(format!("read {image_path}: {e}")))?;
             use base64::Engine;
@@ -214,7 +221,7 @@ pub(super) fn call_provider_capability(
                 &base64::engine::general_purpose::STANDARD.encode(&data),
                 meter,
             )?;
-            store_image_and_render(&result, ctx, prompt)?
+            store_image_and_render(&result, ctx, prompt, access, plan_read_only)?
         }
     };
     Ok(ToolResult {
@@ -224,13 +231,36 @@ pub(super) fn call_provider_capability(
     })
 }
 
+fn check_image_dir_write_access(
+    access: Option<&crate::sandbox::WorkspaceAccess>,
+) -> Result<(), ToolError> {
+    if let Some(access) = access {
+        let allowed = [".png", ".jpg", ".webp", ".gif"]
+            .iter()
+            .any(|ext| access.can_write(&format!(".entropy-images/gen-000000000000{ext}")));
+        if !allowed {
+            return Err(ToolError::Workspace(
+                "path '.entropy-images/' is denied by the workspace policy".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Store a generated image under the workspace's .entropy-images directory and
 /// return a bounded render naming the stored path.
 pub(super) fn store_image_and_render(
     result: &Value,
     ctx: &ToolContext,
     prompt: &str,
+    access: Option<&crate::sandbox::WorkspaceAccess>,
+    plan_read_only: bool,
 ) -> Result<String, ToolError> {
+    if plan_read_only {
+        return Err(ToolError::EgressDenied(
+            "plan mode: read only (workspace image write)".into(),
+        ));
+    }
     let data = result["data_base64"].as_str().unwrap_or("");
     let mime = result["mime"].as_str().unwrap_or("image/png");
     use base64::Engine;
@@ -256,11 +286,38 @@ pub(super) fn store_image_and_render(
         &crate::types::revision_of(&bytes)[..12],
         extension
     );
-    let dir = ctx.root.join(".entropy-images");
-    std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::write(dir.join(&name), &bytes))
-        .map_err(|e| ToolError::Io(format!("store workspace image: {e}")))?;
     let reference = format!(".entropy-images/{name}");
+    if let Some(access) = access {
+        if !access.can_write(&reference) {
+            return Err(ToolError::Workspace(format!(
+                "path '{reference}' is denied by the workspace policy"
+            )));
+        }
+    }
+    let root = ctx
+        .root
+        .canonicalize()
+        .map_err(|e| ToolError::Io(format!("store workspace image: {e}")))?;
+    let dir = root.join(".entropy-images");
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(ToolError::BadArguments("path escapes the workspace".into()));
+        }
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| ToolError::Io(format!("store workspace image: {e}")))?;
+    let dir_canonical = dir
+        .canonicalize()
+        .map_err(|e| ToolError::Io(format!("store workspace image: {e}")))?;
+    if dir_canonical != root.join(".entropy-images") {
+        return Err(ToolError::BadArguments("path escapes the workspace".into()));
+    }
+    let target = dir_canonical.join(&name);
+    if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(ToolError::BadArguments("path escapes the workspace".into()));
+    }
+    std::fs::write(&target, &bytes)
+        .map_err(|e| ToolError::Io(format!("store workspace image: {e}")))?;
     let mut output = crate::provider_capabilities::render_image_result(result, Some(&reference));
     if let Some((store, session)) = &ctx.services.attachment_scope {
         let record = store

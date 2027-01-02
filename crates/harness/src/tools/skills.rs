@@ -4,15 +4,24 @@ pub(super) fn skill_scope(
     ctx: &ToolContext,
     requested: Option<&str>,
 ) -> Result<ExtensionScope, ToolError> {
-    match requested.unwrap_or("project") {
-        "user" | "global" => Ok(ExtensionScope::User),
-        "project" => ctx
+    match requested {
+        Some("user") => Ok(ExtensionScope::User),
+        None | Some("project") => ctx
             .services
             .project
             .as_ref()
             .map(|id| ExtensionScope::Project(id.clone()))
             .ok_or_else(|| ToolError::Workspace("no project scope".to_string())),
-        other => Ok(ExtensionScope::Project(other.to_string())),
+        Some(other) => Err(ToolError::BadArguments(format!(
+            "invalid skill scope '{other}' (expected 'project' or 'user')"
+        ))),
+    }
+}
+
+fn scope_visible(scope: &ExtensionScope, project: Option<&str>) -> bool {
+    match scope {
+        ExtensionScope::User => true,
+        ExtensionScope::Project(id) => project == Some(id.as_str()),
     }
 }
 
@@ -192,8 +201,18 @@ pub(super) fn call_skills_list(ctx: &ToolContext) -> Result<ToolResult, ToolErro
     let summary: Vec<Value> = records
         .into_iter()
         .filter(|record| match ctx.services.profile.as_deref() {
-            Some(profile) => profile.can_use_skill(record),
-            None => !crate::skills_hub::is_managed(record),
+            Some(profile) => {
+                profile.can_use_skill(record)
+                    && ctx
+                        .services
+                        .project
+                        .as_deref()
+                        .is_none_or(|project| scope_visible(&record.scope, Some(project)))
+            }
+            None => {
+                !crate::skills_hub::is_managed(record)
+                    && scope_visible(&record.scope, ctx.services.project.as_deref())
+            }
         })
         .map(|record| {
             json!({
@@ -229,7 +248,18 @@ pub(super) fn call_skill_view(args: &Value, ctx: &ToolContext) -> Result<ToolRes
                 ToolError::Denied("That skill is not granted to the active profile.".into())
             })?
     } else {
-        find_skill(manager, name, &scope)?
+        let record = find_skill(manager, name, &scope)?;
+        if ctx
+            .services
+            .profile
+            .as_deref()
+            .is_some_and(|profile| !profile.can_use_skill(&record))
+        {
+            return Err(ToolError::Denied(
+                "That skill is not granted to the active profile.".into(),
+            ));
+        }
+        record
     };
     if crate::skills_hub::is_managed(&record)
         && ctx
