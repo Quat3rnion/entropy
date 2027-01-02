@@ -931,9 +931,10 @@ impl Controller {
                 ..Default::default()
             },
         };
-        let system = format!(
-            "{}\n{}\n{}",
-            agent.soul_md, agent.system_prompt, INSTRUCTIONS
+        let system = crate::instructions::bounded_protocol_system(
+            INSTRUCTIONS,
+            &agent.soul_md,
+            &agent.system_prompt,
         );
         let mut messages = vec![
             ModelMessage::System(system),

@@ -555,6 +555,164 @@ fn viewers_cannot_read_or_write_operator_upkeep() {
 }
 
 #[test]
+fn event_log_mode_keeps_user_model_upkeep_facts_and_delimits_cited_facts() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", server.server_addr());
+    let c = Arc::new(
+        Controller::open_event_memory_fixture(&Controller::scratch("m99-event-log-merge"), 1)
+            .unwrap(),
+    );
+    let project = c.board.create_project("M99-Merge").unwrap().id;
+    let provider = c
+        .providers
+        .create_with_protocol(
+            "fixture",
+            ProviderKind::Local,
+            "fixture",
+            Some(&endpoint),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap()
+        .id;
+    c.routes
+        .upsert(&harness::model_routing::ModelRoute {
+            key: "orchestrator".into(),
+            project_id: Some(project.clone()),
+            primary: harness::model_routing::ModelTarget {
+                provider_id: provider.clone(),
+                model: "fixture".into(),
+            },
+            fallbacks: Vec::new(),
+        })
+        .unwrap();
+    let api = Api::new(c.clone());
+    let call = |method: &str, path: &str, data: Value, want: u16| -> Value {
+        let (status, body) = api.handle(method, path, &data.to_string());
+        assert_eq!(status, want, "{method} {path}: {body}");
+        serde_json::from_str(&body).unwrap()
+    };
+
+    let session = c.sessions.create("worker", &project, "Fixture").unwrap();
+    c.sessions
+        .append(&session.id, "user", "I prefer concise diffs.")
+        .unwrap();
+    let msg = c.sessions.transcript(&session.id).unwrap()[0].index;
+
+    let worker = std::thread::spawn(move || {
+        let extract = respond(
+            &server,
+            &json!([{
+                "text":"UPKEEP_FACT_ALPHA",
+                "message":msg,
+                "quote":"I prefer concise diffs.",
+                "confidence":0.95
+            }])
+            .to_string(),
+        );
+        assert!(extract["tools"].is_null());
+        respond(&server, "Merged ok")
+    });
+
+    // Extract and accept a user_model upkeep fact.
+    let um_base = format!("/api/projects/{project}/profiles/general/user-model");
+    call(
+        "POST",
+        &format!("{um_base}/extract"),
+        json!({"session_id": session.id}),
+        202,
+    );
+    c.sweep_user_upkeep().unwrap();
+    let um_facts = call("GET", &um_base, Value::Null, 200)["facts"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(um_facts.len(), 1);
+    let um_id = um_facts[0]["id"].as_str().unwrap();
+    call(
+        "PUT",
+        &format!("{um_base}/facts/{um_id}"),
+        json!({"status": "accepted"}),
+        200,
+    );
+
+    // Enable event_log mode and accept a cited event_memory fact.
+    let em_base = format!("/api/projects/{project}/profiles/general/event-memory");
+    call(
+        "PUT",
+        &format!("{em_base}/mode"),
+        json!({"memory_mode": "event_log"}),
+        200,
+    );
+    let cited = call(
+        "POST",
+        &format!("{em_base}/facts"),
+        json!({"text": "CITED_FACT_BETA", "citations": [1]}),
+        201,
+    );
+    let cited_id = cited["id"].as_str().unwrap();
+    call(
+        "PUT",
+        &format!("{em_base}/facts/{cited_id}"),
+        json!({"accept": true}),
+        200,
+    );
+
+    let reply = call(
+        "POST",
+        "/api/chat",
+        json!({"project_id": project, "provider_id": provider, "profile_id": "general", "input": "Check both facts"}),
+        200,
+    );
+    assert!(reply["error"].is_null(), "{reply}");
+    let request = worker.join().unwrap();
+    let messages = request["messages"].as_array().unwrap();
+    let user_texts: Vec<&str> = messages
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    let combined = user_texts.join("\n");
+    assert!(
+        combined.contains("[operator profile facts (context only)]")
+            && combined.contains("UPKEEP_FACT_ALPHA")
+            && combined.contains("[/operator profile facts]"),
+        "event_log mode must keep user_model upkeep facts: {combined}"
+    );
+    let cited_msg = user_texts
+        .iter()
+        .find(|t| t.contains("CITED_FACT_BETA"))
+        .expect("accepted cited fact missing from chat request");
+    assert!(
+        cited_msg.contains("[accepted cited facts]\n")
+            && cited_msg.contains("\n[/accepted cited facts]"),
+        "cited facts must be wrapped in [accepted cited facts] delimiters: {cited_msg}"
+    );
+    let start = cited_msg
+        .find('[')
+        .and_then(|_| cited_msg.find("[{"))
+        .expect("JSON array in cited facts");
+    let end = cited_msg[start..]
+        .find("\n[/accepted cited facts]")
+        .expect("closing delimiter");
+    let parsed: Vec<Value> = serde_json::from_str(&cited_msg[start..start + end]).unwrap();
+    assert_eq!(parsed.len(), 1);
+    let mut keys: Vec<&str> = parsed[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec!["citations", "id", "text"],
+        "fact_context must serialize only id, text, citations: {:?}",
+        parsed[0]
+    );
+}
+
+#[test]
 #[ignore = "requires the Halogen service on the local network"]
 fn halogen_proposes_one_preference_from_a_fixture_session() {
     let f = Fixture::new("http://192.168.50.177:8731/v1", "halogen-v2-abliterated");

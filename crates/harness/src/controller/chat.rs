@@ -16,7 +16,8 @@ impl Controller {
         credential: crate::provider_config::AdmittedCredential,
         permit: Option<crate::concurrency::OwnedPermit>,
         remaining: Vec<ModelTarget>,
-        system: &str,
+        skills: &[String],
+        include_interactions: bool,
         context_blocks: &[crate::agent::ContextBlock],
         input: &str,
         attachments: &[ChatAttachment],
@@ -81,6 +82,58 @@ impl Controller {
         let run_context =
             run_context.with_wiring(RunWiring::chat(self, session_id, kind, &usage_session));
         let schemas = crate::subagents::schemas(self, &run_context, editor, true, true)?;
+        let visible_tools: BTreeSet<String> = schemas
+            .iter()
+            .filter_map(|schema| schema["name"].as_str().map(str::to_owned))
+            .collect();
+        let has_guide = !agent.system_prompt.contains(ENTROPY_GUIDE_MARK);
+        let guide = if has_guide {
+            entropy_guide(&visible_tools, project_settings.offline)
+        } else {
+            String::new()
+        };
+        let memory_tip = if has_guide {
+            ""
+        } else if profile.event_memory()
+            && visible_tools
+                .iter()
+                .any(|name| name.starts_with("event_memory_"))
+        {
+            "Use the event-log memory tools to retrieve earlier work."
+        } else if !profile.event_memory() && visible_tools.contains("memory") {
+            "Use the memory tool for durable preferences, corrections, and lessons."
+        } else {
+            ""
+        };
+        let skills_approval = if !has_guide
+            && (visible_tools.contains("skill_manage") || visible_tools.contains("skill_create"))
+        {
+            " Skills you create need operator approval."
+        } else {
+            ""
+        };
+        let skills_line = if skills.is_empty() {
+            String::new()
+        } else {
+            format!(" Skills available: {}.", skills.join(", "))
+        };
+        let interactions = if include_interactions {
+            format!("\n{}", chat_interactions(&visible_tools))
+        } else {
+            String::new()
+        };
+        let mut intro = String::from(
+            "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing.",
+        );
+        if !memory_tip.is_empty() {
+            intro.push(' ');
+            intro.push_str(memory_tip);
+        }
+        intro.push_str(skills_approval);
+        intro.push_str(&skills_line);
+        let system = format!(
+            "{intro}\n{guide}\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.{interactions}"
+        );
 
         let (sender, receiver) = std::sync::mpsc::channel::<chat_model::ChatEvent>();
         let adapter = crate::chat_tools::ProviderAdapter::new_admitted(
@@ -265,7 +318,7 @@ impl Controller {
                     history: Some(&earlier),
                     user_images: &images,
                     audit_goal: Some(input),
-                    system_extra: Some(system),
+                    system_extra: Some(&system),
                     context_blocks,
                     observer: Some(&observer),
                     editor,
@@ -906,33 +959,8 @@ impl Controller {
                         }
                     }
                     // The loop prefixes the orchestrator prompt and supplies
-                    // the tool schemas. Add chat-specific guidance rules.
-                    let memory_tip = if profile.event_memory() {
-                        "Use the event-log memory tools to retrieve earlier work."
-                    } else {
-                        "Use the memory tool for durable preferences, corrections and lessons;"
-                    };
-                    // Saved orchestrator definitions override the repo prompt,
-                    // so the controller adds the guide unless the agent's own
-                    // prompt already carries it.
-                    let guide = if agent.system_prompt.contains(ENTROPY_GUIDE_MARK) {
-                        ""
-                    } else {
-                        ENTROPY_GUIDE
-                    };
-                    let skills_line = if skills.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" Skills available: {}.", skills.join(", "))
-                    };
-                    let interactions = if native_input.is_some() {
-                        format!("\n{CHAT_INTERACTIONS}")
-                    } else {
-                        String::new()
-                    };
-                    let system = format!(
-                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. {memory_tip} skills you create need operator approval.{skills_line}\n{guide}\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.{interactions}"
-                    );
+                    // the tool schemas. chat_agent_turn adds the chat guide
+                    // filtered to the run's visible tools.
                     match self.providers.admit_model_credential(&provider, true) {
                         Ok(credential) => {
                             // Interactive chat fails fast when the provider is
@@ -994,7 +1022,8 @@ impl Controller {
                                 credential,
                                 permit,
                                 remaining,
-                                &system,
+                                &skills,
+                                native_input.is_some(),
                                 &context_blocks,
                                 input,
                                 attachments,

@@ -201,3 +201,109 @@ fn an_unclosed_quote_masks_one_line_only() {
     let out = TraceStore::redact("password: \"hunter2value\nsecondpart\" after");
     assert_eq!(out, "password: \"[redacted]\" after");
 }
+
+#[test]
+fn run_started_trace_uses_trace_id_and_panic_captures_static_str() {
+    use harness::agent::{
+        AgentError, AgentLoop, InferenceRoute, InferenceRouter, ModelAdapter, ModelMessage,
+        ModelResponse, ProjectPolicy, RunOptions,
+    };
+    use harness::fixture::DisposableRepo;
+    use harness::tools::{ToolContext, ToolRegistry, ToolServices};
+    use std::sync::Arc;
+
+    struct OkModel;
+    impl ModelAdapter for OkModel {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn infer(&self, _messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            Ok(ModelResponse::Text("ok".into()))
+        }
+    }
+
+    struct StaticPanicModel;
+    impl ModelAdapter for StaticPanicModel {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn infer(&self, _messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            panic!("static boom");
+        }
+    }
+
+    let repo = DisposableRepo::new("m9-traces-run-started");
+    let ctx = ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),
+        card_id: "card-trace".into(),
+        owner: "tester".into(),
+        services: ToolServices::default(),
+        board: None,
+        journal: None,
+    };
+
+    let store = TraceStore::open_in_memory().unwrap();
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(OkModel)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "hello",
+        ProjectPolicy::scripted(),
+        &ctx,
+        RunOptions {
+            traces: Some(&store),
+            session_id: Some("chat-session-different"),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    let sessions = store.list().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let trace = store.get(&sessions[0].id).unwrap().unwrap();
+    let started: Vec<_> = trace
+        .events
+        .iter()
+        .filter(|e| e.kind == "run.started")
+        .collect();
+    assert_eq!(
+        started.len(),
+        1,
+        "run.started must be stored under trace.id: {:?}",
+        trace.events
+    );
+    assert_eq!(started[0].session_id, trace.id);
+
+    let err = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(StaticPanicModel)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "boom",
+        ProjectPolicy::scripted(),
+        &ctx,
+        RunOptions {
+            traces: Some(&store),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        AgentError::Panicked("static boom".into()),
+        "catch_unwind must capture &'static str panic payloads"
+    );
+    let sessions = store.list().unwrap();
+    let panic_trace = sessions
+        .iter()
+        .find(|s| s.id != trace.id)
+        .expect("panic trace");
+    let panic_trace = store.get(&panic_trace.id).unwrap().unwrap();
+    let panicked = panic_trace
+        .events
+        .iter()
+        .find(|e| e.kind == "run.panicked")
+        .expect("run.panicked event");
+    assert_eq!(panicked.detail, "static boom");
+}

@@ -15,11 +15,9 @@ pub const GENERAL: &str = "general";
 pub(crate) const PROFILE_CONTEXT_MAX_BYTES: usize = 12_000;
 const MEMORY_OPEN: &str = "[recalled memory]\n";
 const MEMORY_CLOSE: &str = "\n[/recalled memory]";
-const SKILL_OPEN: &str = "[approved skill]\n";
-const SKILL_CLOSE: &str = "\n[/approved skill]";
 
 pub(crate) fn wrap_approved_skill(text: &str) -> String {
-    format!("{SKILL_OPEN}{}{SKILL_CLOSE}", text.trim_matches('\n'))
+    crate::instructions::wrap_context("approved skill", text)
 }
 
 pub fn general_id() -> String {
@@ -858,9 +856,9 @@ impl Controller {
             body.truncate(trim_to);
             body.push_str(TRUNCATED);
         }
-        Ok(format!(
-            "{MEMORY_OPEN}{}{MEMORY_CLOSE}",
-            body.trim_end_matches('\n')
+        Ok(crate::instructions::wrap_context(
+            "recalled memory",
+            body.trim_end_matches('\n'),
         ))
     }
 

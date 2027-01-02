@@ -113,6 +113,7 @@ struct CardRequest<'a> {
     system: &'a str,
     /// Strict schema applied when the project pins structured output to the
     /// resolved local provider.
+    schema_name: &'a str,
     schema: serde_json::Value,
     session_prefix: &'a str,
     /// Build the user message through the redaction closure and enforce the
@@ -204,7 +205,7 @@ fn card_model_reply<T>(
             })
             .is_some_and(|pins| pins.get(project) == Some(&provider.id))
     {
-        turn = turn.with_json_schema(request.schema);
+        turn = turn.with_json_schema(request.schema_name, request.schema);
     }
     let redact = |text: &str| {
         let mut text = TraceStore::redact(text);
@@ -339,6 +340,7 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
         &settings,
         CardRequest {
             system: SYSTEM,
+            schema_name: "triage_decision",
             schema: Decision::schema(),
             session_prefix: "auto-triage",
             data: &triage_data,
@@ -454,6 +456,7 @@ pub(crate) fn choose_specialist(
         &settings,
         CardRequest {
             system: SPECIALIST_SYSTEM,
+            schema_name: "specialist_selection",
             schema: Selection::schema(candidates.len()),
             session_prefix: "specialist-routing",
             data: &|card, redact| {

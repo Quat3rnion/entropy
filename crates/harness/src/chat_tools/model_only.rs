@@ -125,10 +125,10 @@ pub(crate) fn validate_model_only_target(
 }
 
 impl ModelOnlyTurn {
-    pub(crate) fn with_json_schema(mut self, schema: Value) -> Self {
+    pub(crate) fn with_json_schema(mut self, name: &str, schema: Value) -> Self {
         self.io.response_format = Some(json!({
             "type":"json_schema",
-            "json_schema":{"name":"triage_decision","strict":true,"schema":schema}
+            "json_schema":{"name":name,"strict":true,"schema":schema}
         }));
         self
     }

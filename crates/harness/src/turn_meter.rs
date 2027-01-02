@@ -42,6 +42,10 @@ impl Meter {
         self.cache_reset = true;
     }
 
+    pub(crate) fn key(&self) -> Option<(u64, bool)> {
+        (self.turn > 0).then_some((self.turn, self.cache_reset))
+    }
+
     pub(crate) fn footer(&self) -> Option<String> {
         if self.turn == 0 {
             return None;

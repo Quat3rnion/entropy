@@ -282,7 +282,10 @@ impl WorkingContext {
         let mut after = before;
         let mut drop_indices = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
-            if entry.role == CONTEXT && !matches!(entry.state, State::Dropped) {
+            if entry.role == CONTEXT
+                && !matches!(entry.state, State::Dropped)
+                && !self.guidance.contains(&entry.range.start)
+            {
                 after -= request_tokens(entry.active(raw));
                 drop_indices.push(index);
             }
