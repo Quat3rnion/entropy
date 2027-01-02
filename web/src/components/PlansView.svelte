@@ -96,6 +96,7 @@
   onMount(() => { if (takePlanListFocus('plans')) tick().then(() => listHeading?.focus()); });
 
   const plan = $derived((plans ?? []).find(p => p.id === selPlan) ?? null);
+  const populatedSections = $derived(plan ? [['Research references', plan.sections?.research_refs], ['Stats', plan.sections?.stats], ['Acceptance criteria', plan.sections?.acceptance_criteria]].filter(([, items]) => items?.length) : []);
   import {pageSummary} from '../lib/pageSummary.svelte.js';
   pageSummary('plans', () => ({plans: plans?.length, title: plan?.title, state: plan?.state, excerpt: plan?.markdown}));
   let originalMd = $state('');
@@ -112,9 +113,13 @@
   }
   const newDraft = {
     scope: 'view', label: 'new plan',
-    dirty: () => !!(nTitle || nPrompt || nCeiling === 0 || nCeiling),
-    discard: () => { nTitle = nPrompt = nCeiling = ''; }
+    dirty: () => showNew && !!(nTitle || nPrompt || nCeiling === 0 || nCeiling),
+    discard: () => { nTitle = nPrompt = nCeiling = ''; showNew = false; }
   };
+  function toggleNew() {
+    if (showNew) { if (!allowDiscard(newDraft)) return; newDraft.discard(); }
+    else showNew = true;
+  }
   onMount(() => registerDraft(reviewDraft));
   onMount(() => registerDraft(newDraft));
   const newProblem = $derived(createProblem(nTitle, nPrompt, nCeiling));
@@ -359,7 +364,7 @@
     <div class="grid-2 wide-r">
       <section class="panel" aria-labelledby="pl-h" data-plan-list>
         <header><h2 id="pl-h" tabindex="-1" bind:this={listHeading}>Agent-drafted plans {#if plans}<span class="count">{plans.length}</span>{/if}</h2>
-          <button class="btn small" onclick={() => (showNew = !showNew)} aria-expanded={showNew}>Draft a plan with agents</button></header>
+          <button class="btn small" onclick={toggleNew} aria-expanded={showNew}>Draft a plan with agents</button></header>
         <div class="body stack tight" style="border-bottom:1px solid var(--line-soft)" data-plan-kind>
           <p class="hint">Agents draft these plans from your prompt. To write a plan yourself, without an agent run, use Knowledge → Plans.</p>
           <button type="button" class="link small" style="align-self:flex-start" onclick={() => openPlanList('knowledge')}>Open handwritten plans in Knowledge</button>
@@ -375,7 +380,7 @@
             <label class="field"><span>Source prompt</span><textarea rows="4" required bind:value={nPrompt} disabled={creating}></textarea></label>
             <label class="field"><span>Cost ceiling in USD (optional, per draft run)</span><input type="number" min="0" step="any" bind:value={nCeiling} disabled={creating}></label>
              <div class="cluster"><button class="btn primary" aria-describedby={newProblem ? 'plan-create-requirement' : undefined} disabled={creating || !!createNeed || !!newProblem}>{creating ? 'Creating...' : 'Create and draft'}</button>
-              <button class="btn" type="button" disabled={creating} onclick={() => (showNew = false)}>Cancel</button></div>
+              <button class="btn" type="button" disabled={creating} onclick={toggleNew}>Cancel</button></div>
             <RoleNeed need={createNeed} what="creating a plan" />
           </form>
         {/if}
@@ -395,12 +400,12 @@
         </div>
       </section>
 
-      <div class="stack">
+      <div class="stack" data-plan-detail bind:this={planDetail}>
         {#if error}<p class="note bad" role="alert" data-plan-error>{error}</p>{/if}
         {#if !plan}
           <section class="panel"><div class="empty left"><p>Select a plan to read it and act on its review.</p></div></section>
         {:else}
-          <section class="panel" aria-labelledby="plan-title" data-plan-detail bind:this={planDetail}>
+          <section class="panel" aria-labelledby="plan-title">
             <header><h2 id="plan-title" tabindex="-1" bind:this={heading}>{plan.title}</h2>
               {#if showBack}<button class="btn small" onclick={() => { showBack = false; planNav.back(); }}>Back to plans</button>{/if}
               <span class="pill" data-plan={plan.state}>{stateLabel(plan.state)}</span></header>
@@ -463,13 +468,14 @@
                 {/if}
               {/if}
 
-              <h3>Plan sections</h3>
-              {#each [['Research references', plan.sections?.research_refs], ['Stats', plan.sections?.stats], ['Acceptance criteria', plan.sections?.acceptance_criteria]] as [label, items]}
-                <div><h4>{label}</h4>
-                  {#if items?.length}<ul>{#each items as item}<li class="wrap-any">{redactText(item)}</li>{/each}</ul>
-                  {:else}<p class="hint">None recorded.</p>{/if}
-                </div>
-              {/each}
+              {#if populatedSections.length}
+                <h3>Plan sections</h3>
+                {#each populatedSections as [label, items]}
+                  <div><h4>{label}</h4>
+                    <ul>{#each items as item}<li class="wrap-any">{redactText(item)}</li>{/each}</ul>
+                  </div>
+                {/each}
+              {/if}
 
               <h3>Steps</h3>
               {#if plan.steps?.length}
@@ -478,60 +484,6 @@
                     {#if step.deps?.length}<p class="sub">Depends on: {step.deps.join(', ')}</p>{/if}</li>
                 {/each}</ol>
               {:else}<p class="hint">No steps recorded.</p>{/if}
-
-              <h3 id="cg-h">Card graph</h3>
-              <p class="hint">One card per step and one dependency per step dependency. The preview reads the plan and writes nothing; generation writes the whole tree only after you confirm it, and every card lands as a draft.</p>
-
-              {#if plan.generation}
-                <div class="note info" data-plan-generated>
-                  <b>Generated.</b> {plan.generation.cards.length} cards from reviewed revision <code>{shortId(plan.generation.revision)}</code> on <time datetime={plan.generation.at} title={clock(plan.generation.at)}>{relTime(plan.generation.at)}</time>. Generating again changes nothing: the controller reuses the same card ids.
-                  {#if plan.generation.cards.length}
-                    <ul class="plain">{#each plan.generation.cards as id, index (id)}<li>
-                      <a class="link wrap-any" href="?project={enc(ui.project)}&amp;view=board&amp;card={enc(id)}&amp;tab=overview" onclick={event => followCard(event, id)}>{redactText(cardTitles.get(id) || `Generated card ${index + 1}`)}</a>
-                    </li>{/each}</ul>
-                  {:else}<p class="hint">The plan has no steps, so no card ids were recorded.</p>{/if}
-                  <button class="btn small" onclick={openBoard}>Open the board</button>
-                </div>
-              {/if}
-
-              {#if graphError}<p class="note bad" role="alert" data-cardgraph-error>The controller refused the preview: {graphError}</p>{/if}
-
-              {#if graphBusy}
-                <p class="note info" role="status" data-cardgraph-busy>Reading the proposed card graph...</p>
-              {:else if !plan.steps?.length}
-                <p class="hint" data-cardgraph-empty>This plan records no steps, so generating cards would write nothing.</p>
-              {:else if previewed}
-                {#if graphStale}
-                  <p class="note warn" role="status" data-cardgraph-stale>This preview was computed from revision <code>{shortId(graph.revision)}</code>, but the plan is now at <code>{shortId(plan.revision)}</code>. Generation carries the reviewed revision and the controller refuses a stale one; preview again first.</p>
-                {/if}
-                <div data-cardgraph>
-                  <GraphView cards={ghostCards} all={ghostCards} ghost />
-                </div>
-                {#if plan.generation}
-                  <p class="hint">These are the cards already on the board, computed from revision <code>{shortId(graph.revision)}</code>.</p>
-                {:else}
-                  <p class="hint">Computed from revision <code>{shortId(graph.revision)}</code>: exactly what generation writes. None of these cards exists yet.</p>
-                {/if}
-                {#if canGenerate(plan.state)}
-                  <div class="cluster">
-                    <button class="btn primary" disabled={planBusy || !!generateNeed} onclick={generateCards}>Confirm &amp; generate</button>
-                    {#if plan.generation}<span class="hint">The cards already exist: generating again is a no-op.</span>{/if}
-                    <RoleNeed need={generateNeed} what="generating the plan cards" />
-                  </div>
-                  <p class="hint">Generation writes the previewed tree in one step and records it on the plan. Moving a card from Draft to Ready stays an explicit operator move.</p>
-                {:else}
-                  <p class="hint">Card generation unlocks when the plan is approved.</p>
-                {/if}
-              {:else}
-                <div class="cluster">
-                  <button class="btn small" disabled={graphBusy} onclick={previewCards}>Preview card graph</button>
-                  {#if canGenerate(plan.state)}
-                    <span class="hint">Generation unlocks after a preview: it writes exactly what the preview shows.</span>
-                  {:else}
-                    <span class="hint">Card generation unlocks when the plan is approved.</span>
-                  {/if}
-                </div>
-              {/if}
             </div>
           </section>
 
@@ -567,6 +519,67 @@
                     <span class="sub">run card {shortId(run.card)} | session {shortId(run.session)}</span></li>
                 {/each}</ul>
               {:else}<p class="hint">No draft runs recorded.</p>{/if}
+            </div>
+          </section>
+
+          <section class="panel" aria-labelledby="cg-h" data-plan-cardgraph>
+            <header><h2 id="cg-h">Card graph</h2></header>
+            <div class="body">
+              <p class="hint">One card per step and one dependency per step dependency. The preview reads the plan and writes nothing; generation writes the whole tree only after you confirm it, and every card lands as a draft.</p>
+
+              {#if plan.generation}
+                <div class="note info" data-plan-generated>
+                  <b>Generated.</b> {plan.generation.cards.length} cards from reviewed revision <code>{shortId(plan.generation.revision)}</code> on <time datetime={plan.generation.at} title={clock(plan.generation.at)}>{relTime(plan.generation.at)}</time>. Generating again changes nothing: the controller reuses the same card ids.
+                  {#if plan.generation.cards.length}
+                    <ul class="plain">{#each plan.generation.cards as id, index (id)}<li>
+                      <a class="link wrap-any" href="?project={enc(ui.project)}&amp;view=board&amp;card={enc(id)}&amp;tab=overview" onclick={event => followCard(event, id)}>{redactText(cardTitles.get(id) || `Generated card ${index + 1}`)}</a>
+                    </li>{/each}</ul>
+                  {:else}<p class="hint">The plan has no steps, so no card ids were recorded.</p>{/if}
+                  <button class="btn small" onclick={openBoard}>Open the board</button>
+                </div>
+              {/if}
+
+              {#if graphError}<p class="note bad" role="alert" data-cardgraph-error>The controller refused the preview: {graphError}</p>{/if}
+
+              {#if graphBusy}
+                <p class="note info" role="status" data-cardgraph-busy>Reading the proposed card graph...</p>
+              {:else if !plan.steps?.length}
+                <p class="hint" data-cardgraph-empty>This plan records no steps, so generating cards would write nothing.</p>
+              {:else if previewed}
+                {#if graphStale}
+                  <div class="note warn stack tight" role="status" data-cardgraph-stale>
+                    <p>This preview was computed from revision <code>{shortId(graph.revision)}</code>, but the plan is now at <code>{shortId(plan.revision)}</code>. Generation carries the reviewed revision and the controller refuses a stale one; preview again first.</p>
+                    <div><button class="btn small primary" disabled={graphBusy} onclick={previewCards}>Refresh preview</button></div>
+                  </div>
+                {/if}
+                <div data-cardgraph>
+                  <GraphView cards={ghostCards} all={ghostCards} ghost />
+                </div>
+                {#if plan.generation}
+                  <p class="hint">These are the cards already on the board, computed from revision <code>{shortId(graph.revision)}</code>.</p>
+                {:else}
+                  <p class="hint">Computed from revision <code>{shortId(graph.revision)}</code>: exactly what generation writes. None of these cards exists yet.</p>
+                {/if}
+                {#if canGenerate(plan.state)}
+                  <div class="cluster">
+                    <button class="btn primary" disabled={planBusy || !!generateNeed} onclick={generateCards}>Confirm &amp; generate</button>
+                    {#if plan.generation}<span class="hint">The cards already exist: generating again is a no-op.</span>{/if}
+                    <RoleNeed need={generateNeed} what="generating the plan cards" />
+                  </div>
+                  <p class="hint">Generation writes the previewed tree in one step and records it on the plan. Moving a card from Draft to Ready stays an explicit operator move.</p>
+                {:else}
+                  <p class="hint">Card generation unlocks when the plan is approved.</p>
+                {/if}
+              {:else}
+                <div class="cluster">
+                  <button class="btn small" disabled={graphBusy} onclick={previewCards}>Preview card graph</button>
+                  {#if canGenerate(plan.state)}
+                    <span class="hint">Generation unlocks after a preview: it writes exactly what the preview shows.</span>
+                  {:else}
+                    <span class="hint">Card generation unlocks when the plan is approved.</span>
+                  {/if}
+                </div>
+              {/if}
             </div>
           </section>
         {/if}

@@ -18,7 +18,9 @@
   import {moveTarget, cardStateText} from '../lib/boardText.js';
   import {metaCell} from '../lib/boardMeta.js';
   import VirtualList from './VirtualList.svelte';
+  import Dialog from './Dialog.svelte';
   let {cards, byId} = $props();
+  let collapseEmpty = $state(false), expandedCols = $state(new Set()), pendingMove = $state(null);
   const built = $derived(buildColumns(ui.sections ?? [], cards, {showArchived: ui.filters.showArchived || ui.filters.status.includes('archived')}));
   const cols = $derived(built.columns);
   const focusLists = new Map();
@@ -59,14 +61,29 @@
   async function drop(e, col) { e.preventDefault(); const card = drag; drag = null; over = ''; if (card) await place(card, col); }
   async function place(card, col) {
     if (card.status === col.section.status) { live = `"${card.title}" is already in ${col.section.status}.`; ui.notice = live; return; }
-    if (['canceled', 'archived'].includes(col.section.status) && !window.confirm(`Move "${card.title}" to ${col.section.status}?`)) {
-      live = 'Move canceled.';
+    if (['canceled', 'archived'].includes(col.section.status)) {
+      pendingMove = {card, col};
       return;
     }
+    await executePlace(card, col);
+  }
+  async function executePlace(card, col) {
     const target = moveTarget(card, col.section.status);
     const ok = await moveCard(card, col.section.status);
     live = ok ? (target.action === 'workflow' ? target.hint : ui.notice) : ui.failure;
   }
+  async function confirmPendingMove() {
+    if (!pendingMove) return;
+    const {card, col} = pendingMove;
+    pendingMove = null;
+    await executePlace(card, col);
+  }
+  function cancelPendingMove() {
+    pendingMove = null;
+    live = 'Move canceled.';
+  }
+  const isCollapsed = col => collapseEmpty && !col.cards.length && !expandedCols.has(col.section.id) && over !== col.section.id;
+  function expandCol(id) { expandedCols = new Set([...expandedCols, id]); }
 
   function cardKey(e, card, ci, arrow) {
     if (grab && grab.id === card.id) {
@@ -95,22 +112,36 @@
   <div class="kanban" class:more-left={more.left} class:more-right={more.right} role="group" aria-label="Kanban board" ondragover={edge} {@attach overflowCue}>
     {#each cols as col, ci (col.section.id)}
       {@const target = held && moveTarget(held, col.section.status)}
-      <section class="k-col" class:over={over === col.section.id} class:hint-ok={target && !['same', 'blocked'].includes(target.action)} class:hint-no={target?.action === 'blocked'}
+      {@const folded = isCollapsed(col)}
+      <section class="k-col" class:folded class:over={over === col.section.id} class:hint-ok={target && !['same', 'blocked'].includes(target.action)} class:hint-no={target?.action === 'blocked'}
         data-section={col.section.id} data-status={col.section.status} aria-label="{col.section.name}, status {col.section.status}, {col.cards.length} cards" ondragover={e => allow(e, col)} ondragleave={e => { if (over === col.section.id && !e.currentTarget.contains(e.relatedTarget)) over = ''; }} ondrop={e => drop(e, col)}>
+        {#if folded}
+          <button type="button" class="k-fold-btn" onclick={() => expandCol(col.section.id)} title="Expand empty column {col.section.name}">
+            <span class="badge plain" data-status={col.section.status}><span class="shape" aria-hidden="true"></span>{col.section.name}</span>
+            <span class="count">0</span>
+          </button>
+        {:else}
         <header class="k-head"><span class="badge plain" data-status={col.section.status}><span class="shape" aria-hidden="true"></span>{col.section.name}</span><span class="count">{col.cards.length}</span></header>
         {#if !built.usingDefaults}<p class="k-map xs faint">status {col.section.status}{#if col.shares} | cards show in {col.shares.name}{/if}</p>{/if}
         <VirtualList class="k-cards plain" items={col.cards} scrollRoot=".kanban" pin={held?.id}
           aria-label={col.section.name} register={focus => register(col.section.id, focus)}>
           {#snippet children(card, index, arrow)}
+            {@const hasAlerts = !!stallOf(card.id, ui.stalled) || (card.auto_dispatch_hold && card.status === 'ready') || openDeps(card) > 0 || !!card.checking || !!card.forge_unread}
             <button class="k-card" class:grabbed={grab?.id === card.id} class:dragging={drag?.id === card.id} class:secondary={card.status === 'archived'} draggable="true" data-card={card.id} data-status={card.status}
               aria-current={ui.selected === card.id ? 'true' : undefined} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label={label(card)}
               ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci, arrow)}>
               <span class="k-title">{card.title} {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}</span>
+              {#if hasAlerts}
+                <span class="k-meta k-alerts">
+                  <StalledMark id={card.id} plain />
+                  {#if card.auto_dispatch_hold && card.status === 'ready'}<span class="badge warn xs" data-hold-badge title="Automatic dispatch skips this card until you run it.">On hold</span>{/if}
+                  {#if openDeps(card)}<span class="badge warn xs" data-blockers title="Waits on: {blockers(card).join(', ')}">Waits on {openDeps(card)}</span>{/if}
+                  {#if card.checking}<span class="badge plain xs" data-checking title={card.checking.command}>Checking</span>{/if}
+                  <ForgeUnreadBadge count={card.forge_unread} />
+                </span>
+              {/if}
               <span class="k-meta"><span class="prio" class:hi={card.priority > 0} class:lo={card.priority < 0}>P{card.priority > 0 ? '+' : ''}{card.priority}</span><code class="xs">{shortId(card.id)}</code>
-                <ForgeBadges id={card.id} /><ForgeUnreadBadge count={card.forge_unread} /><StalledMark id={card.id} plain /><ContextMeter compact snap={cardContextOf(card.id)} name="Card context" /><CompactionMark id={card.id} /><SpendMark row={cardSpendingOf(card.id)} badge />
-                {#if card.auto_dispatch_hold && card.status === 'ready'}<span class="badge warn xs" data-hold-badge title="Automatic dispatch skips this card until you run it.">On hold</span>{/if}
-                {#if openDeps(card)}<span class="badge warn xs" data-blockers title="Waits on: {blockers(card).join(', ')}">Waits on {openDeps(card)}</span>{/if}
-                {#if card.checking}<span class="badge plain xs" data-checking title={card.checking.command}>Checking</span>{/if}
+                <ForgeBadges id={card.id} /><ContextMeter compact snap={cardContextOf(card.id)} name="Card context" /><CompactionMark id={card.id} /><SpendMark row={cardSpendingOf(card.id)} badge />
                 {#if owner(card) && owner(card) !== 'unclaimed'}<span class="faint xs">{owner(card)}</span>{/if}
                 {#if ui.moving[card.id]}<span class="faint xs">moving...</span>{/if}</span>
             </button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}
@@ -119,6 +150,7 @@
         </VirtualList>
         {#if over === col.section.id && target?.action === 'blocked'}<p class="k-refuse xs" data-refuse-hint>{target.hint}</p>
         {:else if over === col.section.id && target && !['same', 'move'].includes(target.action)}<p class="hint xs">{target.hint}</p>{/if}
+        {/if}
       </section>
     {/each}
     {#if built.unmapped.length}
@@ -134,11 +166,32 @@
       </section>
     {/if}
   </div>
-  <p class="hint k-hint">{#if built.usingDefaults}Default columns (one per status, not saved).{:else}Columns are the project's sections.{/if}<InfoNote topic="moving cards" data-kanban-note>Drag a card to another column, or focus it and press Space, then Left or Right, then Space. On a touch screen, choose the column in Execution, then Workflow. Each column maps to one status. The controller decides every move; a refused move goes back with its error.</InfoNote></p>
+  <div class="k-foot between">
+    <p class="hint k-hint">{#if built.usingDefaults}Default columns (one per status, not saved).{:else}Columns are the project's sections.{/if}<InfoNote topic="moving cards" data-kanban-note>Drag a card to another column, or focus it and press Space, then Left or Right, then Space. On a touch screen, choose the column in Execution, then Workflow. Each column maps to one status. The controller decides every move; a refused move goes back with its error.</InfoNote></p>
+    {#if cols.some(c => !c.cards.length)}
+      <label class="check xs k-collapse"><input type="checkbox" bind:checked={collapseEmpty}> Collapse empty columns</label>
+    {/if}
+  </div>
+  {#if pendingMove}
+    <Dialog title="Confirm move" onclose={cancelPendingMove}>
+      <p>Move <b>{pendingMove.card.title}</b> to <b>{pendingMove.col.section.status}</b>?</p>
+      {#snippet foot()}
+        <button type="button" class="btn danger" onclick={confirmPendingMove}>Move to {pendingMove.col.section.status}</button>
+        <button type="button" class="btn" onclick={cancelPendingMove}>Cancel</button>
+      {/snippet}
+    </Dialog>
+  {/if}
 </div>
 
 <style>
+  .k-foot { padding: 0 var(--s-3) var(--s-2); gap: var(--s-2); }
+  .k-collapse { flex: 0 0 auto; }
   .kanban { align-items: stretch; height: max(240px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 264px)); padding: var(--s-3); }
+  .k-col.folded { flex: 0 0 44px; padding: var(--s-2) var(--s-1); align-items: center; }
+  .k-fold-btn { display: flex; flex-direction: column; align-items: center; gap: var(--s-2); width: 100%; height: 100%; border: 0; background: none; color: var(--text-2); cursor: pointer; padding: var(--s-1) 0; }
+  .k-fold-btn .badge { writing-mode: vertical-rl; transform: rotate(180deg); border: none; background: none; padding: 0; }
+  .k-fold-btn:hover { color: var(--text); }
+  .k-alerts { padding-bottom: 2px; border-bottom: 1px solid var(--line-soft); }
   .k-wrap { --row-gap: var(--s-2); }
   .k-card:focus-visible, .k-card.grabbed { outline-offset: -2px; }
   .k-head { padding: var(--s-1) var(--s-1) var(--s-2); }
@@ -148,7 +201,7 @@
   .k-meta .prio.hi { background: var(--warn-bg); }
   .k-meta .prio.lo { opacity: 1; color: var(--info); border-color: var(--info-line); }
   .k-meta .prio:not(.hi,.lo) { border: none; min-width: 0; padding: 0; }
-  .k-hint { padding: 0 var(--s-3) var(--s-2); border: none; }
+  .k-hint { padding: 0; border: none; margin: 0; }
   .forge-wait-link { padding: var(--s-1) var(--s-2) 0; }
   .kanban.more-right { mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); }
   .kanban.more-left { mask-image: linear-gradient(to right, transparent, #000 40px); }

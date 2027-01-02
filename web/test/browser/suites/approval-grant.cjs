@@ -57,9 +57,9 @@ async function reviewCard(t, {policy, child = false}) {
     card.status = 'done';
     return json(r, card);
   }, {url: `**${cardPath}/review/**`});
-  await t.open(); await t.openDrawer(card.title); await t.inspect('Workflow');
+  await t.open(); await t.openDrawer(card.title); await t.inspect('Decision');
   const region = t.page.getByRole('region', {name: 'Review', exact: true});
-  await region.getByRole('heading', {name: 'Candidate diff'}).waitFor();
+  await region.locator('summary').filter({hasText: 'Candidate diff'}).waitFor();
   return {region, calls, card, state, gate};
 }
 
@@ -234,7 +234,7 @@ module.exports = suite('approval-grant', [
     assert.equal(await log.locator('[data-tone=ok]').count(), 0);
     assert.equal(calls.length, 1);
     gate.refuse = false;
-    await t.inspect('Workflow');
+    await t.inspect('Decision');
     await approve();
     await region.locator('[data-local-completion]').waitFor({state: 'detached'});
     await t.inspect('Overview');

@@ -61,7 +61,7 @@
 {:else if node.type === 'Progress'}
   <div class="oui-progress" data-oui="Progress">
     <div class="between"><span id="{fid}-l">{p.label}</span><span class="faint num">{p.value} / {p.max}</span></div>
-    <div class="oui-bar" role="progressbar" aria-labelledby="{fid}-l" aria-valuemin="0" aria-valuemax={p.max} aria-valuenow={p.value}><span style="width:{(p.value / p.max) * 100}%"></span></div>
+    <progress class="oui-bar" aria-labelledby="{fid}-l" max={p.max} value={p.value}>{p.value} of {p.max}</progress>
   </div>
 {:else if node.type === 'Steps'}
   <ol class="oui-steps" data-oui="Steps" data-dir={p.direction}>

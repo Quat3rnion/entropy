@@ -12,8 +12,10 @@ const extra = [
   {id: 'prj-bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb', name: 'Beta docs', created_at: stamp, directory: null, git_url: null, default_branch: null}
 ];
 const mockProjects = (t, list = [...t.data.projects, ...extra]) => fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, list) : r.continue());
-const items = t => t.rail().locator('.proj-item');
-const search = t => t.rail().getByRole('searchbox', {name: 'Search projects'});
+const switcher = t => t.page.getByRole('dialog', {name: 'Switch project'});
+const openSwitcher = async t => { if (!(await switcher(t).count())) await t.page.locator('.proj-now').click(); await switcher(t).waitFor(); return switcher(t); };
+const items = t => switcher(t).locator('.proj-item');
+const search = t => switcher(t).getByRole('searchbox', {name: 'Search projects'});
 const active = t => t.page.evaluate(() => { const e = document.activeElement; return e ? (e.dataset?.project || e.id || e.tagName) : ''; });
 const urlProject = t => new URL(t.page.url()).searchParams.get('project');
 const urlView = t => new URL(t.page.url()).searchParams.get('view');
@@ -78,36 +80,36 @@ module.exports = suite('navigation', [
   }},
   // ================= Project switcher =================
   {name: 'rail switcher: lists every controller project with name, short id, directory or remote hint and exactly one Current marker', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
-    await mockProjects(t); await t.open(); await t.openRail(); const rows = await items(t).evaluateAll(es => es.map(e => ({id: e.dataset.project, text: e.innerText.replace(/\s+/g, ' '), cur: e.getAttribute('aria-current')})));
+    await mockProjects(t); await t.open(); await openSwitcher(t); const rows = await items(t).evaluateAll(es => es.map(e => ({id: e.dataset.project, text: e.innerText.replace(/\s+/g, ' '), cur: e.getAttribute('aria-current')})));
     assert.equal(rows.length, t.data.projects.length + 2); assert.equal(rows.filter(r => r.cur === 'true').length, 1); const cur = rows.find(r => r.cur === 'true'); assert.equal(cur.id, t.data.projectId); assert.match(cur.text, /Current/);
     for (const p of [...t.data.projects, ...extra]) { const r = rows.find(x => x.id === p.id); assert.ok(r, 'missing ' + p.name); assert.ok(r.text.includes(p.name), 'name'); assert.ok(r.text.includes(p.id.replace(/^prj-/, '').slice(0, 8)), 'short id for ' + p.name); }
     assert.match(rows.find(r => r.id === extra[0].id).text, /alpha-service/); assert.match(rows.find(r => r.id === extra[0].id).text, /git\.example/); assert.match(rows.find(r => r.id === extra[1].id).text, /no directory/);
     assert.equal(rows.filter(r => r.id !== t.data.projectId && /Current/.test(r.text)).length, 0, 'Current marker on another project');
-    assert.match(await t.rail().locator('#rail-projects').innerText(), /Projects\s*\d+/i); await noOverflow(t); await t.shot(`sw-list-${t.vpName}.png`);
+    assert.match(await switcher(t).locator('#rail-projects').innerText(), /Projects\s*\d+/i); await noOverflow(t); await t.shot(`sw-list-${t.vpName}.png`);
   }},
   {name: 'rail switcher: clicking a project updates its address, marker and header without duplicating the list', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    await mockProjects(t); await t.open(); await t.openRail(); await items(t).filter({hasText: 'Alpha service'}).click(); await t.page.waitForTimeout(300);
-    assert.equal(urlProject(t), extra[0].id); await t.openRail(); assert.equal(await items(t).filter({hasText: 'Alpha service'}).getAttribute('aria-current'), 'true'); assert.equal(await items(t).evaluateAll(es => es.filter(e => e.getAttribute('aria-current') === 'true').length), 1);
+    await mockProjects(t); await t.open(); await openSwitcher(t); await items(t).filter({hasText: 'Alpha service'}).click(); await t.page.waitForTimeout(300);
+    assert.equal(urlProject(t), extra[0].id); await openSwitcher(t); assert.equal(await items(t).filter({hasText: 'Alpha service'}).getAttribute('aria-current'), 'true'); assert.equal(await items(t).evaluateAll(es => es.filter(e => e.getAttribute('aria-current') === 'true').length), 1);
     assert.match(await t.page.locator('.proj-now').innerText(), /Alpha service/); assert.match(await t.page.locator('.proj-now').textContent(), /aaaaaaaa/, 'the short id is in the header display (hidden visually at 360px)');
     assert.equal(await t.page.getByRole('combobox', {name: 'Project', exact: true}).count(), 0, 'a project combobox is still in the header');
   }},
   {name: 'rail switcher: search filters by name, short id, directory and remote; shows a count, a no-match message and Clear', needs: ['project'], fn: async t => {
-    await mockProjects(t); await t.open(); const s = search(t);
-    await s.fill('alpha'); assert.deepEqual(await items(t).evaluateAll(es => es.map(e => e.dataset.project)), [extra[0].id]); assert.match(await t.rail().locator('#rail-projects').innerText(), /1 of \d+/i);
+    await mockProjects(t); await t.open(); await openSwitcher(t); const s = search(t);
+    await s.fill('alpha'); assert.deepEqual(await items(t).evaluateAll(es => es.map(e => e.dataset.project)), [extra[0].id]); assert.match(await switcher(t).locator('#rail-projects').innerText(), /1 of \d+/i);
     await s.fill('bbbbbbbb'); assert.deepEqual(await items(t).evaluateAll(es => es.map(e => e.dataset.project)), [extra[1].id]); await s.fill('/srv/checkouts'); assert.equal(await items(t).count(), 1);
     await s.fill('git.example org'); assert.equal(await items(t).count(), 1); await s.fill('zzz no such project'); assert.equal(await items(t).count(), 0);
-    assert.match(await t.rail().locator('#rail-project-list').innerText(), /No project matches "zzz no such project"/); await t.shot('sw-nomatch.png');
-    await t.rail().getByRole('button', {name: 'Clear the search'}).click(); assert.equal(await s.inputValue(), ''); assert.equal(await items(t).count(), t.data.projects.length + 2);
+    assert.match(await switcher(t).locator('#rail-project-list').innerText(), /No project matches "zzz no such project"/); await t.shot('sw-nomatch.png');
+    await switcher(t).getByRole('button', {name: 'Clear the search'}).click(); assert.equal(await s.inputValue(), ''); assert.equal(await items(t).count(), t.data.projects.length + 2);
   }},
   {name: 'rail switcher keyboard: search, ArrowDown into the list, Arrow keys, Home, End, ArrowUp back to search, Enter opens, one tab stop', needs: ['project'], allowResourceErrors: true, fn: async t => {
-    await mockProjects(t); await t.open(); const stops = await items(t).evaluateAll(es => es.filter(e => e.tabIndex === 0).map(e => e.dataset.project)); assert.deepEqual(stops, [t.data.projectId], 'the current project is the one tab stop');
+    await mockProjects(t); await t.open(); await openSwitcher(t); const stops = await items(t).evaluateAll(es => es.filter(e => e.tabIndex === 0).map(e => e.dataset.project)); assert.deepEqual(stops, [t.data.projectId], 'the current project is the one tab stop');
     await search(t).focus(); await t.page.keyboard.press('ArrowDown'); assert.equal(await t.page.evaluate(() => document.activeElement.classList.contains('proj-item')), true); const first = await active(t);
     await t.page.keyboard.press('End'); const last = await active(t); assert.notEqual(last, first); await t.page.keyboard.press('ArrowUp'); assert.notEqual(await active(t), last); await t.page.keyboard.press('Home'); assert.equal(await active(t), first);
     await t.page.keyboard.press('ArrowUp'); assert.equal(await active(t), 'rail-project-search'); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('End'); const target = await active(t); await t.page.keyboard.press('Enter'); await t.page.waitForTimeout(250);
-    assert.equal(urlProject(t), target); assert.equal(await items(t).filter({has: t.page.locator('.pi-cur')}).getAttribute('data-project'), target);
+    assert.equal(urlProject(t), target); await openSwitcher(t); assert.equal(await items(t).filter({has: t.page.locator('.pi-cur')}).getAttribute('data-project'), target);
   }},
   {name: 'rail switcher: Enter in the search opens the first match; Escape clears the search before anything else closes', needs: ['project'], allowResourceErrors: true, fn: async t => {
-    await mockProjects(t); await t.open(); const s = search(t); await s.fill('beta'); await t.page.keyboard.press('Escape'); assert.equal(await s.inputValue(), '', 'Escape did not clear the search'); assert.equal(await items(t).count(), t.data.projects.length + 2);
+    await mockProjects(t); await t.open(); await openSwitcher(t); const s = search(t); await s.fill('beta'); await t.page.keyboard.press('Escape'); assert.equal(await s.inputValue(), '', 'Escape did not clear the search'); assert.equal(await items(t).count(), t.data.projects.length + 2);
     await s.fill('beta'); await t.page.keyboard.press('Enter'); await t.page.waitForTimeout(250); assert.equal(urlProject(t), extra[1].id);
   }},
   {name: 'header project display opens the same searchable project list in a dialog', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
@@ -123,28 +125,31 @@ module.exports = suite('navigation', [
     assert.match(await b.innerText(), /Beta docs/);
   }},
   {name: 'rail switcher: the Projects panel lists projects and links to the Projects page, where create, enroll and clone sit (M7.36)', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
-    await t.open(); await t.openRail(); const panel = t.rail().locator('section[aria-labelledby=rail-projects]'); assert.equal(await panel.locator('.proj-list').count(), 1); assert.equal(await panel.locator('details.mini').count(), 0);
-    await panel.locator('#rail-all-projects').click(); await t.openCreateForm(); const form = t.createForm();
+    await t.open(); const dlg = await openSwitcher(t); assert.equal(await dlg.locator('.proj-list').count(), 1);
+    await dlg.locator('#rail-all-projects').click(); await t.openCreateForm(); const form = t.createForm();
     assert.deepEqual(await form.getByRole('group', {name: 'Project action'}).getByRole('button').allInnerTexts(), ['New', 'Import']); await noOverflow(t); await t.shot(`sw-create-${t.vpName}.png`);
   }},
   {name: 'rail switcher states: empty controller, failed read and loading are visible and keep the create actions (mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await t.open({project: ''});
-    assert.match(await t.rail().innerText(), /The controller has no projects yet\. Choose All projects, then New or Import/); assert.equal(await t.rail().locator('#rail-all-projects').count(), 1); assert.equal(await t.rail().locator('.proj-list').count(), 0);
+    await openSwitcher(t);
+    assert.match(await switcher(t).innerText(), /The controller has no projects yet\. Choose All projects, then New or Import/); assert.equal(await switcher(t).locator('#rail-all-projects').count(), 1); assert.equal(await switcher(t).locator('.proj-list').count(), 0);
     await fake(t.page).unroute(['GET /api/projects']); await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, {error: 'database is locked'}, 500) : r.continue()); await t.open({project: ''});
-    assert.match(await t.rail().locator('.note.bad[role=alert]').innerText(), /Could not read projects from the controller: .*database is locked/); await t.shot('sw-error.png');
+    await openSwitcher(t);
+    assert.match(await switcher(t).locator('.note.bad[role=alert]').innerText(), /Could not read projects from the controller: .*database is locked/); await t.shot('sw-error.png');
     await fake(t.page).unroute(['GET /api/projects']); let release; const gate = new Promise(r => { release = r; }); await fake(t.page).route(['GET /api/projects'], async r => { if (r.request().method() !== 'GET') return r.continue(); await gate; return r.continue(); });
-    await t.page.goto(t.BASE); await t.page.locator('.topbar').waitFor(); assert.match(await t.rail().innerText(), /Loading projects/); release();
+    await t.page.goto(t.BASE); await t.page.locator('.topbar').waitFor(); await openSwitcher(t); assert.match(await switcher(t).innerText(), /Loading projects/); release();
   }},
-  {name: 'rail switcher: long names and paths truncate inside the rail, nothing overflows (mocked)', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+  {name: 'rail switcher: long names and paths truncate inside the switcher, nothing overflows (mocked)', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     const long = 'A very long project name that keeps going and going so that the switcher has to cope 1234567890';
-    await mockProjects(t, [{...t.data.projects[0], name: long, directory: '/srv/' + 'deep/'.repeat(20) + 'checkout', git_url: 'git@git.example:' + 'org/'.repeat(12) + 'repo.git'}, ...extra]); await t.open(); await t.openRail();
-    const m = await t.page.evaluate(() => { const r = document.querySelector('.rail'), it = document.querySelector('.proj-item'); return {rail: r.scrollWidth - r.clientWidth, item: it.scrollWidth - it.clientWidth}; }); assert.ok(m.rail <= 1 && m.item <= 1, JSON.stringify(m));
+    await mockProjects(t, [{...t.data.projects[0], name: long, directory: '/srv/' + 'deep/'.repeat(20) + 'checkout', git_url: 'git@git.example:' + 'org/'.repeat(12) + 'repo.git'}, ...extra]); await t.open(); await openSwitcher(t);
+    const m = await t.page.evaluate(() => { const it = document.querySelector('.proj-item'); return {item: it.scrollWidth - it.clientWidth}; }); assert.ok(m.item <= 1, JSON.stringify(m));
     await noOverflow(t); await t.shot(`sw-long-${t.vpName}.png`);
   }},
   {name: 'rail switcher: focus is visible on the search, on a project and on the header display', viewports: ['desktop'], needs: ['project'], fn: async t => {
     await t.open(); const outline = () => t.page.evaluate(() => { const cs = getComputedStyle(document.activeElement); return {w: parseFloat(cs.outlineWidth), s: cs.outlineStyle, c: document.activeElement.className}; });
     await t.page.keyboard.press('Tab'); await t.page.keyboard.press('Tab'); await t.page.keyboard.press('Tab'); await t.page.keyboard.press('Tab'); await t.page.locator('.proj-now').focus(); await t.page.keyboard.press('Shift+Tab'); await t.page.keyboard.press('Tab');
     let o = await outline(); assert.ok(o.w >= 2 && o.s !== 'none', 'header display: ' + JSON.stringify(o));
+    await openSwitcher(t);
     await search(t).focus(); await t.page.keyboard.press('ArrowDown'); o = await outline(); assert.ok(o.w >= 2 && o.s !== 'none', 'project item: ' + JSON.stringify(o)); await t.shot('sw-focus.png');
   }},
   {name: 'slide-over rail (<= 760px): sits above its scrim, moves focus to the current view in its navigation, and Escape closes it and returns focus to More', viewports: ['mobile'], needs: ['project'], fn: async t => {
@@ -180,9 +185,9 @@ module.exports = suite('navigation', [
     await t.page.keyboard.press('Enter'); await t.page.waitForTimeout(450); assert.equal(await active(t), 'rail-project-search');
   }},
   {name: 'reading order: banner, workspace rail, main, card inspector, footer follow each other, and the Tab order follows the same regions', viewports: ['desktop'], needs: ['project', 'cards'], fn: async t => {
-    await t.open(); await t.openDrawer(); const order = await t.page.evaluate(() => { const q = s => document.querySelector(s); const els = [q('.topbar'), q('nav.rail'), q('main'), q('aside.drawer'), q('footer.foot')];
+    await t.open(); await t.openDrawer(); const order = await t.page.evaluate(() => { const q = s => document.querySelector(s); const els = [q('.topbar'), q('aside.rail'), q('main'), q('aside.drawer'), q('footer.foot')];
       return els.map((e, i) => i === 0 ? true : !!(els[i - 1].compareDocumentPosition(e) & Node.DOCUMENT_POSITION_FOLLOWING)); }); assert.deepEqual(order, [true, true, true, true, true]);
-    const tabs = await t.page.evaluate(() => [...document.querySelectorAll('a, button, input, select, textarea, [tabindex="0"]')].filter(e => e.tabIndex >= 0 && !e.disabled && e.offsetParent !== null).map(e => e.matches('.skip') ? 'skip' : e.closest('header.topbar') ? 'header' : e.closest('.jobs') ? 'jobs' : e.closest('nav.rail') ? 'rail' : e.closest('main') ? 'main' : e.closest('aside.drawer') ? 'drawer' : e.closest('footer') ? 'footer' : 'other'));
+    const tabs = await t.page.evaluate(() => [...document.querySelectorAll('a, button, input, select, textarea, [tabindex="0"]')].filter(e => e.tabIndex >= 0 && !e.disabled && e.offsetParent !== null).map(e => e.matches('.skip') ? 'skip' : e.closest('header.topbar') ? 'header' : e.closest('.jobs') ? 'jobs' : e.closest('aside.rail') ? 'rail' : e.closest('main') ? 'main' : e.closest('aside.drawer') ? 'drawer' : e.closest('footer') ? 'footer' : 'other'));
     const seq = tabs.filter((x, i) => x !== tabs[i - 1]); const rank = ['skip', 'header', 'jobs', 'rail', 'main', 'drawer', 'footer']; const idx = seq.map(x => rank.indexOf(x)); assert.ok(idx.every(i => i >= 0), 'unknown region ' + seq); assert.deepEqual(idx, [...idx].sort((a, b) => a - b), 'tab order leaves the visual order: ' + seq);
   }},
   {name: 'Back and Forward move between views; the view is in the address and survives a reload', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
@@ -192,14 +197,13 @@ module.exports = suite('navigation', [
     assert.equal(urlProject(t), t.data.projectId, 'the project left the address');
   }},
   {name: 'switching project adds no history entry; Back still leaves the view, not the project', needs: ['project'], allowResourceErrors: true, fn: async t => {
-    await mockProjects(t); await t.open(); await t.go('queue'); const before = await t.page.evaluate(() => history.length); await items(t).filter({hasText: 'Beta docs'}).click(); await t.page.waitForTimeout(250);
+    await mockProjects(t); await t.open(); await t.go('queue'); const before = await t.page.evaluate(() => history.length); await openSwitcher(t); await items(t).filter({hasText: 'Beta docs'}).click(); await t.page.waitForTimeout(250);
     assert.equal(await t.page.evaluate(() => history.length), before, 'a project switch pushed history'); assert.equal(urlProject(t), extra[1].id); await t.page.goBack(); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('#view-board').getAttribute('aria-current'), 'page'); assert.equal(urlProject(t), extra[1].id);
   }},
-  {name: 'Escape closes one layer at a time: the rail first (mobile), then the card inspector', viewports: ['mobile'], needs: ['project', 'cards'], fn: async t => {
+  {name: 'Escape closes one layer at a time: the project switcher or rail first (mobile), then the card inspector', viewports: ['mobile'], needs: ['project', 'cards'], fn: async t => {
     await t.open(); await t.page.locator(firstCard).first().click(); const drawer = t.page.getByRole('complementary', {name: 'Card inspector'}); await drawer.waitFor();
-    // The drawer is a full-width sheet here and covers the header, so the rail is reached with the skip link.
-    await t.page.evaluate(() => document.querySelector('.skip2').click()); await t.page.waitForTimeout(450); assert.equal(await active(t), 'rail-project-search');
-    await t.page.keyboard.press('Escape'); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('nav.rail').evaluate(e => e.classList.contains('open')), false, 'rail still open'); assert.ok(await drawer.isVisible(), 'Escape closed the drawer with the rail');
+    await t.page.evaluate(() => document.querySelector('.skip2').click()); await t.page.waitForTimeout(300); assert.equal(await active(t), 'rail-project-search');
+    await t.page.keyboard.press('Escape'); await t.page.waitForTimeout(250); assert.equal(await switcher(t).count(), 0, 'project switcher still open'); assert.ok(await drawer.isVisible(), 'Escape closed the drawer with the switcher');
     await t.page.keyboard.press('Escape'); await drawer.waitFor({state: 'detached'});
   }},
   {name: 'Escape in the command palette closes only the palette', viewports: ['desktop'], needs: ['project', 'cards'], fn: async t => {
@@ -207,9 +211,9 @@ module.exports = suite('navigation', [
     assert.ok(await t.page.getByRole('complementary', {name: 'Card inspector'}).isVisible(), 'the drawer closed with the palette');
   }},
   {name: 'no duplicate controls: every visible button and link in the header and rail has a distinct name, and project switching has one list', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
-    await t.open(); await t.openRail(); const names = await t.page.evaluate(() => { const out = []; for (const e of document.querySelectorAll('.topbar button, .topbar a, nav.rail button:not(.proj-item):not(.rail-item), nav.rail a')) { const cs = getComputedStyle(e), r = e.getBoundingClientRect(); if (cs.display === 'none' || cs.visibility === 'hidden' || !r.width) continue; out.push((e.getAttribute('aria-label') || e.textContent).trim().replace(/\s+/g, ' ')); } return out; });
+    await t.open(); await t.openRail(); const names = await t.page.evaluate(() => { const out = []; for (const e of document.querySelectorAll('.topbar button, .topbar a, aside.rail button:not(.proj-item):not(.rail-item), aside.rail a')) { const cs = getComputedStyle(e), r = e.getBoundingClientRect(); if (cs.display === 'none' || cs.visibility === 'hidden' || !r.width) continue; out.push((e.getAttribute('aria-label') || e.textContent).trim().replace(/\s+/g, ' ')); } return out; });
     const dup = names.filter((n, i) => names.indexOf(n) !== i); assert.deepEqual(dup, [], 'duplicate control names: ' + dup);
-    assert.equal(await t.page.getByRole('searchbox', {name: 'Search projects'}).count(), 1); assert.equal(await t.page.locator('.topbar select, .topbar [role=combobox]').count(), 0, 'a second project picker in the header');
+    assert.equal(await t.page.locator('.topbar select, .topbar [role=combobox]').count(), 0, 'a second project picker in the header');
   }},
   {name: 'every view, with the rail list and the drawer, has no horizontal overflow at 360px', viewports: ['mobile'], needs: ['project'], fn: async t => {
     await mockProjects(t); await t.open(); for (const v of VIEWS) { await t.go(v); await t.page.waitForTimeout(250); await noOverflow(t); }

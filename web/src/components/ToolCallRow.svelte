@@ -57,7 +57,8 @@
 </script>
 
 {#snippet more(key, c, unit = 'lines')}
-  {#if c.cut}<button type="button" class="link xs tc-more" data-show-all={key} onclick={() => (all[key] = true)}>Show all {c.total} {unit}</button>{/if}
+  {#if c.cut}<button type="button" class="link xs tc-more" data-show-all={key} onclick={() => (all[key] = true)}>Show all {c.total} {unit}</button>
+  {:else if all[key] && c.total > LIMIT}<button type="button" class="link xs tc-more" data-show-less={key} onclick={() => (all[key] = false)}>Show less</button>{/if}
 {/snippet}
 {#snippet code(key, lines, lang, numbered = true, caption = '')}
   {@const c = cut(key, lines)}

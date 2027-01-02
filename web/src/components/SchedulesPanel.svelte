@@ -12,7 +12,7 @@
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/schedules'));
   import {api, post, del, enc, outcomeUnknown} from '../lib/api.js';
-  import {registerDraft} from '../lib/unsaved.js';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {profileOptions, profilesPath} from '../lib/profiles.js';
   import {localAndUtc, nextDaily, intervalExample} from '../lib/scheduleTime.js';
   import {intervalSeconds, kindProblem} from '../lib/settings.js';
@@ -92,6 +92,20 @@
   const scheduleDraft = {scope: 'view', label: 'new schedule',
     dirty: () => { const blank = blankSchedule(); return showForm && (!!profile || Object.keys(blank).some(k => k !== 'project' && f[k] !== blank[k])); },
     discard: () => { showForm = false; f = {...blankSchedule(), project}; profile = ''; }};
+  let lastUiProject = ui.project;
+  $effect(() => {
+    const next = ui.project;
+    if (next && next !== lastUiProject) {
+      lastUiProject = next;
+      if (next !== project && (!scheduleDraft.dirty() || allowDiscard(scheduleDraft))) {
+        project = next;
+      }
+    }
+  });
+  function toggleForm() {
+    if (showForm) { if (!allowDiscard(scheduleDraft)) return; scheduleDraft.discard(); }
+    else showForm = true;
+  }
   onMount(() => registerDraft(scheduleDraft));
   const remove = s => run(() => del(`/schedules/${enc(s.id)}`), 'Schedule deleted.', short(s));
 </script>
@@ -99,7 +113,7 @@
 <div class="stack">
   <section class="panel" aria-labelledby="sc-h">
     <header><h2 id="sc-h">Schedules {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
-      <div class="cluster"><button class="btn small" onclick={() => load()}>Refresh</button><button class="btn small primary" aria-expanded={showForm} aria-controls="sc-form" disabled={!project || !!adminNeed} onclick={() => (showForm = !showForm)}>{showForm ? 'Close form' : 'Add schedule'}</button><RoleNeed need={adminNeed} what="Add schedule" /></div></header>
+      <div class="cluster"><button class="btn small" onclick={() => load()}>Refresh</button><button class="btn small primary" aria-expanded={showForm} aria-controls="sc-form" disabled={!project || !!adminNeed} onclick={toggleForm}>{showForm ? 'Close form' : 'Add schedule'}</button><RoleNeed need={adminNeed} what="Add schedule" /></div></header>
     <div class="body">
       <p class="hint">A schedule runs a <b>card</b> (the controller readies it and dispatches it) or sends a <b>prompt</b> to orchestrator chat, <b>daily</b> at a time of day in UTC or at a fixed <b>interval</b>. Times are UTC. <b>Run now</b> really runs it and shows what the controller answered; <b>Disable</b> keeps the schedule but stops it from coming due. Agents can create schedules with their <code>schedule</code> tool, and those are listed here too. The controller does not record who created one.</p>
       <Combo label="Project" bind:value={project} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError} error={ui.projectsError && !rows.length ? ui.projectsError : ''} empty="The controller has no projects." placeholder="Search projects" />
@@ -162,7 +176,7 @@
     <section class="panel" id="sc-form" aria-labelledby="sf-h">
       <header><h2 id="sf-h">Add a schedule</h2></header>
       <form class="body form narrow" onsubmit={e => { e.preventDefault(); create(); }} aria-label="Add a schedule">
-        <Combo label="Project for the schedule" bind:value={project} options={projectOptions(rows)} empty="The controller has no projects." placeholder="Search projects" />
+        <p class="hint xs">Project: <b>{projectLabel(project)}</b></p>
         <div class="field"><span id="tg-{uid}">Runs</span>
           <div class="seg" role="group" aria-labelledby="tg-{uid}"><button type="button" aria-pressed={f.target === 'card'} onclick={() => (f.target = 'card')}>A card</button><button type="button" aria-pressed={f.target === 'prompt'} onclick={() => (f.target = 'prompt')}>A prompt</button></div></div>
         {#if f.target === 'card'}
@@ -187,7 +201,7 @@
           {#if example}<p class="hint">Example first run for this interval: <time datetime={example}>{localAndUtc(example)}</time>. The interval starts when the controller creates the schedule.</p>{/if}
         {/if}
         {#if warn}<p class="hint warn-t" data-frequent>{warn}</p>{/if}
-        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !!adminNeed}>Create schedule</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
+        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !!adminNeed}>Create schedule</button><button type="button" class="btn" onclick={toggleForm}>Cancel</button></div>
         {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
       </form>
     </section>

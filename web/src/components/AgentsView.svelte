@@ -86,7 +86,12 @@
   onMount(() => registerDraft(orchDraft));
   onMount(() => registerDraft({scope: 'view', get label() { return ed ? `agent ${ed.name || a.name || 'form'}` : 'phase models'; }, dirty: () => editorDirty(), discard: () => { close(); phaseProfile = null; }}));
   $effect(() => { pid; loadProject(); });
-  $effect(() => { if (!pid && ui.project) pid = ui.project; });
+  let lastUiProject = ui.project;
+  $effect(() => {
+    const next = ui.project;
+    if (next && next !== lastUiProject) { lastUiProject = next; pid = next; }
+    else if (!pid && next) pid = next;
+  });
 
   const open = (scope, d) => {
     loadModelRoutes(); // a route can be new since this page opened
@@ -97,7 +102,7 @@
   const editorDirty = () => (ed ? ed.initial !== JSON.stringify(a) || aPending.length > 0 || policyDirty : !!phaseProfile && phaseDirty);
   function dismiss() {
     if (ui.busy) return false;
-    if (editorDirty() && !window.confirm('Discard your unsaved changes?')) return false;
+    if (editorDirty() && !allowDiscard({label: ed ? `agent ${ed.name || a.name || 'form'}` : 'phase models', dirty: editorDirty, discard: () => {}})) return false;
     close(); phaseProfile = null; return true;
   }
   const openProviders = () => { if (dismiss()) goTo('settings:providers'); };
@@ -233,7 +238,8 @@
           <RulePicker label="Tool allowlist" multiple bind:values={o.tools} bind:pending={oPending} mode="exact" placeholder="Search tools, or type a name" />
           {#if oConflict}{#key oConflict}<EditConflict what="orchestrator" save="Save orchestrator" rows={oConflict.rows} disabled={ui.busy} onuse={useNewerOrch} />{/key}{/if}
           <div class="cluster">
-            <button class="btn primary" disabled={ui.busy || !!saveOrchNeed}>Save orchestrator</button>
+            <button class="btn primary" disabled={ui.busy || !!saveOrchNeed || !orchDraft.dirty()}>Save orchestrator</button>
+            {#if orchDraft.dirty()}<button type="button" class="btn ghost" disabled={ui.busy} onclick={() => showOrch(orch)}>Discard changes</button>{/if}
             {#if orch.is_default === false}
               <ConfirmButton label="Reset to default" confirmLabel="Confirm reset" disabled={ui.busy || !!resetOrchNeed} onconfirm={resetOrch} />
               <RoleNeed need={resetOrchNeed} what="resetting the orchestrator" />

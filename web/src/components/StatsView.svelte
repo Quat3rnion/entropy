@@ -11,9 +11,11 @@
   import StatsTable from './StatsTable.svelte';
   import ApiEquivalentEstimate from './ApiEquivalentEstimate.svelte';
   import PricesPanel from './PricesPanel.svelte';
-  import {api} from '../lib/api.js';
+  import UsageTiles from './UsageTiles.svelte';
+  import UsageRing from './UsageRing.svelte';
+  import {api, apiUrl, enc} from '../lib/api.js';
   import {ui} from '../lib/store.svelte.js';
-  import {relTime} from '../lib/format.js';
+  import {relTime, sessionOptions, usageStats, pct, num} from '../lib/format.js';
   import {CAPABILITIES, marker} from '../lib/capabilities.js';
   import {PRESETS, KINDS, PHASES, BUCKETS, DEFAULT_FILTERS, filtersFromSearch, filtersToSearch, clearStatsSearch, statsQuery, rangeOf, defaultBucket, customProblem,
     fmtTokens, fmtUSD, fmtPct, fmtMs, fmtTps, fmtInt, costText, plural, sourceBadge, bucketLabel, zoneOf, localZone, pivotByModel, ratio, rowTokens} from '../lib/stats.js';
@@ -26,6 +28,13 @@
   let providers = $state(null), providersError = $state('');
   let usageMode = $state('tokens'), modelMetric = $state('cost'), heatMetric = $state('requests');
   let prefill = $state(null);
+  let usageSession = $state(''), scoped = $state(null), scopedErr = $state(''), allSessions = $state(null), allSessionsErr = $state('');
+  const usageSummary = $derived(usageStats(ui.usage));
+  async function loadScoped() {
+    scoped = null; scopedErr = ''; const id = usageSession; if (!id) return;
+    try { const u = await api(`/usage?session=${enc(id)}`); if (id === usageSession) scoped = u; } catch (e) { if (id === usageSession) scopedErr = e.message; }
+  }
+  $effect(() => { usageSession; loadScoped(); });
   const sorts = $state({model: {key: 'costTotal', dir: 'desc'}, project: {key: 'requests', dir: 'desc'}, provider: {key: 'requests', dir: 'desc'}, capability: {key: 'cost', dir: 'desc'}, phase: {key: 'requests', dir: 'desc'}, kind: {key: 'requests', dir: 'desc'}, agent: {key: 'requests', dir: 'desc'}, tools: {key: 'calls', dir: 'desc'}});
   const seen = new Map(); let seenRev = $state(0);
 
@@ -71,6 +80,7 @@
   });
   onMount(() => {
     api('/providers').then(p => { providers = Array.isArray(p) ? p : []; }, e => { providersError = e.status === 404 ? 'this controller has no providers endpoint (404)' : e.message; });
+    api('/sessions').then(s => { allSessions = s; allSessionsErr = ''; }, e => { allSessionsErr = e.message; });
     const id = setInterval(() => { if (!document.hidden && !absent && !ui.busy && !loading) load({background: true}); }, POLL_MS);
     return () => clearInterval(id);
   });
@@ -315,6 +325,31 @@
       {/each}
     </div>
   {/if}
+
+  <section class="panel" aria-labelledby="u-h">
+    <header><h2 id="u-h">Usage, all sessions</h2><a class="btn small" href={apiUrl('/usage/export')} target="_blank" rel="noopener">Open raw usage export (JSON)</a></header>
+    <div class="body">
+      {#if ui.usageError}<p class="note bad" role="alert">{ui.usageError}</p>{:else if !ui.usage}<p class="hint">Loading usage...</p>
+      {:else}
+        <div class="usage-cue"><UsageRing share={usageSummary.cacheShare} /><p class="muted small">Cache read share.<InfoNote topic="the usage ring">The ring shows the cache read share of input-side tokens: cache read / (input + cache read + cache write). The API reports no context window size, so there is no "context used" gauge.</InfoNote></p></div>
+        <UsageTiles summary={ui.usage} label="Usage of all sessions" />
+        <dl class="kv">
+          <dt>Records</dt><dd>{num(ui.usage.records)}</dd>
+          <dt>Cache read share</dt><dd>{pct(usageSummary.cacheShare)}</dd>
+        </dl>
+        {#if !ui.usage.records}<p class="note info">No usage has been recorded. Zero means nothing recorded.</p>{/if}
+      {/if}
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="us2-h">
+    <header><h2 id="us2-h">Usage of one session</h2></header>
+    <div class="body">
+      <Combo label="Session" bind:value={usageSession} options={sessionOptions(allSessions)} clearable loading={allSessions === null && !allSessionsErr} error={allSessionsErr}
+        empty="The controller has no sessions recorded." placeholder="Search sessions by goal, agent or status" hint="Choose a session to see its own usage. Leave it empty for the all-sessions figures above." />
+      {#if usageSession}<UsageTiles summary={scoped} error={scopedErr} label="Usage of the selected session" />{/if}
+    </div>
+  </section>
 
   <PricesPanel {providers} {providersError} byModel={[...rows.model, ...rows.capability.map(r => ({...r, model_id: marker(r.capability)}))]} {prefill} onchanged={load} />
 </div>

@@ -44,9 +44,10 @@
     if (!ctx.canAct || ctx.done) return;
     const b = node.props;
     if (ctx.collect && b.group !== 'root') {
+      if (ctx.picks[b.group]?.id === node.id) { delete ctx.picks[b.group]; return; }
       const g = cardGroups.find(x => x.key === b.group);
       ctx.picks[b.group] = {id: node.id, label: b.label, value: b.value, title: g?.title ?? ''};
-      if (cardGroups.every(x => ctx.picks[x.key])) send(choicesResult());
+      if (!parsed.fields.length && cardGroups.every(x => ctx.picks[x.key])) send(choicesResult());
       return;
     }
     if (ctx.collect && chosen.length) { const r = choicesResult(); send({...r, text: `${buttonMessage(b, {}, [])}\n${r.text}`, button: b.label, value: b.value}); return; }

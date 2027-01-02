@@ -45,7 +45,8 @@
   --gap-in: var(--s-2); --gap-block: var(--s-3); --gap-section: var(--s-4); --pad-card: var(--s-3); --pad-panel: var(--s-4); --chip-h: 20px;
   --head-h: calc(var(--ctl) + var(--s-2) * 2 + 1px); --head-h-sm: calc(var(--ctl-sm) + var(--s-2) * 2 + 1px);
 }
-@media (max-width: 760px) { :root { --ctl: 40px; --ctl-sm: 34px; --ctl-bar: 40px; --ctl-dense: 40px; } }
+@media (max-width: 760px) { :root { --ctl: var(--ctl-touch); --ctl-sm: 40px; --ctl-bar: var(--ctl-touch); --ctl-dense: var(--ctl-touch); } }
+@media (pointer: coarse) { :root { --ctl: var(--ctl-touch); --ctl-sm: 40px; --ctl-bar: var(--ctl-touch); --ctl-dense: var(--ctl-touch); } }
 
 :root, :root[data-theme='dark'] {
   color-scheme: dark;
@@ -288,7 +289,7 @@ table.data td.num, table.data th.num { text-align: right; }
 .cell-sub { display: block; font-size: var(--fs-xs); color: var(--muted); }
 @media (max-width: 640px) {
   .table-wrap { max-height: none; }
-  table.data thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+  table.data:not(.st-table) thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); visibility: hidden; }
   table.data, table.data tbody, table.data tr, table.data td, table.data th[scope='row'], table.data tr.grp th { display: block; width: 100%; }
   table.data tr { padding: 10px var(--s-3); border-bottom: 1px solid var(--line); }
   table.data tr.grp { padding: 0; }
@@ -489,7 +490,7 @@ html:has(.chat-launcher) { scroll-padding-bottom: calc(var(--foot-h) + var(--ctl
   .drawer { width: 100%; z-index: var(--z-drawer-sheet); top: 0; }
   .hide-s { display: none !important; } .show-s { display: inline; }
   .rail-tools.show-s { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
-  .rail-close.show-s { display: flex; justify-content: flex-end; position: sticky; top: calc(-1 * var(--s-3)); z-index: 1; margin: calc(-1 * var(--s-3)) calc(-1 * var(--s-3)) calc(-1 * var(--s-2)); padding: var(--s-2) var(--s-3); background: var(--surface); border-bottom: 1px solid var(--line-soft); }
+  .rail-close.show-s { display: flex; justify-content: flex-end; position: sticky; top: calc(-1 * var(--s-3)); z-index: var(--z-sticky); margin: calc(-1 * var(--s-3)) calc(-1 * var(--s-3)) calc(-1 * var(--s-2)); padding: var(--s-2) var(--s-3); background: var(--surface); border-bottom: 1px solid var(--line-soft); }
   .topbar .picker { order: 0; }
   .main { padding: var(--s-3); }
   .topbar { padding: var(--s-2) var(--s-3); }
@@ -511,7 +512,9 @@ html:has(.chat-launcher) { scroll-padding-bottom: calc(var(--foot-h) + var(--ctl
 .live.toast.in-flow > .note { margin-bottom: var(--s-2); }
 /* The toast lets clicks through, except on its Dismiss button, and the page gets room at its end, so no control stays under it. */
 .live.toast button { pointer-events: auto; }
-:root:has(.live.toast > .note) .main { padding-bottom: calc(var(--s-4) + 72px); }
+:root:has(.live.toast:not(.in-flow) > .note) .main { padding-bottom: calc(var(--s-4) + 72px); }
+body:has(dialog[open]) { overflow: hidden; }
+.dialog-body { overscroll-behavior: contain; }
 /* On a phone the bottom holds fixed controls (the chat composer and Send), so the toast shows at the top, under the header and job strip. */
 @media (max-width: 760px) {
   .live.toast { top: calc(var(--chrome-h) + var(--s-2)); bottom: auto; left: var(--s-3); right: var(--s-3); max-width: none; width: auto; }
@@ -636,7 +639,10 @@ html:has(.chat-launcher) { scroll-padding-bottom: calc(var(--foot-h) + var(--ctl
 pre.file { max-height: 64vh; white-space: pre; overflow: auto; }
 
 /* Current-project switcher: the header opens the project list in a dialog. */
-.proj-now { display: inline-flex; align-items: center; gap: var(--s-2); min-width: 0; max-width: 210px; min-height: 32px; padding: 0 var(--s-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); color: var(--text); cursor: pointer; text-align: left; font: inherit; font-weight: 600; }
+.proj-now { display: inline-flex; align-items: center; gap: var(--s-2); min-width: 0; max-width: clamp(220px, 26vw, 360px); min-height: 32px; padding: 0 var(--s-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); color: var(--text); cursor: pointer; text-align: left; font: inherit; font-weight: 600; }
+.conn-btn { border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); padding: 0 var(--s-2); min-height: var(--ctl-bar); cursor: pointer; font: inherit; }
+.conn-btn:hover { background: var(--surface-2); }
+.hdr-cmd kbd { margin-left: var(--s-1); }
 .proj-now:hover { border-color: var(--accent); background: var(--surface-2); }
 .proj-now .pn { flex: 0 1 auto; min-width: 0; } .proj-now code { flex: none; font-weight: 400; }
 @media (max-width: 760px) { .proj-now { flex: 1 1 90px; max-width: none; min-height: var(--ctl-bar); } .proj-now .eyebrow { display: none; } .proj-now .pn { flex: 1 1 auto; } }
@@ -802,7 +808,7 @@ form.install { margin-top: var(--s-2); padding-top: var(--s-2); border-top: 1px 
 @media (min-width: 761px) {
   .topbar { flex-wrap: nowrap; gap: var(--s-2) var(--s-3); padding-top: 6px; padding-bottom: 6px; }
   .topbar .conn, .topbar .seg[aria-label='Theme'] { flex: none; }
-  .topbar .proj-now { flex: 0 1 200px; }
+  .topbar .proj-now { flex: 0 1 clamp(220px, 26vw, 360px); }
 }
 @media (min-width: 761px) and (max-width: 1280px) { .topbar .conn .num { display: none; } .brand > span { display: none; } }
 .rail-foot { justify-content: space-between; }
@@ -895,7 +901,7 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .mem-models { display: flex; flex-wrap: wrap; gap: var(--s-1); margin: var(--s-2) 0 0; padding: 0; list-style: none; max-height: 220px; overflow: auto; } .mem-models li code { display: inline-block; padding: 1px 8px; border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--bg); font-size: var(--fs-xs); white-space: normal; overflow-wrap: anywhere; }
 
 /* Companion controls (M7.14). A button in the same row as a field, select or combo takes the field height, so the row lines up at every breakpoint. */
-:is(.cluster, .toolbar, .between, .mem-filters, .form > div, header):has(> input:not([type='checkbox']):not([type='radio']), > select, > label.sel, > label.search, > .combo, > .field) > .btn { min-height: var(--ctl); }
+:is(.cluster, .toolbar, .between, .mem-filters, .form > div, .ps-row, header):has(> input:not([type='checkbox']):not([type='radio']), > select, > label.sel, > label.search, > .combo, > .field) > .btn { min-height: var(--ctl); }
 .mem-filters .field > .btn { min-height: var(--ctl); }
 .row-acts .btn { min-height: var(--ctl-sm); }
 @media (max-width: 760px) { .row-acts { width: 100%; } .row-acts .btn { flex: 1 1 auto; } }
@@ -1323,7 +1329,7 @@ dialog.dialog::backdrop { background: var(--scrim); }
     .c-acts > .c-act::before { right: -8px; }
     .c-split { flex-direction: row-reverse; }
     .c-act.c-queue { padding: var(--s-1); }
-    .c-more { min-width: 24px; z-index: 1; }
+    .c-more { min-width: 24px; z-index: var(--z-sticky); }
     .c-more::before { left: -20px; }
     .composer-box[data-composer-surface]:has(.c-more) textarea { padding-inline-end: 20px; }
   }
@@ -1622,7 +1628,7 @@ rect.sc-mark { fill: none; }
 .th-sort:hover { color: var(--text); }
 .th-sort:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--r-sm); }
 .th-dir { font-size: 0.75em; color: var(--muted); }
-th[aria-sort] .th-dir { color: var(--accent-text); }
+th[aria-sort] .th-dir { color: var(--accent); }
 .st-table td.num .cell-sub { display: block; }
 .pr-form { padding-top: var(--gap-block); border-top: 1px solid var(--line-soft); }
 .pr-prices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); gap: var(--gap-in) var(--s-3); }
@@ -2053,9 +2059,19 @@ details.err-detail > code { display: block; margin-top: var(--s-1); font-size: v
 .pp-none { padding: var(--s-2) var(--s-3); }
 @media (max-width: 640px) { .pp-item { grid-template-columns: minmax(0, 1fr); } }
 
-/* Contrast (SH-11, CH-15, CD-9): --muted is 4.0 to 4.5:1 on tinted and selected rows. Small metadata there uses --text-2. */
-.jobs .chip > .faint, .msgl .faint,
+/* Contrast (SH-11, CH-15, CD-9): --muted is 4.0 to 4.5:1 on tinted, surface-2, and selected rows. Small metadata there uses --text-2. */
+.jobs .chip > .faint, .msgl .faint, .note .faint, .panel > .toolbar .faint, .st-tile .faint,
 :is(.sel, [aria-current='true'], [aria-selected='true'], [data-selected='true'], .msg[data-role='user'], .transcript > li[data-role='user'], .transcript > li[data-role='operator']) .faint { color: var(--text-2); }
+.view-head :is(h1, h2) { font-size: var(--fs-lg); }
+progress.progress, progress.oui-bar { display: block; width: 100%; height: 8px; border: 0; border-radius: var(--r-pill); overflow: hidden; background: var(--surface-2); accent-color: var(--accent); appearance: none; }
+progress.progress::-webkit-progress-bar, progress.oui-bar::-webkit-progress-bar { background: var(--surface-2); border-radius: var(--r-pill); }
+progress.progress::-webkit-progress-value, progress.oui-bar::-webkit-progress-value { background: var(--accent); border-radius: var(--r-pill); }
+progress.progress::-moz-progress-bar, progress.oui-bar::-moz-progress-bar { background: var(--accent); border-radius: var(--r-pill); }
+@media (max-width: 760px), (pointer: coarse) {
+  .info-btn::before { inset: -12px; }
+  .combo-box .clear, .chip-sel .x { min-width: 32px; min-height: 32px; }
+  .th-sort { min-height: 36px; padding-block: var(--s-1); }
+}
 .chip-kind { flex: none; font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-2); }
 
 /* Desktop title bar (t_c5c14e97). Only with the desktop bridge: html[data-desktop] and header[data-titlebar] are set by

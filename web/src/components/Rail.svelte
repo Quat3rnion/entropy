@@ -1,5 +1,4 @@
 <script>
-  import ProjectLocation from './ProjectLocation.svelte';
   import Readiness from './Readiness.svelte';
   import RailNav from './RailNav.svelte';
   import Dialog from './Dialog.svelte';
@@ -25,9 +24,10 @@
   // Views that show NoProject, with its full Get started list, while no project is open.
   const NO_PROJECT_VIEWS = new Set(['board', 'chat', 'queue', 'activity', 'recipes', 'hosts', 'files', 'terminal', 'git', 'gitlab', 'knowledge', 'plans', 'conversations', 'workstations']);
   const plist = $derived(projectRows());
-  const current = $derived(ui.projects?.find(r => r.id === ui.project));
-  let pq = $state(''), railEl = $state(), listEl = $state(), opened = false;
-  const shownProjects = $derived(filterProjects(plist.rows, pq));
+  let pq = $state(''), showArchived = $state(false), railEl = $state(), listEl = $state(), opened = false;
+  const archivedCount = $derived(plist.rows.filter(r => ui.archivedProjects.includes(r.id)).length);
+  const visibleProjects = $derived(showArchived ? plist.rows : plist.rows.filter(r => !ui.archivedProjects.includes(r.id) || r.id === ui.project));
+  const shownProjects = $derived(filterProjects(visibleProjects, pq));
   const tabStop = $derived(shownProjects.some(r => r.id === ui.project) ? ui.project : shownProjects[0]?.id);
   function projectKeys(e) {
     const items = [...listEl.querySelectorAll('.proj-item')], i = items.indexOf(document.activeElement);
@@ -47,7 +47,7 @@
     else if (opened) { opened = false; if (railEl?.contains(document.activeElement) || document.activeElement === document.body) tick().then(() => document.querySelector('.foot .menu')?.focus()); }
   });
   // M7.36: create, enroll and clone live on the Projects page; the rail links there.
-  function closeSwitcher() { ui.projectSwitcher = false; pq = ''; }
+  function closeSwitcher() { ui.projectSwitcher = false; pq = ''; showArchived = false; }
   function choose(r) { openProject(r.id, r.name); closeSwitcher(); }
   function allProjects() { closeSwitcher(); ui.view = 'projects'; ui.rail = false; if (Array.isArray(ui.projects) && !ui.projects.length) ui.createOpen = true; }
   function openWork(id) { ui.view = 'board'; selectCard(id); ui.rail = false; }
@@ -75,37 +75,40 @@
 {#snippet icon(d)}<svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path {d} /></svg>{/snippet}
 
 {#snippet projects()}
-  <section class="panel" aria-labelledby="rail-projects">
-    <header><h2 id="rail-projects" class="eyebrow">Projects {#if plist.rows.length}<span class="count">{pq.trim() ? `${shownProjects.length} of ${plist.rows.length}` : plist.rows.length}</span>{/if}</h2>
-      <button id="rail-all-projects" data-autofocus={!plist.rows.length ? '' : undefined} class="btn small ghost" aria-current={ui.view === 'projects' ? 'page' : undefined} onclick={allProjects}>All projects</button></header>
-    <div class="body">
-      {#if ui.projectsError}
-        <p class="note bad" role="alert">Could not read projects from the controller: {ui.projectsError}{plist.source === 'browser' ? ' Showing projects remembered in this browser instead.' : ' Showing the last list received.'}</p>
-      {:else if ui.projects === null}<p class="hint" style="padding: var(--s-2)">Loading projects...</p>{/if}
-      {#if plist.rows.length}
-        <label class="search rail-search"><span class="sr">Search projects</span>
-          <input id="rail-project-search" data-autofocus type="search" bind:value={pq} placeholder="Search projects" autocomplete="off" spellcheck="false" aria-controls="rail-project-list" onkeydown={searchKeys}></label>
-        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <ul class="plain proj-list" id="rail-project-list" aria-label="Projects" bind:this={listEl} onkeydown={projectKeys}>
-          {#each shownProjects as r (r.id)}
-            {@const folder = r.ssh_location?.directory ?? r.directory}
-            <li><button class="proj-item" data-project={r.id} aria-current={r.id === ui.project ? 'true' : undefined} tabindex={r.id === tabStop ? 0 : -1} onclick={() => choose(r)}
-              title={`${r.id}${folder ? '\n' + folder : '\nno directory'}${r.git_url ? '\n' + remoteLabel(r.git_url) : ''}`}>
-              <span class="pi-top"><span class="pi-name">{label(r)}</span>{#if r.id === ui.project}<span class="badge pi-cur" data-tone="info"><span class="shape" aria-hidden="true"></span>Current</span>{/if}</span>
-              <span class="pi-sub truncate"><code>{shortId(r.id)}</code> <span class="mono">{r.ssh_location ? 'SSH ' : ''}{folder ? shortPath(folder, 30) : plist.source === 'controller' ? 'no directory' : 'location unknown'}</span></span>
-              {#if r.git_url}<span class="pi-sub truncate">{remoteLabel(r.git_url)}</span>{/if}
-            </button></li>
-          {:else}<li class="hint" style="padding: var(--s-2)">No project matches "{pq}". <button class="link" onclick={() => (pq = '')}>Clear the search</button></li>{/each}
-        </ul>
-      {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Choose All projects, then New or Import.</p>{/if}
+  <div class="stack tight" aria-labelledby="rail-projects">
+    <div class="between">
+      <span id="rail-projects" class="eyebrow">Projects {#if visibleProjects.length}<span class="count">{pq.trim() ? `${shownProjects.length} of ${visibleProjects.length}` : visibleProjects.length}</span>{/if}</span>
+      <span class="cluster">
+        {#if archivedCount}<button type="button" class="btn small ghost" aria-pressed={showArchived} onclick={() => (showArchived = !showArchived)}>{showArchived ? 'Hide archived' : `Show ${archivedCount} archived`}</button>{/if}
+        <button id="rail-all-projects" data-autofocus={!visibleProjects.length ? '' : undefined} class="btn small ghost" aria-current={ui.view === 'projects' ? 'page' : undefined} onclick={allProjects}>All projects</button>
+      </span>
     </div>
-  </section>
+    {#if ui.projectsError}
+      <p class="note bad" role="alert">Could not read projects from the controller: {ui.projectsError}{plist.source === 'browser' ? ' Showing projects remembered in this browser instead.' : ' Showing the last list received.'}</p>
+    {:else if ui.projects === null}<p class="hint" style="padding: var(--s-2)">Loading projects...</p>{/if}
+    {#if visibleProjects.length}
+      <label class="search rail-search"><span class="sr">Search projects</span>
+        <input id="rail-project-search" data-autofocus type="search" bind:value={pq} placeholder="Search projects" autocomplete="off" spellcheck="false" aria-controls="rail-project-list" onkeydown={searchKeys}></label>
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <ul class="plain proj-list" id="rail-project-list" aria-label="Projects" bind:this={listEl} onkeydown={projectKeys}>
+        {#each shownProjects as r (r.id)}
+          {@const folder = r.ssh_location?.directory ?? r.directory}
+          <li><button class="proj-item" data-project={r.id} aria-current={r.id === ui.project ? 'true' : undefined} tabindex={r.id === tabStop ? 0 : -1} onclick={() => choose(r)}
+            title={`${r.id}${folder ? '\n' + folder : '\nno directory'}${r.git_url ? '\n' + remoteLabel(r.git_url) : ''}`}>
+            <span class="pi-top"><span class="pi-name">{label(r)}</span>{#if r.id === ui.project}<span class="badge pi-cur" data-tone="info"><span class="shape" aria-hidden="true"></span>Current</span>{/if}{#if ui.archivedProjects.includes(r.id)}<span class="badge plain xs">archived</span>{/if}</span>
+            <span class="pi-sub truncate"><code>{shortId(r.id)}</code> <span class="mono">{r.ssh_location ? 'SSH ' : ''}{folder ? shortPath(folder, 30) : plist.source === 'controller' ? 'no directory' : 'location unknown'}</span></span>
+            {#if r.git_url}<span class="pi-sub truncate">{remoteLabel(r.git_url)}</span>{/if}
+          </button></li>
+        {:else}<li class="hint" style="padding: var(--s-2)">No project matches "{pq}". <button class="link" onclick={() => (pq = '')}>Clear the search</button></li>{/each}
+      </ul>
+    {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Choose All projects, then New or Import.</p>{/if}
+  </div>
 {/snippet}
 
 {#if ui.projectSwitcher}
   <Dialog title="Switch project" onclose={closeSwitcher}>{@render projects()}</Dialog>
 {/if}
-<nav class="rail" id="workspace" class:open={ui.rail} aria-label="Workspace" bind:this={railEl} {inert}>
+<aside class="rail" id="workspace" class:open={ui.rail} aria-label="Workspace" bind:this={railEl} {inert}>
   <div class="rail-close show-s"><button type="button" class="btn small ghost" onclick={() => (ui.rail = false)} data-rail-close>Close navigation</button></div>
   <RailNav {narrow} {compact} />
   {#if compact}
@@ -118,17 +121,9 @@
         title="Close project {projectLabel(ui.project)}">{@render icon('M2 5h6l2 2h8v10H2z M8 10l4 4 M12 10l-4 4')}</button>{/if}
     </div>
   {/if}
-  {#if !ui.projectSwitcher}{@render projects()}{/if}
 
-  <!-- SH-9: below Projects, so the project list stays near the top; not shown while the main panel already shows the full list (NoProject). -->
+  <!-- SH-9: not shown while the main panel already shows the full list (NoProject). -->
   {#if !(!ui.project && NO_PROJECT_VIEWS.has(ui.view))}<Readiness variant="card" />{/if}
-
-  {#if ui.project}
-    <section class="panel" aria-labelledby="rail-loc">
-      <header><h2 id="rail-loc" class="eyebrow">Location</h2><button class="btn small ghost" onclick={() => { ui.view = 'settings'; ui.cc = 'location'; ui.rail = false; }}>Details</button></header>
-      <div class="body"><div style="padding: var(--s-2)"><ProjectLocation project={current} short /></div></div>
-    </section>
-  {/if}
 
   <section class="panel" aria-labelledby="rail-work">
     <header><h2 id="rail-work" class="eyebrow">In work {#if ui.project}<span class="count">{inWork.length}</span>{/if}</h2>
@@ -182,19 +177,20 @@
     </div>
   </div>
   <div class="cluster rail-foot">
-    <button class="btn small ghost" onclick={() => { ui.rail = false; ui.palette = true; }} aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'} title="Open the command palette ({mac ? 'Command+K' : 'Ctrl+K'})">Commands <kbd>{mac ? '\u2318K' : 'Ctrl K'}</kbd></button>
+    <button class="btn small ghost show-s" onclick={() => { ui.rail = false; ui.palette = true; }} aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'} title="Open the command palette ({mac ? 'Command+K' : 'Ctrl+K'})">Commands <kbd>{mac ? '\u2318K' : 'Ctrl K'}</kbd></button>
     {#if ui.project}<button class="btn small ghost" onclick={close}>Close project</button>{/if}
   </div>
   {#if narrow}<div class="rail-cue" data-rail-cue={more ? 'on' : 'off'} aria-hidden="true"><span>More below{@render icon('m5 8 5 5 5-5')}</span></div>{/if}
-</nav>
+</aside>
 
 <style>
   .work-pages { display: flex; align-items: center; justify-content: space-between; gap: var(--s-1); }
   .work-pages .btn { padding-inline: var(--s-1); }
   .work-pages .xs { text-align: center; font-variant-numeric: tabular-nums; }
   /* Icons only: style.css hides every rail child but the view list; these keep the project actions (2.13). */
-  /* Sticky at the bottom edge, so the actions stay in view when the view list is taller than the window. */
-  :global(.app.icons-only) .rail > .rail-actions { display: flex; flex-direction: column; align-items: center; gap: var(--s-1); position: sticky; bottom: calc(-1 * var(--s-3)); z-index: 1;
+  /* Sticky at the bottom edge, with bottom padding on the nav so the last icon is never clipped behind the sticky bar. */
+  :global(.app.icons-only) .rail > :global(.rail-nav) { padding-bottom: 116px; }
+  :global(.app.icons-only) .rail > .rail-actions { display: flex; flex-direction: column; align-items: center; gap: var(--s-1); position: sticky; bottom: calc(-1 * var(--s-3)); z-index: var(--z-sticky);
     margin: 0 calc(-1 * var(--s-2)) calc(-1 * var(--s-3)); padding: var(--s-2) var(--s-2) var(--s-3); border-top: 1px solid var(--line); background: var(--bg); }
   .rail-actions .btn { width: 100%; min-height: var(--ctl); padding: 0; color: var(--text-2); }
   .rail-actions .btn:hover:not(:disabled) { color: var(--text); background: var(--surface-2); }

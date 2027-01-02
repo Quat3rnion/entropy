@@ -22,7 +22,7 @@
   import Goals from './Goals.svelte';
   import {ui, need, cards, cardChoices, createCard, createTriage, selectCard, cardContextOf, cardCompactionsOf, cardSpendingOf, refreshBoard} from '../lib/store.svelte.js';
   const unavailable = $derived(ui.boardErrors.some(error => error.startsWith('board:')));
-  import {registerDraft} from '../lib/unsaved.js';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import RoleNeed from './RoleNeed.svelte';
   const opNeed = $derived(need('POST', '/projects/id/cards'));
   import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions, closesDependency} from '../lib/format.js';
@@ -41,15 +41,36 @@
   // The same total as the filter bar: archived cards count only while they are shown, or when they are all there is.
   const hiddenCount = $derived(statusCounts(all, ui.filters.showArchived || ui.filters.status.includes('archived')).all || all.length);
   const pos = $derived(new Map(queueRows(ui.board).map(r => [r.cardId, r.position])));
-  const groups = $derived(STATUSES.map(s => ({status: s, rows: shown.filter(c => c.status === s)})).filter(g => g.rows.length));
-  const flat = $derived([...shown].sort((a, b) => (pos.get(a.id) ?? 1e6) - (pos.get(b.id) ?? 1e6) || b.created_at.localeCompare(a.created_at)));
+  let sortBy = $state('queue'), sortDir = $state('asc');
+  function toggleSort(col) {
+    if (sortBy === col) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+    else { sortBy = col; sortDir = ['priority', 'attempts', 'created'].includes(col) ? 'desc' : 'asc'; }
+  }
+  const sortOrder = (a, b) => {
+    const dir = sortDir === 'asc' ? 1 : -1;
+    let cmp = 0;
+    if (sortBy === 'priority') cmp = (a.priority ?? 0) - (b.priority ?? 0);
+    else if (sortBy === 'title') cmp = a.title.localeCompare(b.title);
+    else if (sortBy === 'status') cmp = STATUSES.indexOf(a.status) - STATUSES.indexOf(b.status);
+    else if (sortBy === 'attempts') cmp = (Number(attempts(a)) || 0) - (Number(attempts(b)) || 0);
+    else if (sortBy === 'created') cmp = a.created_at.localeCompare(b.created_at);
+    else cmp = (pos.get(a.id) ?? 1e6) - (pos.get(b.id) ?? 1e6);
+    return (cmp * dir) || b.created_at.localeCompare(a.created_at);
+  };
+  const groups = $derived(STATUSES.map(s => ({status: s, rows: shown.filter(c => c.status === s).toSorted(sortOrder)})).filter(g => g.rows.length));
+  const flat = $derived(shown.toSorted(sortOrder));
   // Include status headings in the measured order and ARIA row indices, but
   // skip them when an arrow key moves between card titles.
   const listRows = $derived(ui.grouped
     ? groups.flatMap(g => [{id: `group:${g.status}`, group: g.status, count: g.rows.length}, ...g.rows])
     : flat);
   function clearNew() { title = body = ''; deps = []; priority = 0; open = false; }
-  onMount(() => registerDraft({scope: 'view', label: 'new card', dirty: () => !!(title || body || priority || deps.length), discard: clearNew}));
+  const newCardDraft = {scope: 'view', label: 'new card', dirty: () => open && !!(title || body || priority || deps.length), discard: clearNew};
+  function toggleNewCard() {
+    if (open) { if (!allowDiscard(newCardDraft)) return; clearNew(); }
+    else open = true;
+  }
+  onMount(() => registerDraft(newCardDraft));
   async function submit(e) {
     e.preventDefault();
     const ok = start === 'triage' ? await createTriage({title, body, priority}) : await createCard({title, body, priority, dependencies: [...deps]});
@@ -79,7 +100,7 @@
         <button aria-pressed={ui.boardMode === 'kanban'} onclick={() => (ui.boardMode = 'kanban')}>Kanban</button>
         <button aria-pressed={ui.boardMode === 'list'} onclick={() => (ui.boardMode = 'list')}>List</button>
         <button aria-pressed={ui.boardMode === 'graph'} onclick={() => (ui.boardMode = 'graph')}>Graph</button></div>
-      <button class="btn primary" aria-expanded={open} aria-controls="new-card" onclick={() => open = !open}>New card</button>
+      <button class="btn primary" aria-expanded={open} aria-controls="new-card" onclick={toggleNewCard}>New card</button>
     </header>
     <div class="body" id="new-card" hidden={!open}>
       <form class="form" onsubmit={submit}>
@@ -94,7 +115,7 @@
           <label class="field"><span>Priority</span><input required type="number" step="1" min="-2147483648" max="2147483647" bind:value={priority}></label>
           {#if start === 'draft'}<Combo multiple label="Depends on (cards in this project)" bind:values={deps} options={choices} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError} empty="This project has no cards yet, so there is nothing to depend on." placeholder="Search cards by title or id" />{:else}<p class="hint">No parents in triage.<InfoNote topic="parents in triage">Parents are linked after the card is specified, from its Links tab. The triage endpoint takes no dependencies.</InfoNote></p>{/if}
         </div>
-        <div class="cluster"><button class="btn primary" disabled={ui.busy || !title.trim() || !!opNeed}>Create card</button><RoleNeed need={opNeed} what="Create card" /></div>
+        <div class="cluster"><button class="btn primary" disabled={ui.busy || !title.trim() || !!opNeed}>Create card</button><button type="button" class="btn" onclick={toggleNewCard}>Cancel</button><RoleNeed need={opNeed} what="Create card" /></div>
       </form>
     </div>
     <FilterBar showGroup={ui.boardMode === 'list'} shown={shown.length}>
@@ -116,16 +137,27 @@
         <VirtualList class="table-wrap" items={listRows} columns={8} estimate={60} isGroup={row => !!row.group}>
           {#snippet tableHead()}
             <caption class="sr">Cards{ui.grouped ? ', grouped by status' : ''}</caption>
-            <thead><tr aria-rowindex="1"><th scope="col">Pri</th><th scope="col">Card</th><th scope="col">Status</th><th scope="col">Owner</th><th scope="col" class="num">Attempts</th><th scope="col">Deps</th><th scope="col">Queue</th><th scope="col">Created</th></tr></thead>
+            <thead><tr aria-rowindex="1">
+              {#each [['priority', 'Pri', false], ['title', 'Card', false], ['status', 'Status', false]] as [col, lbl, num]}
+                <th scope="col" class:num aria-sort={sortBy === col ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
+                  <button type="button" class="th-sort" onclick={() => toggleSort(col)}>{lbl}<span class="th-dir" aria-hidden="true">{sortBy === col ? (sortDir === 'asc' ? '▲' : '▼') : '⇅'}</span></button>
+                </th>
+              {/each}
+              <th scope="col">Owner</th>
+              <th scope="col" class="num" aria-sort={sortBy === 'attempts' ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}><button type="button" class="th-sort" onclick={() => toggleSort('attempts')}>Attempts<span class="th-dir" aria-hidden="true">{sortBy === 'attempts' ? (sortDir === 'asc' ? '▲' : '▼') : '⇅'}</span></button></th>
+              <th scope="col">Deps</th>
+              <th scope="col" aria-sort={sortBy === 'queue' ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}><button type="button" class="th-sort" onclick={() => toggleSort('queue')}>Queue<span class="th-dir" aria-hidden="true">{sortBy === 'queue' ? (sortDir === 'asc' ? '▲' : '▼') : '⇅'}</span></button></th>
+              <th scope="col" aria-sort={sortBy === 'created' ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}><button type="button" class="th-sort" onclick={() => toggleSort('created')}>Created<span class="th-dir" aria-hidden="true">{sortBy === 'created' ? (sortDir === 'asc' ? '▲' : '▼') : '⇅'}</span></button></th>
+            </tr></thead>
           {/snippet}
           {#snippet children(c, index, arrow, measure)}
             {#if c.group}
-              <tr class="grp" data-index={index} aria-rowindex={index + 2} {@attach measure}><th colspan="8" scope="row"><span class="cluster"><span class="badge plain" data-status={c.group}><span class="shape" aria-hidden="true"></span>{c.group}</span><span class="count">{c.count}</span><InfoNote topic="status {c.group}">{STATUS_HELP[c.group]}</InfoNote></span></th></tr>
+              <tr class="grp" data-index={index} aria-rowindex={index + 2} {@attach measure}><th colspan="8" scope="colgroup"><span class="cluster"><span class="badge plain" data-status={c.group}><span class="shape" aria-hidden="true"></span>{c.group}</span><span class="count">{c.count}</span><InfoNote topic="status {c.group}">{STATUS_HELP[c.group]}</InfoNote></span></th></tr>
             {:else}
               <tr data-index={index} aria-rowindex={index + 2} {@attach measure} aria-current={ui.selected === c.id ? 'true' : undefined} class:secondary={c.status === 'archived'} onclick={() => selectCard(c.id)}>
                 <td data-label="Priority"><span class="prio" title="Priority {c.priority}" class:hi={c.priority > 0} class:lo={c.priority < 0}>P{c.priority > 0 ? '+' : ''}{c.priority}</span></td>
                 <td data-label="Card" class="wrap"><button class="cell-title" data-row aria-pressed={ui.selected === c.id} onkeydown={arrow} onclick={e => { e.stopPropagation(); selectCard(c.id); }}>{c.title}</button>{#if c.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}<span class="cell-sub mono">{c.id.replace(/^card-/, '').slice(0, 8)}</span>{#if cardContextOf(c.id) || cardSpendingOf(c.id) || cardCompactionsOf(c.id)?.total}<span class="row-ctx"><ContextMeter compact snap={cardContextOf(c.id)} name="Card context" /><CompactionMark id={c.id} /><SpendMark row={cardSpendingOf(c.id)} badge /></span>{/if}{#if (ui.forgeLinks ?? []).some(l => l.card_id === c.id)}<span class="badges forge-cell"><ForgeBadges id={c.id} /></span>{/if}</td>
-                <td data-label="Status"><StatusMark status={c.status} /><StalledMark id={c.id} /><ForgeUnreadBadge count={c.forge_unread} /><PublishBadge publication={c.publish} />{#if c.waiting_on_forge && !c.publish}<ForgeWaitBadge wait={c.waiting_on_forge} />{/if}</td>
+                <td data-label="Status"><StatusMark status={c.status} /><StalledMark id={c.id} />{#if c.auto_dispatch_hold && c.status === 'ready'} <span class="badge warn xs" data-hold-badge title="Automatic dispatch skips this card until you run it.">On hold</span>{/if}{#if c.checking} <span class="badge plain xs" data-checking title={c.checking.command}>Checking</span>{/if}<ForgeUnreadBadge count={c.forge_unread} /><PublishBadge publication={c.publish} />{#if c.waiting_on_forge && !c.publish}<ForgeWaitBadge wait={c.waiting_on_forge} />{/if}</td>
                 <td data-label="Owner" class:faint={metaFaint(owner(c))}>{owner(c)}</td>
                 <td data-label="Attempts" class="num" class:faint={metaFaint(attempts(c))}>{attempts(c)}</td>
                 <td data-label="Dependencies" class:none={!c.dependencies.length}>{#if c.dependencies.length}{c.dependencies.length}{#if openDeps(c)} <span class="warn-t">({openDeps(c)} open)</span>{/if}{:else}<span class="faint">none</span>{/if}</td>

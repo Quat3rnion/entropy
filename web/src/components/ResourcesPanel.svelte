@@ -275,9 +275,9 @@
 </div>
 
 <style>
-  .res { border: 1px solid var(--line); border-radius: var(--radius, 6px); padding: var(--s-3); display: grid; gap: var(--s-2); min-width: 0; }
+  .res { border: 1px solid var(--line); border-radius: var(--r-tile); padding: var(--s-3); display: grid; gap: var(--s-2); min-width: 0; }
   .res-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-2); }
-  .res-name { display: flex; align-items: center; gap: var(--s-2); margin: 0; font-size: var(--fs-md, 1rem); }
+  .res-name { display: flex; align-items: center; gap: var(--s-2); margin: 0; font-size: var(--fs-md); }
   .res-cap, .add-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s-2); }
   .res-cap .field input, .add-row .field input[inputmode="numeric"] { width: 7rem; }
   .add-row .field:first-child { flex: 1 1 14rem; }

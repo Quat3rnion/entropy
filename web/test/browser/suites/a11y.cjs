@@ -51,7 +51,7 @@ module.exports = suite('a11y', [
   }},
   {name: 'landmarks: one main, a banner, a labelled workspace nav, a labelled footer', viewports: ['desktop'], fn: async t => {
     await t.open(); assert.equal(await t.page.getByRole('main').count(), 1); assert.equal(await t.page.getByRole('banner').count(), 1);
-    assert.equal(await t.page.getByRole('navigation', {name: 'Workspace'}).count(), 1); assert.equal(await t.page.getByRole('contentinfo', {name: 'Health'}).count(), 1);
+    assert.equal(await t.page.getByRole('complementary', {name: 'Workspace'}).count(), 1); assert.equal(await t.page.getByRole('contentinfo', {name: 'Health'}).count(), 1);
     assert.equal(await t.page.getByRole('navigation', {name: 'Views'}).count(), 1, 'the view navigation is not one labelled nav'); assert.equal(await t.page.locator('.topbar [role=tab], .topbar [data-view]').count(), 0, 'view tabs are still in the header');
   }},
   {name: 'rail navigation: arrow keys move focus and Enter opens a view; "/" focuses search; Ctrl+K opens the palette and Enter navigates', viewports: ['desktop'], needs: ['cards'], fn: async t => {
@@ -85,7 +85,7 @@ module.exports = suite('a11y', [
     await t.open(); const check = async w => { const sw = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(sw <= 360, `${w}: scrollWidth ${sw}`); const e = await t.page.evaluate(escapes, 360); assert.deepEqual(e, [], `${w}: elements outside the viewport`); };
     await check('board'); for (const v of VIEWS.slice(1)) { await t.go(v); await t.page.waitForTimeout(350); await check(v); }
     await t.go('sessions'); for (const id of ['traces', 'runs', 'broadcast']) { await t.page.locator('#st-' + id).click(); await t.page.waitForTimeout(250); await check('sessions/' + id); }
-    await t.go('settings'); for (const s of ['Security', 'Project location', 'Agents', 'Tool permissions', 'Providers', 'Usage']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(200); await check('settings/' + s); }
+    await t.go('settings'); for (const s of ['Security', 'Project location', 'Agents', 'Tool permissions', 'Providers']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(200); await check('settings/' + s); }
   }},
   {name: 'no overflow at 360px with the rail open, the drawer open, a list open and the palette open', viewports: ['mobile'], needs: ['cards'], fn: async t => {
     await t.open(); const sw = async w => { assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth) <= 360, w + ' overflows'); };

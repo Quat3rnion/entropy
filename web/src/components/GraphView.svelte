@@ -11,7 +11,11 @@
   import {startView, revealView, relations} from '../lib/graph.js';
   let {cards, all, ghost = false} = $props();
   const uid = $props.id();
-  const g = $derived(graphLayout(cards, all));
+  let connectedOnly = $state(false);
+  const fullGraph = $derived(graphLayout(cards, all));
+  const connectedIds = $derived(new Set(fullGraph.edges.flatMap(e => [e.from, e.to])));
+  const shownCards = $derived(connectedOnly && connectedIds.size ? cards.filter(c => connectedIds.has(c.id)) : cards);
+  const g = $derived(graphLayout(shownCards, all));
   const rel = $derived(relations(g));
   let view = $state({x: 0, y: 0, k: 1}), box = $state(), size = $state({width: 0, height: 0}), fitted = $state(''), partial = $state(false), panning = null, focusId = $state('');
   const sig = $derived(g.nodes.map(n => n.id).join('|') + g.width + g.height);
@@ -27,6 +31,10 @@
   const setView = v => { view = v; };
   function start() { const v = startView(g, size); view = {x: v.x, y: v.y, k: v.k}; partial = v.partial; fitted = sig; }
   function fit() { const k = fitScale({width: g.width, height: g.height}, size, 1); view = {k, x: Math.max(0, (size.width - g.width * k) / 2), y: Math.max(0, (size.height - g.height * k) / 2)}; partial = false; fitted = sig; }
+  function centerSelected() {
+    const n = g.nodes.find(x => x.id === selected);
+    if (n && size.width && size.height) view = revealView(view, n, size);
+  }
   $effect(() => { if (size.width && size.height && fitted !== sig) start(); });
   function zoomed(f, cx = size.width / 2, cy = size.height / 2) { const k = Math.min(3, Math.max(0.1, view.k * f)); return {k, x: cx - (cx - view.x) * (k / view.k), y: cy - (cy - view.y) * (k / view.k)}; }
   function wheel(e) { if (!e.ctrlKey && !e.metaKey) return; e.preventDefault(); const r = box.getBoundingClientRect(); view = zoomed(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - r.left, e.clientY - r.top); }
@@ -72,6 +80,8 @@
   <div class="toolbar graph-tools" role="group" aria-label="Graph view controls">
     <button class="btn small" onclick={() => setView(zoomed(1 / 1.2))} aria-label="Zoom out">-</button><button class="btn small" onclick={() => setView(zoomed(1.2))} aria-label="Zoom in">+</button>
     <button class="btn small" onclick={fit}>Fit</button><button class="btn small" onclick={() => setView({x: NODE.pad, y: NODE.pad, k: 1})}>100%</button>
+    {#if !ghost && selected && g.nodes.some(n => n.id === selected)}<button class="btn small" onclick={centerSelected}>Center selected</button>{/if}
+    {#if !ghost && fullGraph.edges.length && fullGraph.nodes.length > connectedIds.size}<label class="check xs"><input type="checkbox" bind:checked={connectedOnly}> Connected only</label>{/if}
     <span class="faint xs">{cardCount} {cardCount === 1 ? 'card' : 'cards'}, {g.edges.length} {g.edges.length === 1 ? 'dependency' : 'dependencies'} | zoom {Math.round(view.k * 100)}%</span><InfoNote topic="graph controls">Tab moves to a card; the arrow keys move between cards and Enter opens one. On the background, drag or use the arrow keys to pan; + and - zoom; 0 fits the graph. Ctrl and the wheel zoom.</InfoNote>
   </div>
   {#if g.cycleIds.length}<p class="note bad" role="alert" data-graph-note="cycle"><b>Dependency cycle.</b> {g.cycleIds.length} cards form a loop: {g.cycleIds.map(nameOf).join(', ')}. The connectors that close the loop are dashed red. The controller rejects new cycles, so this comes from existing data.</p>{/if}
@@ -88,15 +98,15 @@
       onwheel={wheel} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} onkeydown={key}>
       <svg class="graph" width="100%" height="100%">
         <defs aria-hidden="true">
-          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--text-2)" /></marker>
-          <marker id="arrow-hot" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--accent)" /></marker>
-          <marker id="arrow-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--bad)" /></marker>
+          <marker id="{uid}-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--text-2)" /></marker>
+          <marker id="{uid}-arrow-hot" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--accent)" /></marker>
+          <marker id="{uid}-arrow-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--bad)" /></marker>
         </defs>
         <g transform="translate({view.x} {view.y}) scale({view.k})">
           <g aria-hidden="true">
             {#each g.edges as e (e.from + '>' + e.to)}
               <path class="edge" class:hot={touching.has(e.from + '>' + e.to)} class:cycle={e.cycle} class:ghost={e.missing} d={e.d} data-edge="{e.from}>{e.to}" data-from={e.from} data-to={e.to}
-                marker-end={e.cycle ? 'url(#arrow-bad)' : touching.has(e.from + '>' + e.to) ? 'url(#arrow-hot)' : 'url(#arrow)'} fill="none"><title>{nameOf(e.from)} blocks {nameOf(e.to)}{e.cycle ? ' (closes a cycle)' : ''}</title></path>
+                marker-end={e.cycle ? `url(#${uid}-arrow-bad)` : touching.has(e.from + '>' + e.to) ? `url(#${uid}-arrow-hot)` : `url(#${uid}-arrow)`} fill="none"><title>{nameOf(e.from)} blocks {nameOf(e.to)}{e.cycle ? ' (closes a cycle)' : ''}</title></path>
             {/each}
           </g>
           {#each g.nodes as n (n.id)}

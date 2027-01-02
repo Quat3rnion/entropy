@@ -140,7 +140,31 @@
       id ? 'Goal updated.' : 'Goal created.', id ? `Saving goal ${redactText(data.title)}` : `Creating goal ${redactText(data.title)}`);
     if (saved && editing === id && JSON.stringify(draft) === submitted) { editing = null; await tick(); panelFocus?.focus(); }
   }
+  const INTERVAL_UNITS = [['seconds', 1], ['minutes', 60], ['hours', 3600], ['days', 86400]];
+  let intervalUnit = $state('minutes');
+  const unitFactor = $derived(INTERVAL_UNITS.find(([u]) => u === intervalUnit)?.[1] ?? 1);
+  function pickUnit(secs) {
+    const n = Number(secs);
+    if (!Number.isFinite(n) || n <= 0) return 'minutes';
+    if (n % 86400 === 0) return 'days';
+    if (n % 3600 === 0) return 'hours';
+    if (n % 60 === 0) return 'minutes';
+    return 'seconds';
+  }
+  $effect(() => { editing; intervalUnit = pickUnit(draft.seconds); });
+  const intervalValue = $derived(draft.seconds === '' ? '' : Math.max(1, Math.round(Number(draft.seconds) / unitFactor)));
+  function setIntervalValue(v) {
+    const n = Number(v);
+    draft.seconds = v === '' ? '' : String(Number.isFinite(n) && n > 0 ? Math.round(n * unitFactor) : v);
+  }
+  function setIntervalUnit(u) {
+    const cur = Number(draft.seconds), prevFactor = unitFactor;
+    intervalUnit = u;
+    const nextFactor = INTERVAL_UNITS.find(([k]) => k === u)?.[1] ?? 1;
+    if (Number.isFinite(cur) && cur > 0) draft.seconds = String(Math.max(1, Math.round((cur / prevFactor) * nextFactor)));
+  }
   async function cancelEdit() {
+    if (!allowDiscard(goalDraftGuard)) return;
     editing = null; writeError = '';
     await tick();
     if (detail) panelFocus?.focus();
@@ -215,7 +239,10 @@
         <div class="split">
           <label class="field"><span>Heartbeat schedule</span><select bind:value={draft.type}><option value="interval">Interval</option><option value="daily">Daily</option></select></label>
           {#if draft.type === 'daily'}<label class="field"><span>Daily time (UTC)</span><input type="time" required bind:value={draft.time} /></label>
-          {:else}<label class="field"><span>Interval in seconds</span><input type="number" min="1" step="1" required bind:value={draft.seconds} /></label>{/if}
+          {:else}
+            <label class="field"><span>Every</span><input type="number" min="1" step="1" required value={intervalValue} oninput={e => setIntervalValue(e.currentTarget.value)} /></label>
+            <label class="field"><span>Unit</span><select value={intervalUnit} onchange={e => setIntervalUnit(e.currentTarget.value)}>{#each INTERVAL_UNITS as [u] (u)}<option value={u}>{u}</option>{/each}</select></label>
+          {/if}
           <label class="field"><span>Spending limit (USD)</span><input inputmode="decimal" bind:value={draft.limit} placeholder="No limit" /></label>
         </div>
         {#if conflict}{#key conflict}<EditConflict what="goal" save="Save goal" rows={conflict} disabled={formBusy} onuse={useNewer} />{/key}{/if}

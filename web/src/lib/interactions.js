@@ -213,12 +213,13 @@ ${loadProbe(channel)}`;
  * The srcdoc of a sandboxed page: the CSP meta first, then the theme tokens and a base style, the bridge, and the agent's HTML. A CSP meta
  * the page adds can only narrow this policy. A script end tag in the bridge cannot occur (the channel is JSON, quotes escaped).
  */
-export function buildSrcdoc(html, {channel = '', canSubmit = false, tokens = {}} = {}) {
+export function buildSrcdoc(html, {channel = '', canSubmit = false, tokens = {}, mode = ''} = {}) {
+  const scheme = mode === 'dark' || mode === 'light' ? mode : 'light dark';
   const head = [
     '<!doctype html><html><head><meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${CSP}">`,
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    `<style id="${THEME_STYLE_ID}">${themeCss(tokens)}</style><style>html { color-scheme: light dark; } body { margin: 0; padding: 12px; background: var(--surface, transparent); color: var(--text, inherit); font: 14px/1.5 var(--font-sans, system-ui, sans-serif); overflow-wrap: anywhere; } img, svg, video, canvas { max-width: 100%; height: auto; }</style>`,
+    `<style id="${THEME_STYLE_ID}">${themeCss(tokens)}</style><style>html { color-scheme: ${scheme}; } body { margin: 0; padding: 12px; background: var(--surface, transparent); color: var(--text, inherit); font: 14px/1.5 var(--font-sans, system-ui, sans-serif); overflow-wrap: anywhere; } img, svg, video, canvas { max-width: 100%; height: auto; }</style>`,
     `<script>${bridgeScript(channel, canSubmit).replace(/<\//g, '<\\/')}</script>`,
     '</head><body>'
   ].join('');

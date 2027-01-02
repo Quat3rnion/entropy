@@ -2,9 +2,9 @@
 // A group answers "what is the operator doing": Work (cards and their flow), Code (the checkout and the forge), Intelligence (what agents know
 // and can use), Ops (running sessions and configuration). DESIGN.md says which group a new view joins.
 export const NAV_GROUPS = [
-  {id: 'work', label: 'Work', views: [['board', 'Board'], ['plans', 'Plans'], ['chat', 'Chat'], ['queue', 'Queue'], ['activity', 'Activity'], ['projects', 'Projects']]},
+  {id: 'work', label: 'Work', views: [['board', 'Board'], ['plans', 'Plans'], ['chat', 'Chat'], ['queue', 'Queue'], ['activity', 'Activity']]},
   {id: 'automation', label: 'Automation', views: [['recipes', 'Recipes'], ['hosts', 'Hosts'], ['skills', 'Skills']]},
-  {id: 'code', label: 'Code', views: [['files', 'Files'], ['terminal', 'Terminal'], ['git', 'Git'], ['gitlab', 'Forge']]},
+  {id: 'code', label: 'Code', views: [['projects', 'Projects'], ['files', 'Files'], ['terminal', 'Terminal'], ['git', 'Git'], ['gitlab', 'Forge']]},
   {id: 'intel', label: 'Intelligence', views: [['knowledge', 'Knowledge'], ['memory', 'Memory'], ['mcp', 'MCP servers'], ['plugins', 'Plugins']]},
   {id: 'ops', label: 'Ops', views: [['sessions', 'Sessions'], ['conversations', 'Conversations'], ['workstations', 'Workstations'], ['stats', 'Stats'], ['settings', 'Control Center']]}
 ];

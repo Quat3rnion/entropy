@@ -141,11 +141,14 @@ module.exports = suite('workflow', [
     assert.equal(await section(t, 'Block this card').count(), 0, 'block form is offered for an already blocked card'); await t.shot(`wf-blocked-${t.vpName}.png`);
   }},
   {name: 'review card: request changes needs reviewer and rationale from selects; reopen and complete are offered', needs: ['cards'], fn: async t => {
-    const c = find(t, T.review); if (c.status !== 'review') throw new Skip('card is ' + c.status); await t.open(); await workflowTab(t, c.title);
+    const c = find(t, T.review); if (c.status !== 'review') throw new Skip('card is ' + c.status); await t.open(); await pick(t, c.title); await t.inspect('Decision');
     const r = section(t, 'Review'), go = r.getByRole('button', {name: 'Request changes'}); assert.ok(await go.isDisabled());
     await chooseReviewer(t);
     assert.ok(await go.isDisabled(), 'enabled without a rationale'); await r.getByRole('textbox', {name: 'Rationale'}).fill('x'); assert.ok(!(await go.isDisabled()));
-    assert.equal(await r.getByRole('button', {name: 'Reopen review'}).count(), 1); assert.equal(await section(t, 'Complete').count(), 1);
+    assert.equal(await r.getByRole('button', {name: 'Reopen review'}).count(), 1);
+    await r.getByRole('textbox', {name: 'Rationale'}).fill('');
+    await t.inspect(/^Workflow/);
+    assert.equal(await section(t, 'Complete').count(), 1);
     const typed = await t.page.evaluate(() => [...document.querySelectorAll('#insp-panel input[type=text]:not([role=combobox]), #insp-panel textarea')].map(e => (e.closest('label')?.textContent || '').trim())); assert.ok(typed.every(l => !/\bIDs?\b/i.test(l)), typed.join(' | '));
     await t.shot('wf-review-actions.png');
   }},
@@ -240,7 +243,7 @@ module.exports = suite('workflow', [
     assert.match(await section(t, 'Block state').innerText(), /returned to triage after block 2 of needs_input/); await t.page.getByText(/^Block history/).click(); assert.match(await section(t, 'Block state').innerText(), /count 2, from ready, sent to triage/); await t.shot('wf-recurrence-triage.png');
   }},
   {name: 'WRITE review flow: request changes, complete refused by an unmet contract with the controller error, then completed and archived', writes: true, allowResourceErrors: true, needs: ['project'], fn: async t => {
-    const title = uniq('UI review'), id = await make(t, title, 'review'); await t.open(); await workflowTab(t, title);
+    const title = uniq('UI review'), id = await make(t, title, 'review'); await t.open(); await pick(t, title); await t.inspect('Decision');
     await chooseReviewer(t); await section(t, 'Review').getByRole('textbox', {name: 'Rationale'}).fill('Needs a regression test');
     await section(t, 'Review').getByRole('button', {name: 'Request changes'}).click(); await accepted(t).filter({hasText: 'Changes requested by operator. The card is now ready.'}).waitFor(); assert.equal(await status(id), 'ready');
     const ev = await api('GET', `/cards/${id}/events`); assert.ok(ev.some(e => e.kind === 'review.changes_requested' && /Needs a regression test/.test(e.detail)));
@@ -286,7 +289,7 @@ module.exports = suite('workflow', [
     assert.deepEqual((await api('GET', `/cards/${ida}`)).dependencies, before.dependencies);
   }},
   {name: 'WRITE reopen review records the event and the card stays in review', writes: true, needs: ['project'], fn: async t => {
-    const title = uniq('UI reopen'), id = await make(t, title, 'review'); await t.open(); await workflowTab(t, title); await section(t, 'Review').getByRole('button', {name: 'Reopen review'}).click(); await accepted(t).filter({hasText: 'Review reopened. The card is review.'}).waitFor();
+    const title = uniq('UI reopen'), id = await make(t, title, 'review'); await t.open(); await pick(t, title); await t.inspect('Decision'); await section(t, 'Review').getByRole('button', {name: 'Reopen review'}).click(); await accepted(t).filter({hasText: 'Review reopened. The card is review.'}).waitFor();
     assert.ok((await api('GET', `/cards/${id}/events`)).some(e => e.kind === 'review.reopened')); assert.equal(await status(id), 'review');
   }}
 ]);

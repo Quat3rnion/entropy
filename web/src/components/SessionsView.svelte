@@ -20,6 +20,7 @@
   import UsageTiles from './UsageTiles.svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
+  import AnswerText from './AnswerText.svelte';
   import HarnessNotice from './HarnessNotice.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import CardToolApproval from './CardToolApproval.svelte';
@@ -369,7 +370,7 @@
       {:else if t.role === 'tool'}<Markdown text={toolRecord(redactText(t.text))} redact={false} source label="Tool record with visible control escapes" />
       {:else if t.role === 'interaction' && !trSource && parseInteraction(t.text)}<InteractionCard id={parseInteraction(t.text).id} />
       {:else if t.role === 'forge_event'}<p class="pre-wrap wrap-any">{redactText(t.text)}</p>
-      {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{role} message, original text">{redactText(t.text)}</pre>{:else if t.text || !t.attachments?.length}<Markdown text={t.text} source={trSource} label="{role} message" />{/if}{#if t.attachments?.length && !trSource}<AttachmentList ids={t.attachments} />{/if}</li>
+      {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{role} message, original text">{redactText(t.text)}</pre>{:else if t.text || !t.attachments?.length}{#if role === 'assistant' && !trSource}<AnswerText text={t.text} label="assistant message" />{:else}<Markdown text={t.text} source={trSource} label="{role} message" />{/if}{/if}{#if t.attachments?.length && !trSource}<AttachmentList ids={t.attachments} />{/if}</li>
   {/if}
 {/snippet}
 
@@ -470,7 +471,9 @@
                 <div style="min-width:0"><h2 id="sd-h" tabindex="-1" class="truncate">{sessionLabel(sel)}</h2>
                   <p class="sub">{sel.agent} | <code>{shortId(sel.id)}</code> | started {relTime(sel.created_at, ui.now)} | updated {relTime(sel.updated_at, ui.now)}</p></div>
               </div>
-              <span class="cluster"><span class="badge" data-session={sel.status} data-detail-status title={canReconcile(sel) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{sel.status}</span>
+              <span class="cluster">
+                {#if !parentOf && sel.project}<button type="button" class="btn small" data-open-in-chat onclick={() => { ui.chatOpenSession = sel.id; if (sel.project !== ui.project) openProject(sel.project); ui.view = 'chat'; }}>Open in Chat</button>{/if}
+                <span class="badge" data-session={sel.status} data-detail-status title={canReconcile(sel) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{sel.status}</span>
                 {#if revealedFor === sel.id}<button type="button" class="btn small" data-detail-back onclick={backToSessions}>Back to sessions</button>{/if}</span>
             </header>
             <div class="body">
@@ -487,13 +490,14 @@
                 {#if continuation === 'unsupported'}<span class="hint">This ACP agent does not support resuming. Start a new session in ACP.</span>
                 {:else if !live(sel) && !continuation}<span class="faint small">This session is {sel.status}; it cannot take new messages.</span>{/if}
               </div>{/if}
-              <div class="reconcile" data-reconcile>
-                <span class="muted small" id="rc-l">Reconcile as</span>
-                <div class="cluster" role="group" aria-labelledby="rc-l">
-                  {#each reconcileOutcomes as o (o)}<ConfirmButton small label={o} confirmLabel="Confirm {o}" danger={false} disabled={ui.busy || !canReconcile(sel)} onconfirm={() => reconcile(o)} />{/each}
+              {#if canReconcile(sel)}
+                <div class="reconcile" data-reconcile>
+                  <span class="muted small" id="rc-l">Reconcile as</span>
+                  <div class="cluster" role="group" aria-labelledby="rc-l">
+                    {#each reconcileOutcomes as o (o)}<ConfirmButton small label={o} confirmLabel="Confirm {o}" danger={false} disabled={ui.busy} onconfirm={() => reconcile(o)} />{/each}
+                  </div>
                 </div>
-                {#if !canReconcile(sel)}<p class="hint xs">Only an unknown session can be reconciled. This session is {sel.status}.</p>{/if}
-              </div>
+              {/if}
               {#if rcErr.msg && rcErr.id === sel.id}<p class="note {outcomeUnknown(rcErr.msg) ? 'warn' : 'bad'}" role="alert" data-row-error>{outcomeUnknown(rcErr.msg) ? 'Result not known.' : 'Reconcile failed:'} {rcErr.msg}</p>{/if}
             </div>
           </section>
@@ -586,8 +590,8 @@
           {#if !reviewerSession && !transcript?.some(t => t.role === 'acp_session' || t.role === 'acp_starting')}<section class="panel" aria-labelledby="ct-h">
             <header><h2 id="ct-h">Steer or queue a message</h2></header>
             <div class="body">
-              {#if live(sel)}{#key sel.id}<RunGuidance session={selId} showStop={false} />{/key}
-              {:else}{#if pendingQueue(inj).length}<PendingQueue session={selId} />{/if}<p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
+              {#if live(sel)}{#key sel.id}<RunGuidance session={selId} showStop={false} showPending={false} />{/key}
+              {:else}<p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
               <InfoNote topic="steer, queue and stop">Steer interrupts the current turn. Queue starts a new turn after the current turn ends. Stop ends the session.</InfoNote>
             </div>
           </section>{/if}

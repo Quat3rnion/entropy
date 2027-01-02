@@ -2,7 +2,7 @@
   import InfoNote from './InfoNote.svelte';
   import PanelSkeleton from './PanelSkeleton.svelte';
   import NoProject from './NoProject.svelte';
-  import {onMount} from 'svelte';
+  import {onMount, untrack} from 'svelte';
   import EventGroups from './EventGroups.svelte';
   import Markdown from './Markdown.svelte';
   import StatusMark from './StatusMark.svelte';
@@ -15,16 +15,17 @@
   // The first read takes the newest page; every later board tick polls only events
   // newer than the highest seq already held; "Load older" walks back through history.
   const PAGE = 100;
-  let errors = $state([]), phase = $state('all'), limit = $state(60), fresh = $state(new Set());
+  let errors = $state([]), phase = $state('all'), limit = $state(60), fresh = $state(new Set()), mode = $state('timeline');
   // eventsBySeq keeps every held event exactly once, keyed by its global seq. rev bumps
   // on every merge so the reactive row grouping below recomputes without any reread.
   let eventsBySeq = new Map(), seen = null, rev = $state(0);
-  let loadedFor = '', inFlight = false;
+  let loadedFor = '', inFlight = false, loadingOlder = $state(false);
   // before/after cursors are exclusive, like the server: before is the smallest held seq.
   let afterCursor = 0, beforeCursor = null;
   // Rendered coverage state. Cursors stay plain: only they never drive markup.
   let initialized = $state(false), totalEvents = $state(0), hasOlder = $state(false);
-  const target = $derived(filterCards((ui.board?.cards ?? []).filter(c => c.status !== 'draft'), ui.filters, ui.meta)
+  const nonDraft = $derived((ui.board?.cards ?? []).filter(c => c.status !== 'draft'));
+  const target = $derived(filterCards(nonDraft, ui.filters, ui.meta)
     .sort((a, b) => b.created_at.localeCompare(a.created_at)));
   // Rows regroup from the held events and the current filter on every change: filtering
   // never rereads the controller, and an empty match is a view state, not a coverage claim.
@@ -104,7 +105,7 @@
   async function loadOlder() {
     if (beforeCursor === null || inFlight) return; // before the token bump, like load()
     const project = loadedFor, token = ++version;
-    inFlight = true;
+    inFlight = true; loadingOlder = true;
     try {
       const page = await api(`/projects/${enc(project)}/events?before=${beforeCursor}&limit=${PAGE}`);
       if (token !== version || project !== ui.project) return;
@@ -115,12 +116,12 @@
       if (token !== version || project !== ui.project) return;
       errors = [e.message];
     } finally {
-      if (token === version) inFlight = false;
+      if (token === version) { inFlight = false; loadingOlder = false; }
     }
   }
   // The board poll replaces the card list every five seconds, which reruns this effect.
   // An idle poll reads one empty forward page, never the histories of every card.
-  $effect(() => { if (ui.board) load(); });
+  $effect(() => { if (ui.board) untrack(load); });
   onMount(() => () => { version++; });
 
   const feed = $derived(feedRows(rows, phase));
@@ -133,14 +134,22 @@
 
 {#if !ui.project}<NoProject text="Activity is read per project." />
 {:else}
-  {#if errors.length}<p class="note bad" role="alert">{errors.join(' | ')}</p>{/if}
+  {#if errors.length}<div class="note bad between" role="alert"><span>{errors.join(' | ')}</span><button class="btn small" onclick={load}>Retry</button></div>{/if}
 
-  <section class="panel" aria-labelledby="feed-h">
-    <header><span class="cluster"><h2 id="feed-h">Event feed {#if initialized}<span class="count">{feed.length}</span>{/if}</h2><InfoNote topic="the event feed" data-activity-note>The controller serves one bounded project event page per refresh: the newest events first, then only events newer than the last page read. Coverage is stated, never guessed. New rows are highlighted briefly.</InfoNote></span>
-      <div class="seg scroll" role="group" aria-label="Event phase">
-        {#each phases as p (p)}<button aria-pressed={phase === p} onclick={() => { phase = p; limit = 60; }}>{p === 'all' ? 'All' : PHASE_LABEL[p] ?? p}</button>{/each}
+  <section class="panel" aria-labelledby={mode === 'timeline' ? 'feed-h' : 'jobs-h'}>
+    <header><span class="cluster"><h2 id={mode === 'timeline' ? 'feed-h' : 'jobs-h'}>{mode === 'timeline' ? 'Event feed' : 'Job cards'} {#if initialized}<span class="count">{mode === 'timeline' ? feed.length : rows.length}</span>{/if}</h2><InfoNote topic="the event feed" data-activity-note>The controller serves one bounded project event page per refresh: the newest events first, then only events newer than the last page read. Coverage is stated, never guessed. New rows are highlighted briefly.</InfoNote></span>
+      <div class="cluster">
+        <div class="seg" role="group" aria-label="Activity view">
+          <button aria-pressed={mode === 'timeline'} onclick={() => (mode = 'timeline')}>Timeline</button>
+          <button aria-pressed={mode === 'cards'} onclick={() => (mode = 'cards')}>By card</button>
+        </div>
+        {#if mode === 'timeline'}
+          <div class="seg scroll" role="group" aria-label="Event phase">
+            {#each phases as p (p)}<button aria-pressed={phase === p} onclick={() => { phase = p; limit = 60; }}>{p === 'all' ? 'All' : PHASE_LABEL[p] ?? p}</button>{/each}
+          </div>
+        {/if}
       </div></header>
-    <FilterBar shown={target.length} />
+    <FilterBar shown={target.length} pool={nonDraft} />
     <div class="body flush">
       {#if !initialized}
         {#if !errors.length}
@@ -149,55 +158,54 @@
         {/if}
       {:else}
         <p class="hint" data-activity-coverage>Coverage: {held} of {totalEvents} project events loaded{hasOlder ? '. Older events are available.' : '.'} The feed shows events of cards that match the filters.</p>
-        {#if !feed.length}
-          <div class="empty"><h2>No activity</h2><p>No event matches. Non-draft cards that match the filters have no {phase === 'all' ? '' : PHASE_LABEL[phase] ?? phase} events.</p></div>
+        {#if mode === 'timeline'}
+          {#if !feed.length}
+            <div class="empty"><h3>No activity</h3><p>No event matches. Non-draft cards that match the filters have no {phase === 'all' ? '' : PHASE_LABEL[phase] ?? phase} events.</p></div>
+          {:else}
+            <ul class="feed" aria-label="Events, newest first">
+              {#each feed.slice(0, limit) as r (r.key)}
+                <li class:fresh={fresh.has(r.key)}>
+                  <details>
+                    <summary>
+                      <time class="faint num" datetime={r.e.at} title={clock(r.e.at)}>{relTime(r.e.at, ui.now)}</time>
+                      <span class="truncate" title={r.card.title}>{r.card.title}</span>
+                      <span class="truncate muted" title={eventSummary(r.e, titleOf)}>{eventSummary(r.e, titleOf)}</span>
+                      <code class="truncate faint xs" title={r.e.kind}>{r.e.kind}</code>
+                    </summary>
+                    <div class="fbody">
+                      <div class="cluster"><StatusMark status={r.card.status} /><button class="btn small" onclick={() => selectCard(r.card.id, 'activity')}>Open card</button><span class="faint xs">{clock(r.e.at)} | seq {r.e.seq}</span></div>
+                      {#if r.e.detail}<Markdown text={r.e.detail} label="{r.e.kind} detail" compact />{/if}
+                      <details class="raw"><summary class="faint xs">Raw event (redacted)</summary><pre>{JSON.stringify(redactDeep(r.e), null, 2)}</pre></details>
+                    </div>
+                  </details>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          {#if hasOlder}<div style="padding: var(--s-3) var(--s-4)"><button class="btn small" disabled={loadingOlder} onclick={loadOlder}>{loadingOlder ? 'Loading older events...' : 'Load older events'}</button></div>{/if}
+          {#if feed.length > limit}<div style="padding: var(--s-3) var(--s-4)"><button class="btn small" onclick={() => (limit += 60)}>Show {Math.min(60, feed.length - limit)} more</button></div>{/if}
         {:else}
-          <ul class="feed" aria-label="Events, newest first">
-            {#each feed.slice(0, limit) as r (r.key)}
-              <li class:fresh={fresh.has(r.key)}>
-                <details>
-                  <summary>
-                    <time class="faint num" datetime={r.e.at} title={clock(r.e.at)}>{relTime(r.e.at, ui.now)}</time>
-                    <code class="truncate" title={r.e.kind}>{r.e.kind}</code>
-                    <span class="truncate" title={r.card.title}>{r.card.title}</span>
-                    <span class="truncate muted" title={eventSummary(r.e, titleOf)}>{eventSummary(r.e, titleOf)}</span>
-                  </summary>
-                  <div class="fbody">
-                    <div class="cluster"><StatusMark status={r.card.status} /><button class="btn small" onclick={() => selectCard(r.card.id, 'activity')}>Open card</button><span class="faint xs">{clock(r.e.at)} | seq {r.e.seq}</span></div>
-                    {#if r.e.detail}<Markdown text={r.e.detail} label="{r.e.kind} detail" compact />{/if}
-                    <details class="raw"><summary class="faint xs">Raw event (redacted)</summary><pre>{JSON.stringify(redactDeep(r.e), null, 2)}</pre></details>
-                  </div>
-                </details>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-        {#if hasOlder}<div style="padding: var(--s-3) var(--s-4)"><button class="btn small" onclick={loadOlder}>Load older events</button></div>{/if}
-        {#if feed.length > limit}<div style="padding: var(--s-3) var(--s-4)"><button class="btn small" onclick={() => (limit += 60)}>Show {Math.min(60, feed.length - limit)} more</button></div>{/if}
-      {/if}
-    </div>
-  </section>
-
-  <section class="panel" aria-labelledby="jobs-h">
-    <header><span class="cluster"><h2 id="jobs-h">Job cards {#if initialized}<span class="count">{rows.length}</span>{/if}</h2><InfoNote topic="job cards">Newest card activity first, from the loaded event pages only. Expand a card for its loaded events, grouped by phase.</InfoNote></span></header>
-    <div class="body">
-      {#if !initialized}<p class="hint">{!ui.board && ui.boardErrors.length ? 'Job cards unavailable.' : 'Loading...'}</p>
-      {:else if !rows.length}<p class="hint">No cards have loaded events.</p>
-      {:else}
-        <div class="divided-list">
-          {#each rows as r (r.card.id)}
-            <details class="disclosure">
-              <summary>
-                <StatusMark status={r.card.status} /><b class="wrap-any">{r.card.title}</b>
-                <span class="faint small">{r.events.length} events loaded | {relTime(lastAt(r), ui.now)}</span>
-              </summary>
-              <div class="dbody">
-                <div><button class="btn small" onclick={() => selectCard(r.card.id, 'activity')}>Open card</button></div>
-                <EventGroups events={r.events} />
+          <div style="padding: var(--pad-panel)">
+            {#if !rows.length}<p class="hint">No cards have loaded events.</p>
+            {:else}
+              <div class="divided-list">
+                {#each rows as r (r.card.id)}
+                  <details class="disclosure">
+                    <summary>
+                      <StatusMark status={r.card.status} /><b class="wrap-any">{r.card.title}</b>
+                      <span class="faint small">{r.events.length} events loaded | {relTime(lastAt(r), ui.now)}</span>
+                    </summary>
+                    <div class="dbody">
+                      <div><button class="btn small" onclick={() => selectCard(r.card.id, 'activity')}>Open card</button></div>
+                      <EventGroups events={r.events} />
+                    </div>
+                  </details>
+                {/each}
               </div>
-            </details>
-          {/each}
-        </div>
+            {/if}
+            {#if hasOlder}<div style="margin-top: var(--s-3)"><button class="btn small" disabled={loadingOlder} onclick={loadOlder}>{loadingOlder ? 'Loading older events...' : 'Load older events'}</button></div>{/if}
+          </div>
+        {/if}
       {/if}
     </div>
   </section>

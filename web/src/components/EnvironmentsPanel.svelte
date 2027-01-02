@@ -190,7 +190,7 @@
             {#if conflict}{#key conflict}<EditConflict what="environment" save="Save environment" rows={conflict} disabled={formBusy} onuse={useNewer} />{/key}{/if}
             <div class="cluster">
               <button class="btn primary" disabled={disabled || formBusy || !!problem}>{formBusy ? 'Saving...' : 'Save environment'}</button>
-              <button type="button" class="btn" disabled={formBusy} onclick={() => { edit = null; writeError = ''; }}>Cancel</button>
+              <button type="button" class="btn" disabled={formBusy} onclick={() => { if (allowDiscard(environmentDraft)) { edit = null; writeError = ''; } }}>Cancel</button>
             </div>
           </form>
         {/if}
@@ -210,5 +210,5 @@
 
 <style>
   .env-form h3:focus { outline: none; }
-  .env-form h3:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .env-form h3:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 </style>

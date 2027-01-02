@@ -23,7 +23,8 @@
   const opener = active && active !== document.body ? active : chain[0] ?? null;
   // The opener can be gone when the dialog closes (a menu item that opened it). Then focus goes to the control that opened that menu, or
   // to the first control in the nearest part of the page that is still there, never to the page body.
-  const FOCUSABLE = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+  const FOCUSABLE = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
+  const visibleFocus = x => (x.checkVisibility?.() ?? (x.offsetParent !== null || getComputedStyle(x).position === 'fixed')) && !x.closest('[inert], [hidden]');
   const ancestors = chain.length ? chain.slice(1) : []; if (!chain.length) for (let a = opener?.parentElement; a && a !== document.body; a = a.parentElement) ancestors.push(a);
   function giveBack() {
     if (opener?.isConnected) { opener.focus?.(); if (document.activeElement === opener) return; }
@@ -51,7 +52,7 @@
   function key(e) {
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onclose(); return; }
     if (e.key !== 'Tab') return;
-    const f = [...el.querySelectorAll('button:not(:disabled), [href], input, select, textarea, [tabindex="0"]')].filter(x => x.offsetParent !== null);
+    const f = [...el.querySelectorAll(FOCUSABLE)].filter(visibleFocus);
     if (!f.length) return; const first = f[0], last = f[f.length - 1];
     if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); } else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   }

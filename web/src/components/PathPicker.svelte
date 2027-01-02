@@ -46,7 +46,7 @@
   function key(e) {
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onclose(); return; }
     if (e.key === 'Tab') {
-      const f = [...dialog.querySelectorAll('button:not(:disabled), [href], input, select, textarea, [tabindex="0"]')].filter(x => x.offsetParent !== null);
+      const f = [...dialog.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])')].filter(x => (x.checkVisibility?.() ?? (x.offsetParent !== null || getComputedStyle(x).position === 'fixed')) && !x.closest('[inert], [hidden]'));
       if (!f.length) return; const first = f[0], last = f[f.length - 1];
       if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); } else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
     } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && e.target.closest('.pk-list')) {

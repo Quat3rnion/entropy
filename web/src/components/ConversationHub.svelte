@@ -12,7 +12,7 @@
   let {project, browseThreads = $bindable()} = $props();
   let hub = $state(null), problem = $state(''), query = $state('');
   let room = $state(''), direct = $state(false), rows = $state(null), error = $state('');
-  let log = $state(), serial = 0, reading = false, stopped = false;
+  let log = $state(), serial = 0, reading = false, stopped = false, atEnd = $state(true);
   let roomKey = $state(), composer = $state();
   export function mayLeave() { return !composer || composer.mayLeave(); }
   const identity = row => row.room_key ?? `legacy:${row.name}`;
@@ -81,17 +81,17 @@
       const result = await api(messagesPath({project, roomKey, [direct ? 'agent' : 'channel']: room}));
       if (id !== serial) return;
       if (!Array.isArray(result)) throw new Error('Messages are unavailable.');
-      const follow = !log || log.scrollHeight - log.scrollTop - log.clientHeight < 2;
+      const follow = !log || log.scrollHeight - log.scrollTop - log.clientHeight <= 32;
       rows = roomKey === undefined ? result : result.filter(row => row.room_key === roomKey);
       error = '';
       await tick();
-      if (id === serial && log && follow) log.scrollTop = log.scrollHeight;
+      if (id === serial && log && follow) { log.scrollTop = log.scrollHeight; atEnd = true; }
     } catch (e) { if (id === serial) error = e.message; }
   }
   function choose(row, dm) {
     if (direct === dm && room === row.name && (dm || roomKey === row.room_key)) { expanded = false; return; }
     if (!mayLeave()) return;
-    room = row.name; roomKey = dm ? undefined : row.room_key; direct = dm;
+    room = row.name; roomKey = dm ? undefined : row.room_key; direct = dm; atEnd = true;
     rows = reply = null; error = failure = invite = ''; managing = expanded = false;
     timeline();
     tick().then(() => document.getElementById('room-heading')?.focus());
@@ -204,7 +204,7 @@
           {#if error}<div class="note bad" role="alert">{error} <button class="btn small" onclick={timeline}>Retry</button></div>
           {:else if !rows}<p class="hint" role="status">Loading messages…</p>
           {:else}
-            <ol class="plain cv-msgs" aria-label="Conversation timeline" bind:this={log}>
+            <ol class="plain cv-msgs" aria-label="Conversation timeline" bind:this={log} onscroll={() => { if (log) atEnd = log.scrollHeight - log.scrollTop - log.clientHeight <= 32; }}>
               {#each tree as {msg, depth} (msg.id)}
                 {@const row = details.get(msg.id)}
                 {@const card = cards.find(c => c.value === row.card)}
@@ -235,6 +235,9 @@
                 </li>
               {:else}<li class="empty left"><h3>No messages yet</h3></li>{/each}
             </ol>
+            {#if !atEnd && rows?.length}
+              <div class="cluster"><button type="button" class="btn small" onclick={() => { if (log) { log.scrollTop = log.scrollHeight; atEnd = true; log.focus({preventScroll: true}); } }}>Jump to latest</button></div>
+            {/if}
           {/if}
           {#if sendNeed}<RoleNeed need={sendNeed} what="Send a message" />
           {:else if direct || joined}

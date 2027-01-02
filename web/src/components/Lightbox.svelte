@@ -26,7 +26,8 @@
       <figcaption class="lb-cap">
         {#if kindLabel(cur.kind)}<span class="badge plain" data-lightbox-kind>{kindLabel(cur.kind)}</span>{/if}
         {#if cur.alt && cur.alt !== title}<span class="muted small wrap-any">{cur.alt}</span>{/if}
-        {#if count > 1}<span class="faint xs num" data-lightbox-pos aria-live="polite">{lightbox.index + 1} of {count}</span>{/if}
+        {#if count > 1}<span class="faint xs num" data-lightbox-pos>{lightbox.index + 1} of {count}</span>
+          <span class="sr" aria-live="polite">{title}{cur.alt && cur.alt !== title ? `: ${cur.alt}` : ''}, image {lightbox.index + 1} of {count}</span>{/if}
       </figcaption>
     </figure>
   {/if}

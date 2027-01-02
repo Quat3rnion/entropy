@@ -36,8 +36,13 @@ const urlCC = urlView === 'settings' && sectionFromSearch(location.search);
 const systemQuery = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
 // Navigation is also bound directly by tabs, the palette and keyboard shortcuts.
 const navigation = $state({view: initial.view, tab: urlProject && urlCard && !overviewLink ? 'publish' : 'overview', session: ''});
+const blankFilter = () => ({status: [], owner: 'all', priority: 'all', search: '', showArchived: false});
+const viewFilters = $state({board: {...initial.filters, status: [...initial.filters.status]}, queue: blankFilter(), activity: blankFilter()});
+const filterScope = () => (['board', 'queue', 'activity'].includes(navigation.view) ? navigation.view : 'board');
 export const ui = $state({
   ...initial,
+  get filters() { return viewFilters[filterScope()]; },
+  set filters(value) { viewFilters[filterScope()] = value; },
   get view() { return navigation.view; },
   set view(value) { if (value !== navigation.view && leaveDrafts()) navigation.view = value; },
   get tab() { return navigation.tab; },
@@ -424,11 +429,7 @@ export const projectFocusTarget = () => document.getElementById('rail-project-se
 
 // Move keyboard focus to the project list in the left rail. Below 761px the rail is a slide-over, so open it first.
 export function focusProjects() {
-  const narrow = typeof matchMedia !== 'undefined' && matchMedia('(max-width: 760px)').matches;
-  if (ui.iconsOnly && !narrow) { ui.projectSwitcher = true; return; }
-  if (narrow) ui.rail = true;
-  const go = () => projectFocusTarget()?.focus();
-  if (narrow) setTimeout(go, 200); else go();
+  ui.projectSwitcher = true;
 }
 
 export function closeProject() {

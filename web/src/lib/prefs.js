@@ -6,7 +6,7 @@ export const BOARD_MODES = ['kanban', 'list', 'graph'];
 export const DEFAULTS = {
   iconsOnly: false, favouriteViews: [], recentViews: [], foldedGroups: [],
   reopenChat: true,
-  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', themeFollow: false, themeDark: 'entropy-night', themeLight: 'entropy-day', density: 'compact', grouped: true, zen: false, chatDensity: 'comfy', sessionsGrouped: true, celebrate: true, fireworkSounds: false, fireworkVolume: 0.25,
+  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', themeFollow: false, themeDark: 'entropy-night', themeLight: 'entropy-day', density: 'compact', grouped: true, queueGrouped: false, inspectorWidth: 500, zen: false, chatDensity: 'comfy', sessionsGrouped: true, celebrate: true, fireworkSounds: false, fireworkVolume: 0.25,
   recents: [], pinned: [], archived: [], archivedProjects: [], filters: {status: [], owner: 'all', priority: 'all', search: '', showArchived: false}
 };
 
@@ -32,6 +32,8 @@ export function sanitize(raw) {
     density: r.density === 'comfortable' ? 'comfortable' : 'compact',
     boardMode: BOARD_MODES.includes(r.boardMode) ? r.boardMode : DEFAULTS.boardMode,
     grouped: r.grouped !== false,
+    queueGrouped: r.queueGrouped === true,
+    inspectorWidth: typeof r.inspectorWidth === 'number' && Number.isFinite(r.inspectorWidth) ? Math.min(900, Math.max(380, Math.round(r.inspectorWidth))) : DEFAULTS.inspectorWidth,
     zen: r.zen === true,
     // M7.37: chat density, Comfy (the block layout) or Compact (IRC style lines). Separate from the board's row density.
     chatDensity: r.chatDensity === 'compact' ? 'compact' : 'comfy',

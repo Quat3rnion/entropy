@@ -10,6 +10,7 @@
   import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   import Combo from './Combo.svelte';
+  import Dialog from './Dialog.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import MessageRow from './MessageRow.svelte';
   import ConversationHub from './ConversationHub.svelte';
@@ -32,7 +33,7 @@
   let channel = $state(''), participant = $state(''), unreadOnly = $state(false);
   let agents = $state(null), agentErr = $state('');
   let root = $state(null), msgs = $state(null), mErr = $state(''), focusId = $state(null);
-  let mode = $state(''), replyTo = $state(null), recipient = $state(''), body = $state(''), fileInput = $state(), fileList = $state([]), sendErr = $state(''), sentNote = $state('');
+  let mode = $state(''), replyTo = $state(null), recipient = $state(''), pendingRecipient = $state(null), body = $state(''), fileInput = $state(), fileList = $state([]), sendErr = $state(''), sentNote = $state('');
   let token = 0, mToken = 0, generation = 0;
   let browseThreads = $state(false), hubView = $state();
 
@@ -271,13 +272,13 @@
             {#if mode === 'reply' && replyTo}<p class="hint xs" data-replying>Replying to <b>#{replyTo.id}</b> from {replyTo.sender}{#if replyTo.channel} in #{replyTo.channel}{/if}.</p>{/if}
             <Combo label="To agent" bind:value={() => recipient, next => {
               if (recipient && next !== recipient && (body || fileList.length)) {
-                if (!confirm(`Discard the draft to ${recipient} and change the recipient?`)) return;
-                body = ''; clearFiles(); sendErr = '';
+                pendingRecipient = next;
+                return;
               }
               recipient = next;
             }} options={agents ?? []} loading={agents === null && !agentErr} error={agentErr} empty="No agents are available in this project." placeholder="Search agents in this project" />
             <p class="hint">Visible to the project. {recipient ? `This message requests a wake for ${recipient}.` : 'Choose the agent to wake.'} Channel posts in the hub wake only mentioned members.</p>
-            <label class="field"><span>Message</span><textarea id="{pfx}-body" bind:value={body} rows="3" data-compose-body></textarea></label>
+            <label class="field"><span>Message</span><textarea id="{pfx}-body" bind:value={body} rows="3" data-compose-body onkeydown={e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && canSubmit) { e.preventDefault(); send(e); } }}></textarea></label>
             <label class="field"><span>Files (optional)</span><input type="file" multiple bind:this={fileInput} onchange={onFiles} data-compose-files></label>
             {#if fileList.length}<ul class="plain msgl-files" aria-label="Files to send">{#each fileList as f (f.name)}<li class="msgl-file"><span>{f.name}</span><span class="faint xs num">{fmtBytes(f.size)}</span></li>{/each}</ul>{/if}
             {#if !recipient}<p class="hint xs" data-problem>Choose an agent.</p>{:else if !body.trim()}<p class="hint xs" data-problem>Write a message; the controller does not send files without text.</p>{/if}
@@ -291,6 +292,15 @@
     </section>
   </div>
   {/if}
+  {/if}
+  {#if pendingRecipient !== null}
+    <Dialog title="Change recipient?" onclose={() => (pendingRecipient = null)}>
+      <p>Discard the draft to <b>{recipient}</b> and switch the recipient?</p>
+      {#snippet foot()}
+        <button type="button" class="btn danger" onclick={() => { recipient = pendingRecipient; pendingRecipient = null; body = ''; clearFiles(); sendErr = ''; }}>Discard draft and switch</button>
+        <button type="button" class="btn" onclick={() => (pendingRecipient = null)}>Cancel</button>
+      {/snippet}
+    </Dialog>
   {/if}
 </div>
 

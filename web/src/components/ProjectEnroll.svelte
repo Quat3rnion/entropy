@@ -1,4 +1,6 @@
 <script>
+  import {onMount} from 'svelte';
+  import {registerDraft} from '../lib/unsaved.js';
   import RoleNeed from './RoleNeed.svelte';
   import SshNote from './SshNote.svelte';
   import Combo from './Combo.svelte';
@@ -40,7 +42,12 @@
     && (mode === 'enroll' || !requiredRole) && (mode !== 'create' || phone || folder.path)
     && (mode !== 'clone' || (url.trim() && !urlBad)) && (mode !== 'enroll' || (dir && (which === 'new' || rows.some(row => row.id === target)))));
   const uid = Math.random().toString(36).slice(2, 7);
-  let token = $state(''), username = $state(''), credentialError = $state(''), saving = $state(false);
+  let token = $state(''), username = $state(''), credentialError = $state(''), credentialNotice = $state(''), saving = $state(false);
+  onMount(() => registerDraft({
+    scope: 'view', label: 'project enrollment',
+    dirty: () => active && !!(name.trim() || url.trim() || dir || token || username.trim()),
+    discard: () => { name = url = dir = token = username = target = ''; credentialError = credentialNotice = ''; }
+  }));
 
   function httpsProblem(value) {
     if (!value.trim()) return '';
@@ -52,11 +59,11 @@
   }
 
   async function saveCredential() {
-    saving = true; credentialError = '';
+    saving = true; credentialError = ''; credentialNotice = '';
     try {
       await put('/phone/git-credential', {url: url.trim(), token, username});
       token = username = '';
-      credentialError = 'Git credential stored on this phone.';
+      credentialNotice = 'Git credential stored on this phone.';
     } catch (error) { credentialError = error.message; }
     finally { saving = false; }
   }
@@ -121,7 +128,8 @@
           <label class="field">Username (optional)<input bind:value={username} autocomplete="off"></label>
           <label class="field">Access token<input type="password" bind:value={token} autocomplete="off"></label>
           <button type="button" class="btn small" disabled={!url.trim() || !!urlBad || !token || saving} onclick={saveCredential}>Store credential for this repository</button>
-          {#if credentialError}<p class="hint" role="status">{credentialError}</p>{/if}
+          {#if credentialNotice}<p class="hint ok-t" role="status">{credentialNotice}</p>{/if}
+          {#if credentialError}<p class="hint bad-t" role="alert">{credentialError}</p>{/if}
         </details>
       {:else if !wide}<SshNote short />{/if}
     {/if}

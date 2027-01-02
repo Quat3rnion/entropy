@@ -202,12 +202,16 @@ module.exports = suite('settings-drafts', [
     const p = await open(t, {other: true, projects: {[OTHER.id]: {plan_mode: true, sandbox: {mode: 'best_effort', network: 'host', browser_allowlist: []}}}});
     await p.plan.check();
     await p.mode.selectOption('off');
-    const asked = [], other = t.rail().locator('.proj-item', {hasText: OTHER.name});
+    const asked = [];
+    const pickOther = async () => {
+      await t.page.locator('.proj-now').click();
+      await t.page.getByRole('dialog', {name: 'Switch project'}).locator('.proj-item', {hasText: OTHER.name}).click();
+    };
     t.page.once('dialog', d => { asked.push(d.message()); return d.dismiss(); });
-    await other.click(); await t.page.waitForTimeout(200);
+    await pickOther(); await t.page.waitForTimeout(200);
     assert.match(asked[0] ?? '', /plan mode.*worker sandbox/); assert.ok(await p.plan.isChecked()); assert.equal(await p.mode.inputValue(), 'off');
     t.page.once('dialog', d => d.accept());
-    await other.click();
+    await pickOther();
     await t.page.waitForFunction(id => new URL(location.href).searchParams.get('project') === id, OTHER.id);
     await t.page.waitForFunction(() => document.querySelector('[data-sandbox-mode]')?.value === 'best_effort', null, {timeout: 8000});
     assert.equal(await p.network.inputValue(), 'host');

@@ -20,7 +20,7 @@
     <span class="badge" data-tone={decision === 'approved' ? 'ok' : 'warn'}>approval</span>
     <code class="truncate">{name}</code>
     <span class="truncate hint xs" title={summary}>{summary}</span>
-    <span class="xs result" role="status" data-decision>{decision}{remembered ? ' · remembered' : ''}</span>
+    <span class="xs result" data-decision>{decision}{remembered ? ' · remembered' : ''}</span>
   </summary>
   {#if open}{@render children?.()}{/if}
 </details>

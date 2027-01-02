@@ -74,14 +74,15 @@ async function review(t) {
     st.review = {...st.review, comments: [...st.review.comments, row]};
     return json(r, row);
   });
-  await st.open(); await t.inspect('Workflow');
+  await st.open(); await t.inspect('Decision');
   const region = t.page.getByRole('region', {name: 'Review', exact: true});
-  await region.getByRole('heading', {name: 'Candidate diff'}).waitFor();
+  await region.locator('summary').filter({hasText: 'Candidate diff'}).waitFor();
   const box = name => region.getByRole('textbox', {name, exact: true});
   return {st, region, box, general: box('General comment'), summary: box('Summary'), note: box('Approval note (optional)'), inline: box('Comment on src/lib.rs:2')};
 }
 async function openInline(region, inline, text) {
-  await region.locator('summary').filter({hasText: 'Candidate diff'}).press('Enter');
+  const details = region.locator('details').filter({hasText: 'Candidate diff'}).first();
+  if (!(await details.evaluate(d => d.open))) await details.locator('summary').press('Enter');
   await region.getByRole('button', {name: 'Comment on src/lib.rs:2', exact: true}).press('Enter');
   await inline.waitFor(); await inline.fill(text);
 }
@@ -108,7 +109,7 @@ module.exports = suite('poll-forms', [
     assert.deepEqual(st.calls, [['comments', {attempt_id: 'att-1', path: 'src/lib.rs', side: 'new', line: 2, body: 'Inline text'}]]);
     assert.deepEqual(await values(), {edit: 'An edited comment.', general: 'General text', summary: 'Summary text', note: 'Note text'});
     // The unsaved text is part of the leave question. Cancel keeps it.
-    await t.page.locator('#insp-attempts').click(); await t.page.waitForTimeout(200);
+    await t.page.locator('#insp-checks').click(); await t.page.waitForTimeout(200);
     assert.equal(st.dialogs.length, 1, 'leaving the tab did not ask'); assert.match(st.dialogs[0], /review form/);
     assert.equal(await summary.inputValue(), 'Summary text');
     await H.noOverflow(t);

@@ -33,8 +33,8 @@ async function open(t, rows, run = null, checks = {}) {
   await fake.route('GET /api/cards/{card}/events', r => rows === null ? json(r, {error: 'Unavailable'}, 503)
     : json(r, rows.map((row, i) => ({seq: i + 1, at: card.created_at, card_id: card.id, ...row}))));
   await t.open(); await t.openDrawer(card.title);
-  await t.page.getByRole('tab', {name: 'Execution'}).press('Enter');
-  await t.page.getByRole('tab', {name: 'Workflow'}).press('Enter');
+  await t.page.getByRole('tab', {name: 'Review'}).press('Enter');
+  await t.page.getByRole('tab', {name: 'Decision'}).press('Enter');
   return t.page.getByRole('region', {name: 'Adversarial review records'});
 }
 

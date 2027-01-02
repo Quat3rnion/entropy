@@ -226,7 +226,7 @@
     {#if phone && review.checks?.candidate_revision}<a class="btn small" href={apiUrl(`${base}/patch`)} download="entropy-card.patch">Download patch</a>{/if}
     {#key review.attempt_id}
       <details class="disclosure">
-        <summary><h4>{folder ? 'Changes in the project folder (before and after)' : 'Candidate diff'}</h4></summary>
+        <summary>{folder ? 'Changes in the project folder (before and after)' : 'Candidate diff'}</summary>
         <div class="dbody">
           {#if canDecide}<p class="hint">Select a line number to add a comment.</p>{/if}
           {#if folder && !patch}<p class="hint" data-folder-unchanged>{review.checks.changes === 'incomplete'

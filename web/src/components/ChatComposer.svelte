@@ -297,11 +297,20 @@
   function discardFromMenu() { if (sending || injecting) return; if (!asked) { asked = true; return; } closeMenu(false); discardDraft(); }
 
   // ---- Queue and Steer ----
-  let ways = $state(false), waysEl = $state(), waysBtn = $state();
+  let ways = $state(false), waysEl = $state(), waysBtn = $state(), plusWrap = $state(), splitWrap = $state();
   const guideOff = $derived(injecting || stopping || !!opNeed || !guidanceSession);
   function openWays() { ways = true; tick().then(() => waysEl?.querySelector('[role=menuitem]')?.focus()); }
   function closeWays(back = true) { ways = false; if (back) waysBtn?.focus(); }
   $effect(() => { if (!streaming || !text.trim() || guideOff) ways = false; });
+  $effect(() => {
+    if (!menu && !ways) return;
+    const outside = e => {
+      if (menu && !plusWrap?.contains(e.target)) closeMenu(false);
+      if (ways && !splitWrap?.contains(e.target)) closeWays(false);
+    };
+    window.addEventListener('pointerdown', outside, true);
+    return () => window.removeEventListener('pointerdown', outside, true);
+  });
   const pickFile = () => { closeMenu(false); fileInput?.click(); };
   async function openRef(kind) {
     closeMenu(false); refKind = kind; refQ = ''; refList = null; refErr = '';
@@ -396,7 +405,7 @@
         {/each}
       </ul>
     {/if}
-    {#if !acp}<div class="plus-wrap">
+    {#if !acp}<div class="plus-wrap" bind:this={plusWrap}>
       <button type="button" class="c-act" bind:this={plus} aria-haspopup="menu" aria-expanded={menu} aria-label="Attach or reference" title="Attach or reference" onclick={() => (menu ? closeMenu() : openMenu())}><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" /></svg></button>
       {#if menu}
         <!-- svelte-ignore a11y_interactive_supports_focus -->
@@ -406,6 +415,7 @@
           <button type="button" role="menuitem" aria-disabled={!cardChoices().length} tabindex="-1" onclick={() => (cardChoices().length ? openRef('card') : null)}>Reference a card...<span class="faint xs">{cardChoices().length ? 'inserts its title and short id' : 'the project has no cards'}</span></button>
           {#if canDiscard}<button type="button" role="menuitem" class:ask={asked} aria-disabled={sending || injecting} tabindex="-1" onclick={discardFromMenu}>{asked ? 'Confirm discard' : 'Discard draft'}<span class="faint xs">{asked ? 'deletes the text and its saved copy' : draftState === 'saving' ? 'the draft is being saved' : draft.present ? 'the draft is saved on the controller' : 'clears the message box'}</span></button>{/if}
           {#if !sid}<p class="pm-note xs">Files are stored per recorded session. <button type="button" class="link xs" role="menuitem" tabindex="-1" onclick={() => { closeMenu(false); onstart?.(); }}>Start a recorded session</button></p>{/if}
+          <span class="sr" role="status">{asked ? 'Press Confirm discard again to delete this draft.' : ''}</span>
         </div>
       {/if}
       <input type="file" multiple hidden bind:this={fileInput} onchange={picked} aria-label="Choose files to attach" data-file-input>
@@ -419,7 +429,7 @@
       <RoleNeed need={opNeed} what={streaming ? 'Guide or stop the run' : 'Send'} />
       {#if streaming}
         {#if text.trim()}
-          <span class="c-split" onfocusout={e => { if (ways && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) closeWays(false); }}>
+          <span class="c-split" bind:this={splitWrap} onfocusout={e => { if (ways && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) closeWays(false); }}>
             <button type="button" class="c-act c-queue" data-queue disabled={guideOff} title="Queue: send this message after the current work (Enter)" onclick={() => send('queue')}><span class="c-queue-t">Queue</span>{@render up()}</button>
             <button type="button" class="c-act c-more" data-queue-more bind:this={waysBtn} disabled={guideOff} aria-haspopup="menu" aria-expanded={ways} aria-label="Other ways to send" title="Other ways to send" onclick={() => (ways ? closeWays() : openWays())}>{@render chevron()}</button>
             {#if ways}

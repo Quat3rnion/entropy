@@ -49,7 +49,7 @@
   function toggle(e) { e?.stopPropagation(); if (e?.currentTarget?.closest('summary')) e.preventDefault(); if (open && pinned) hide(); else show(true); }
   function hoverIn(e) { if (e.pointerType !== 'mouse') return; clearTimeout(leave); if (!open) enter = setTimeout(() => show(false), OPEN_DELAY); }
   function hoverOut(e) { if (e.pointerType !== 'mouse') return; clearTimeout(enter); if (open && !pinned) leave = setTimeout(hide, CLOSE_DELAY); }
-  function key(e) { if (e.key === 'Escape' && open) { e.preventDefault(); e.stopPropagation(); hide(); btn?.focus(); } }
+  function key(e) { if (e.key === 'Escape' && open) { const restore = pinned || document.activeElement === btn; e.preventDefault(); e.stopPropagation(); hide(); if (restore) btn?.focus(); } }
 
   $effect(() => {
     if (!open) return;

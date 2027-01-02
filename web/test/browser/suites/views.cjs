@@ -2,7 +2,7 @@ const {suite, assert, VIEWS} = require('../lib.cjs');
 const {controller: fakeController} = require('../fake-controller.cjs');
 const {json} = require('./_shared.cjs');
 
-const SETTINGS = ['Health', 'Security', 'Project location', 'Project workflow', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Display', "This tab's action log", 'Access', 'Schedules', 'Notifications', 'Runtime'];
+const SETTINGS = ['Health', 'Security', 'Project location', 'Project workflow', 'Agents', 'Tool permissions', 'Providers', 'Display', "This tab's action log", 'Access', 'Schedules', 'Notifications', 'Runtime'];
 const heading = {board: 'Cards', chat: 'Chat', queue: 'Dispatch plan', activity: 'Event feed', projects: 'All projects', recipes: 'Recipes', hosts: 'Hosts', files: 'Files', terminal: 'Terminal', git: 'Git', gitlab: 'GitLab', knowledge: 'Project knowledge', plans: 'Plans', memory: 'Agent memory', skills: 'Skills', mcp: 'MCP servers', plugins: 'Plugins', sessions: 'Sessions', conversations: 'Conversations', workstations: 'Workstations', stats: 'Statistics', settings: 'Control Center'};
 
 module.exports = suite('views', [
@@ -14,6 +14,7 @@ module.exports = suite('views', [
     await first.getByRole('button', {name: 'Open card'}).waitFor();
     await t.shot(`activity-${t.vpName}.png`);
     await summary.press('Space');
+    await t.page.getByRole('group', {name: 'Activity view'}).getByRole('button', {name: 'By card'}).click();
     const job = t.page.locator('[aria-labelledby=jobs-h] details.disclosure').first();
     await job.locator(':scope > summary').focus();
     await job.evaluate(e => e.scrollIntoView({block: 'center'}));
@@ -166,8 +167,8 @@ module.exports = suite('views', [
     await t.open(); const chips = await t.page.locator('.jobs .chip').count(); assert.ok(chips >= t.data.running, `${chips} chips for ${t.data.running} running cards`);
     await t.page.locator('.jobs .chip').first().click(); await t.page.getByRole('complementary', {name: 'Card inspector'}).waitFor();
   }},
-  {name: 'project location: rail shows "no directory" or the enrolled directory, never an invented one', needs: ['project'], fn: async t => {
-    await t.open(); await t.openRail(); const p = t.data.projects.find(p => p.id === t.data.projectId); const txt = await t.rail().locator('section[aria-labelledby="rail-loc"]').innerText();
-    if (p.directory) assert.ok(txt.includes('Directory')); else assert.match(txt, /no directory/i);
+  {name: 'project location: switcher shows "no directory" or the enrolled directory, never an invented one', needs: ['project'], fn: async t => {
+    await t.open(); await t.page.locator('.proj-now').click(); const p = t.data.projects.find(p => p.id === t.data.projectId); const txt = await t.page.getByRole('dialog', {name: 'Switch project'}).locator(`.proj-item[data-project="${p.id}"]`).innerText();
+    if (p.directory) assert.ok(txt.includes(p.directory.split('/').at(-1))); else assert.match(txt, /no directory/i);
   }}
 ]);

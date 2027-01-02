@@ -1,7 +1,7 @@
 // Control Center sections, shared by the Control Center page and the command palette (2.13).
 // Every group says whose setting it is: [name, scope, why, [[section id, label], ...]].
 export const CC_GROUPS = [
-  ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['updates', 'Updates'], ['security', 'Security'], ['pairing', 'Connect a phone'], ['auth', 'Access'], ['notifications', 'Notifications'], ['messaging', 'Messaging'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['resources', 'Resource guard'], ['lsp', 'Language servers'], ['plugins', 'Plugins']]],
+  ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['updates', 'Updates'], ['security', 'Security'], ['pairing', 'Connect a phone'], ['auth', 'Access'], ['notifications', 'Notifications'], ['messaging', 'Messaging'], ['runtime', 'Runtime'], ['resources', 'Resource guard'], ['lsp', 'Language servers']]],
   ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Projects can override agents and opt out of automatic names.', [['providers', 'Providers'], ['naming', 'Session naming'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
   ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Project workflow'], ['forge-activity', 'Forge activity'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['profiles', 'Profiles'], ['schedules', 'Schedules']]],
   ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
@@ -21,7 +21,7 @@ export const CC_SUBSECTIONS = [
   ['project-reviewer-heading', 'Adversarial reviewer', 'project', 'review'],
   ['repo-map-settings', 'Repository map', 'project', 'budget tokens'],
   ['run-budget-settings', 'Run budget', 'project', 'turns minutes cost'],
-  ['us2-h', 'Usage of one session', 'usage', ''],
+  ['mr-h', 'Model routes', 'agents', 'routes fallback primary'],
   ['ct-h', 'Custom themes', 'display', 'colors']
 ];
 
@@ -31,7 +31,7 @@ const TOPICS = {
   pairing: 'mobile QR', auth: 'sign-in login password users roles owner', notifications: 'inbox unread',
   messaging: 'channels', usage: 'tokens cost prices export session', runtime: 'workers concurrency',
   resources: 'memory CPU disk', lsp: 'LSP diagnostics', plugins: 'extensions',
-  providers: 'API keys OAuth model catalog', agents: 'models skills', permissions: 'allow deny ask rules',
+  providers: 'API keys OAuth model catalog', agents: 'models skills routes fallback primary', permissions: 'allow deny ask rules',
   naming: 'automatic chat session names titles small model provider project',
   location: 'directory repository SSH', project: 'publication policy review sandbox plan mode',
   'forge-activity': 'feed', environments: 'variables', spending: 'daily cost limits', profiles: 'memory skills',

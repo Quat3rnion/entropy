@@ -323,6 +323,7 @@
     {#if conflict}{#key conflict}<EditConflict what="provider" save="Save request settings" rows={conflict} disabled={ui.busy} onuse={useNewer} />{/key}{/if}
     <div class="cluster">
       <button type="button" class="btn primary" disabled={locked || !dirty || broken} onclick={save} data-ps-save>Save request settings</button>
+      {#if dirty}<button type="button" class="btn ghost" disabled={locked} onclick={() => restart(base)} data-ps-reset>Discard changes</button>{/if}
       <RoleNeed need={putNeed} what="saving request settings" />
       {#if dirty && !broken}<span class="faint xs">Unsaved changes</span>{/if}
     </div>

@@ -20,7 +20,8 @@
   let drafts = $state({}), bases = {}, conflicts = $state({}), pair = $state(null), actionError = $state(null);
   // A pairing command, unsaved user drafts and the test recipient belong to one account and its access.
   function forget() { pair = null; drafts = {}; recipient = ''; actionError = null; }
-  onMount(() => registerDraft({scope: 'view', label: 'messaging user settings', dirty: () => Object.keys(drafts).length > 0, discard: () => { drafts = {}; }}));
+  const msgDraft = {scope: 'view', label: 'messaging user settings', dirty: () => Object.keys(drafts).length > 0, discard: () => { drafts = {}; }};
+  onMount(() => registerDraft(msgDraft));
   // SettingsView remounts the whole panel when the account or its access changes.
   let accessGeneration = 0;
   const restriction = $derived(need('GET', '/messaging'));
@@ -43,7 +44,8 @@
     return () => { serial++; accessGeneration++; clearInterval(timer); document.removeEventListener('visibilitychange', shown); };
   });
   function select(value) {
-    tab = value; pair = null; actionError = null; recipient = ''; role = 'viewer';
+    if (value !== tab && !allowDiscard(msgDraft)) return;
+    tab = value; pair = null; actionError = null; recipient = ''; role = 'viewer'; drafts = {};
     project = rows?.find(row => row.platform === value)?.config?.project_id ?? '';
   }
   async function load() {
@@ -79,7 +81,10 @@
   const USER_LABELS = {role: 'Account role', allowed: 'Allow this account', ...PREFERENCES};
   function edit(user, change) {
     if (!drafts[user.id]) { bases[user.id] = userSettings(user); conflicts[user.id] = null; }
-    drafts[user.id] = {...(drafts[user.id] ?? userSettings(user)), ...change};
+    const next = {...(drafts[user.id] ?? userSettings(user)), ...change};
+    if (JSON.stringify(userForm(next)) === JSON.stringify(userForm(bases[user.id]))) {
+      const rest = {...drafts}; delete rest[user.id]; drafts = rest;
+    } else drafts[user.id] = next;
   }
   async function saveUser(user) {
     const settings = $state.snapshot(drafts[user.id]), platform = tab, url = `${path}/users/${enc(user.id)}`;

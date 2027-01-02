@@ -77,7 +77,7 @@ module.exports = suite('stacking', [
     await t.page.keyboard.press('Control+k'); await t.page.locator('.palette').waitFor();
     const cov = await t.page.evaluate(coveredShare, '.palette'); assert.equal(cov.ok, cov.total, 'palette is covered: ' + cov.bad.join(', '));
     const under = await t.page.evaluate(() => [[10, 10], [innerWidth - 10, 10], [innerWidth / 2, innerHeight - 6]].map(([x, y]) => document.elementFromPoint(x, y)?.className));
-    assert.ok(under.every(c => /scrim/.test(c)), 'scrim does not cover header and footer: ' + under.join(' | '));
+    assert.ok(under.every(c => /scrim|palette/.test(c)), 'modal backdrop does not cover header and footer: ' + under.join(' | '));
     await t.shot(`after-palette-${t.vpName}.png`);
     await t.page.keyboard.press('Escape'); await t.page.locator('.palette').waitFor({state: 'detached'});
   }},
@@ -126,7 +126,7 @@ module.exports = suite('stacking', [
     const m = await t.page.evaluate(() => ({sw: document.documentElement.scrollWidth, chrome: document.querySelector('.chrome').getBoundingClientRect().height, jobs: document.querySelector('.jobs').getBoundingClientRect().height, strip: (() => { const c = document.querySelector('.jobs .chips'); return {sw: c.scrollWidth, cw: c.clientWidth}; })()}));
     assert.ok(m.sw <= t.vp.width, `page overflows: ${m.sw}`); assert.ok(m.chrome < 230, `header grew to ${m.chrome}px`); assert.ok(m.jobs < 60, `job strip wrapped to ${m.jobs}px`); assert.ok(m.strip.sw > m.strip.cw, 'chips should scroll inside the strip');
     assertDisjoint(await rects(t.page));
-    const pn = await t.page.evaluate(() => { const b = document.querySelector('.proj-now'), r = b.getBoundingClientRect(); return {right: r.right, w: r.width, over: b.scrollWidth > b.clientWidth + 1 && getComputedStyle(b.querySelector('.pn')).overflow !== 'hidden'}; }); assert.ok(pn.right <= t.vp.width, 'project display leaves the viewport'); assert.ok(pn.w <= 212, 'project display is wider than 210px: ' + pn.w); await t.shot(`after-long-names-${t.vpName}.png`);
+    const pn = await t.page.evaluate(() => { const b = document.querySelector('.proj-now'), r = b.getBoundingClientRect(); return {right: r.right, w: r.width, over: b.scrollWidth > b.clientWidth + 1 && getComputedStyle(b.querySelector('.pn')).overflow !== 'hidden'}; }); assert.ok(pn.right <= t.vp.width, 'project display leaves the viewport'); assert.ok(pn.w <= 362, 'project display is wider than 360px: ' + pn.w); await t.shot(`after-long-names-${t.vpName}.png`);
     const c = await t.page.evaluate(coveredShare, '.chrome'); assert.ok(c.ok >= c.total - 1, 'chrome is covered by ' + c.bad.join(', '));
   }},
   {name: 'usage ring stays hit-testable and inside its panel (mocked session and usage)', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {

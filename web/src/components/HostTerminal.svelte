@@ -6,9 +6,22 @@
   import {api, post} from '../lib/api.js';
   import {inputChunks, outputBytes} from '../lib/checkout.js';
   import {registerDraft} from '../lib/unsaved.js';
+  import {activeTheme} from '../lib/store.svelte.js';
 
   let {project, directory, remote = false} = $props();
   let host, closeButton = $state(), active, terminal, observer, timer, expiry;
+  let termMounted = $state(false);
+  function terminalTheme() {
+    if (!host) return null;
+    const style = getComputedStyle(host);
+    const token = key => style.getPropertyValue(key).trim();
+    return {background: token('--bg'), foreground: token('--text'), cursor: token('--accent'), selectionBackground: token('--selection')};
+  }
+  $effect(() => {
+    activeTheme();
+    if (!termMounted || !terminal || !host) return;
+    tick().then(() => { const theme = terminalTheme(); if (terminal && theme) terminal.options.theme = theme; });
+  });
   let state = $state('Closed'), error = $state(''), notice = $state(''), size = $state(''), resumed = $state(false);
   const connected = $derived(state === 'Connected');
   const reconnecting = $derived(state === 'Reconnecting');
@@ -27,7 +40,7 @@
     clearTimeout(timer); clearTimeout(expiry); expiry = null;
     observer?.disconnect();
     terminal?.dispose();
-    terminal = null; size = '';
+    terminal = null; termMounted = false; size = '';
   }
   function release({project, session}) {
     return api('/terminal/close', {method: 'POST', body: JSON.stringify({project, session}), keepalive: true});
@@ -104,8 +117,9 @@
       terminal = new Terminal({
         scrollback: 10000, screenReaderMode: true, disableStdin: true, minimumContrastRatio: 4.5,
         fontFamily: token('--font-mono'), fontSize: parseFloat(style.fontSize),
-        theme: {background: token('--bg'), foreground: token('--text'), cursor: token('--accent'), selectionBackground: token('--selection')}
+        theme: terminalTheme()
       });
+      termMounted = true;
       const fit = new FitAddon();
       terminal.loadAddon(fit);
       terminal.open(host); fit.fit();

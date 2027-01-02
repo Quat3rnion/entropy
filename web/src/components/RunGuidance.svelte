@@ -6,7 +6,7 @@
   import PendingQueue from './PendingQueue.svelte';
   import RoleNeed from './RoleNeed.svelte';
 
-  let {session, name = 'the agent', showStop = true, revision = 0, onstop = undefined} = $props();
+  let {session, name = 'the agent', showStop = true, showPending = true, revision = 0, onstop = undefined} = $props();
   let text = $state(''), busy = $state(false), stopped = $state(false), error = $state(''), changes = $state(0);
   const restricted = $derived(need('POST', '/sessions/id/inject'));
   async function inject(kind) {
@@ -30,11 +30,11 @@
 
 {#if session}
   <div class="stack tight run-guidance" data-guidance-session={session}>
-    <PendingQueue {session} revision={`${revision}:${changes}`} />
+    {#if showPending}<PendingQueue {session} revision={`${revision}:${changes}`} />{/if}
     <label class="field"><span>Message to {name}</span><textarea rows="2" bind:value={text} onkeydown={keydown} disabled={!!restricted || stopped}></textarea></label>
     <div class="cluster">
-      <button type="button" class="btn small primary" disabled={busy || !!restricted || stopped || !text.trim()} onclick={() => inject('steer')}>Steer</button>
-      <button type="button" class="btn small" disabled={busy || !!restricted || stopped || !text.trim()} onclick={() => inject('queue')}>Queue</button>
+      <button type="button" class="btn small primary" disabled={busy || !!restricted || stopped || !text.trim()} title="Send after the current turn (Enter)" onclick={() => inject('queue')}>Queue</button>
+      <button type="button" class="btn small" disabled={busy || !!restricted || stopped || !text.trim()} title="Interrupt the current turn (Ctrl+Enter)" onclick={() => inject('steer')}>Steer</button>
       {#if showStop}<button type="button" class="btn small danger" disabled={busy || !!restricted || stopped} onclick={() => inject('stop')}>{stopped ? 'Stopping...' : 'Stop'}</button>{/if}
     </div>
     <RoleNeed need={restricted} what="Guide the run" />

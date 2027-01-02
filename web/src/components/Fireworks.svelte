@@ -186,7 +186,8 @@
 
 <style>
   .fireworks { position: fixed; inset: 0; width: 100vw; height: 100dvh; z-index: var(--z-celebrate); pointer-events: none; }
-  .cele-live { background: var(--bg); max-height: 22dvh; overflow: auto; }
+  .cele-live { position: fixed; z-index: var(--z-celebrate); top: calc(var(--chrome-h) + var(--s-2)); right: var(--s-4); max-width: min(440px, calc(100vw - 2 * var(--s-4))); max-height: 24dvh; overflow: auto; pointer-events: none; }
+  @media (max-width: 760px) { .cele-live { left: var(--s-3); right: var(--s-3); max-width: none; } }
   .cele-toast { pointer-events: auto; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--s-1) var(--s-2); border-left: 3px solid var(--ok); }
   .cele-toast p { margin: 0; overflow-wrap: anywhere; }
   .cele-list { grid-column: 1; margin: 0; display: grid; gap: 2px; font-size: var(--fs-sm); }

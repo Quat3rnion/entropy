@@ -318,10 +318,10 @@
     (detached && histRows.some(m => !m.reverted && m.tools?.some(awaitingDecision))));
   const runState = $derived(waiting ? {label: 'waiting for approval', tone: 'warn', k: 'waiting'} : stopping ? {label: 'stopping', tone: 'warn', k: 'stopping'} : streaming ? {label: 'running', tone: 'info', k: 'running'} : null);
   async function loadContext() {
-    const path = chatContextPath(ui.project, sid), k = key; ctx = null; ctxErr = ''; if (!path) return;
-    try { const r = await api(path); if (k === key) ctx = r; } catch (e) { if (k === key) ctxErr = e.message; }
+    const id = eff, path = chatContextPath(ui.project, id), k = key; ctx = null; ctxErr = ''; if (!path) return;
+    try { const r = await api(path); if (k === key && id === eff) ctx = r; } catch (e) { if (k === key && id === eff) ctxErr = e.message; }
   }
-  $effect(() => { key; untrack(loadContext); });
+  $effect(() => { key; eff; untrack(loadContext); });
   // The compactions of the whole session, from its record. The context event counts only the current run, so a notice of a running turn is added
   // by its ID until the record has it. A rewind takes rows out of the transcript, so the record is read again when its notices change.
   let recordedCompactions = $state(null);
@@ -413,18 +413,19 @@
     }
   }
   async function loadCheckpoints() {
-    const id = sid;
-    try { const rows = await api(`/checkpoints?session=${enc(id)}`); if (id === sid) { snapshots = rows; checkpointError = ''; } }
-    catch (e) { if (id === sid) { snapshots = []; checkpointError = e.status === 404 ? 'This controller has no checkpoint endpoint.' : e.message; } }
+    const id = eff; if (!id) return;
+    try { const rows = await api(`/checkpoints?session=${enc(id)}`); if (id === eff) { snapshots = rows; checkpointError = ''; } }
+    catch (e) { if (id === eff) { snapshots = []; checkpointError = e.status === 404 ? 'This controller has no checkpoint endpoint.' : e.message; } }
   }
   async function rewind(verb) {
     if (sending || streaming || !canRestore) return false;
-    if (!sid) { rewindError = 'Start a recorded session to use undo or redo.'; return false; }
-    const id = sid; sending = true; rewindError = ''; rewindNote = '';
+    if (!eff) { rewindError = 'Start a recorded session to use undo or redo.'; return false; }
+    const id = eff; sending = true; rewindError = ''; rewindNote = '';
     try {
       const report = await post(`/sessions/${enc(id)}/${verb}`, {}, 120000);
-      if (id === sid) {
+      if (id === eff) {
         rewindNote = `${verb === 'undo' ? 'Undone' : 'Redone'}.${report.kept.length ? ` Kept: ${report.kept.join(', ')}.` : ''}`;
+        if (!sid && recorded === id) sid = id;
         await loadHistory(); await loadCheckpoints();
       }
       return true;
@@ -459,8 +460,8 @@
     finally { if (current()) cmdLoading = false; }
   }
   async function loadUsage() {
-    const s = sid;
-    try { const u = await api(s ? `/usage?session=${enc(s)}` : '/usage'); if (sid === s) { usage = u; usageErr = ''; } } catch (e) { usage = null; usageErr = e.message; }
+    const s = eff;
+    try { const u = await api(s ? `/usage?session=${enc(s)}` : '/usage'); if (eff === s) { usage = u; usageErr = ''; } } catch (e) { usage = null; usageErr = e.message; }
   }
   // Routes and providers are read when the view opens. A missing endpoint is said so; it is not an empty list.
   async function loadModels() {
@@ -474,8 +475,8 @@
   // M7.31: the inbox opens a chat session here.
   $effect(() => { const s = ui.chatOpenSession; if (s) untrack(() => { selectSession(s); ui.chatOpenSession = ''; }); });
   $effect(() => { sid; untrack(loadHistory); });
-  $effect(() => { sid; restore = null; snapshots = []; rewindNote = ''; rewindError = ''; checkpointError = ''; if (sid && canRestore) loadCheckpoints(); });
-  $effect(() => { sid; usage = null; loadUsage(); });
+  $effect(() => { eff; restore = null; snapshots = []; rewindNote = ''; rewindError = ''; checkpointError = ''; if (eff && canRestore) loadCheckpoints(); });
+  $effect(() => { eff; usage = null; loadUsage(); });
   // A stream a previous instance of this view left running (navigated away and back while the controller was
   // still answering): adopt it so the turn keeps rendering, Stop keeps working and a second send stays
   // blocked, instead of dropping the turn. The reader releases the entry when the turn settles.
@@ -498,15 +499,40 @@
     untrack(() => bindRecorded(k, made, entry.turn, ''));
   });
 
-  async function scroll() { await tick(); if (listEl) listEl.scrollTop = !eff && !turns.length ? 0 : listEl.scrollHeight; }
+  async function scroll() {
+    await tick();
+    if (!follow || !listEl) return;
+    listEl.scrollTop = !eff && !turns.length ? 0 : listEl.scrollHeight;
+  }
   function onListScroll() {
     if (pendingRestore || restoring || (!eff && !turns.length)) return;
     follow = atBottom(listEl);
     if (eff && (history || recorded)) bookmark(scope, eff, follow ? null : listEl.scrollTop);
   }
-  async function jumpLatest() { follow = true; unseen = false; await scroll(); }
-  // Follow the stream only while the operator is at the bottom of the list.
+  async function jumpLatest() {
+    follow = true; unseen = false;
+    await scroll();
+    listEl?.focus({preventScroll: true});
+  }
+  // Follow the stream only while the operator is at the bottom of the list, including async media height growth.
   $effect(() => { rev; turns.length; listHeight; if (follow) scroll(); });
+  $effect(() => {
+    const el = listEl;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let last = el.scrollHeight;
+    const ro = new ResizeObserver(() => {
+      if (el.scrollHeight !== last) {
+        last = el.scrollHeight;
+        if (follow) el.scrollTop = !eff && !turns.length ? 0 : el.scrollHeight;
+      }
+    });
+    for (const child of el.children) ro.observe(child);
+    const mo = new MutationObserver(() => {
+      for (const child of el.children) ro.observe(child);
+    });
+    mo.observe(el, {childList: true});
+    return () => { ro.disconnect(); mo.disconnect(); };
+  });
   // 2.10: output that arrives while the operator reads above is counted, never scrolled to.
   let unseen = $state(false);
   let seenRev = 0;
@@ -515,7 +541,8 @@
   // 2.11: an operator turn that ended without the controller's answer (the stream broke or was stopped) can put its
   // text back in the message box. Nothing is sent: only Send leaves again, and attachments are never replayed.
   let putBack = $state({});
-  const canPutBack = t => !t.streaming && !t.done && !t.unknown && !t.error && !t.delivered && !t.inputRole && !!t.input?.trim() && !!(t.streamError || t.stopped);
+  const canPutBack = t => !t.streaming && !t.unknown && !t.delivered && !t.inputRole && !!t.input?.trim()
+    && ((!t.done && !t.error && !!(t.streamError || t.stopped)) || !!t.error || (!!t.modelError && !t.parts?.some(p => p.kind !== 'harness_notice')));
   function putBackText(t) {
     const r = composer?.restoreText(t.input);
     putBack[t.id] = r === 'restored' || r === 'same'
@@ -718,7 +745,7 @@
     const rid = p.requestId; if (!rid || decisions[rid]?.state === 'sending' || decisions[rid]?.state === 'approved' || decisions[rid]?.state === 'denied') return;
     const principal = ui.auth.principal;
     decisions[rid] = {state: 'sending', verb, error: ''};
-    const ok = await submit(() => post(approvalPath(rid, verb), approvalBody(p.name, verb, p.options?.length && remember, reviewedHash)), `${verb === 'approve' ? 'Approved' : 'Denied'} ${p.name} in chat.`, p.name);
+    const ok = await submit(() => post(approvalPath(rid, verb), approvalBody(p.name, verb, p.options?.length && remember, reviewedHash)), `${verb === 'approve' ? 'Approved' : 'Denied'} ${p.name} in chat.`, p.name, {concurrent: true});
     decisions[rid] = ok ? {state: verb === 'approve' ? 'approved' : 'denied', verb, remembered: verb === 'approve' && !!p.options?.length && remember === 'project', reviewed: principal === ui.auth.principal ? reviewed : undefined} : {state: 'failed', verb, error: ui.failure || 'Another action is still running. Try again when it finishes.'};
     if (decisions[rid].state === 'failed' && outcomeUnknown(decisions[rid].error)) decisions[rid].waits = await stillWaits(rid);
   }
@@ -982,8 +1009,14 @@
   {#if profileError}<p class="note slim {profileError.status === 404 ? 'warn' : 'bad'}" role={profileError.status === 404 ? 'status' : 'alert'}>{profileError.status === 404 ? 'This controller does not have profiles.' : profileError.message} <button class="btn small" onclick={loadProfiles}>Retry</button></p>{/if}
   <button class="btn small" onclick={() => goTo('settings:profiles')}>Manage profiles</button>
 {/snippet}
+{#snippet putBackBar(t)}
+  {#if canPutBack(t) && !reviewerSession}<div class="cluster put-back" data-put-back>
+    <button type="button" class="btn small" onclick={() => putBackText(t)}>Put the message back</button>
+    {#if putBack[t.id]}<p class="hint xs" role="status" data-restore-note>{putBack[t.id]}</p>{:else}<span class="hint xs">Copies your message into the message box. Nothing is sent.</span>{/if}
+  </div>{/if}
+{/snippet}
 {#snippet meter()}
-  <ChatDetails snap={ctx} error={ctxErr} {compactions} spendingPath={acp ? '' : meterSpendingPath(ui.project, eff)} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} {acp}
+  <ChatDetails snap={ctx} error={ctxErr} {compactions} spendingPath={acp ? '' : meterSpendingPath(ui.project, eff)} {usage} {usageErr} usageScope={eff ? 'session' : 'all'} {acp}
     specialist={specialist ? activeProfile.name : ''} {catalogLine} />
 {/snippet}
 
@@ -1109,7 +1142,7 @@
             <div class="msg" data-role="system" data-source="turn">
               {#if dense}<LineHead role="system" at={t.at} zen={ui.zen} />{:else}
               <div class="m-head"><span class="m-role">system</span></div>{/if}
-              <div class="m-body"><p class="note bad" role="alert" data-chat-error>The controller refused this message: {t.error}</p></div>
+              <div class="m-body"><p class="note bad" role="alert" data-chat-error>The controller refused this message: {t.error}</p>{@render putBackBar(t)}</div>
             </div>
           {:else}
             {@const noModelParts = !t.parts?.some(p => p.kind !== 'harness_notice')}
@@ -1123,7 +1156,7 @@
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
                 <div class="m-body"><p class="note warn" role="alert" data-chat-model-error data-chat-busy><b>Model busy.</b> {redactText(t.modelError)}</p>
                   <p class="hint xs">The provider is at its concurrency cap, so the controller did not start this request. Send the message again when a request finishes, choose another model with the model name under the message box, or change the cap in Control Center, Providers.</p>
-                  <div class="cluster" data-model-help><button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div></div>
+                  <div class="cluster" data-model-help><button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div>{@render putBackBar(t)}</div>
               </div>
             {:else if t.modelError && noModelParts}
               {@const noProvider = ready.known && modelStep(ready) && !modelStep(ready).done}
@@ -1135,7 +1168,7 @@
                   <p class="hint xs">The controller made no reply, so none is shown. {#if modelOpts.length}Choose another model or route with the model name under the message box, or check Providers and Model routes in Control Center.{:else if noProvider}Add a model provider in Control Center, then send the message again.{:else}No model or route is available to select. Check Providers and Model routes in Control Center.{/if}</p>
                   <div class="cluster" data-model-help>{#if noProvider}<button class="btn small primary" onclick={() => goTo('settings:providers')}>Add a model provider</button>{:else}<button class="btn small" onclick={() => goTo('settings:agents')}>Open Control Center, Agents</button>
                     <button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button>{/if}</div>
-                  {#if t.text.trim() && t.text.trim() !== t.modelError.trim()}<details class="disclosure"><summary>Text the controller sent with the error</summary><div class="dbody"><pre aria-label="Controller text">{redactText(t.text)}</pre></div></details>{/if}</div>
+                  {#if t.text.trim() && t.text.trim() !== t.modelError.trim()}<details class="disclosure"><summary>Text the controller sent with the error</summary><div class="dbody"><pre aria-label="Controller text">{redactText(t.text)}</pre></div></details>{/if}{@render putBackBar(t)}</div>
               </div>
             {:else if t.parts?.length || t.streaming || t.stopped || t.interrupted || t.streamError || t.text.trim()}
               {@const mi = modelInfo(t)}
@@ -1168,10 +1201,7 @@
                   {#if t.interrupted}<p class="hint xs" data-interrupted>Interrupted by the operator.</p>{/if}
                   {#if t.stopped && t.stopVia === 'controller'}<p class="hint xs" data-stopped-note data-stop-via="controller">Stopped by you. The controller stopped the run and its subagents; what arrived is kept.</p>
                   {:else if t.stopped}<p class="hint xs" data-stopped-note>Stopped by you. What arrived is kept{t.done ? '' : '; the controller may still finish the run, but this page no longer listens'}.</p>{/if}
-                  {#if canPutBack(t) && !reviewerSession}<div class="cluster put-back" data-put-back>
-                    <button type="button" class="btn small" onclick={() => putBackText(t)}>Put the message back</button>
-                    {#if putBack[t.id]}<p class="hint xs" role="status" data-restore-note>{putBack[t.id]}</p>{:else}<span class="hint xs">Copies your message into the message box. Nothing is sent.</span>{/if}
-                  </div>{/if}
+                  {@render putBackBar(t)}
                   {#if dense && (t.streaming || (t.stopped && !t.done) || mi.state === 'echo' || t.commands?.length || t.skills?.length)}<div class="cl-tags" data-line-tags>
                     {#if t.streaming}<span class="badge" data-tone="info" data-stream-state="streaming"><span class="shape" aria-hidden="true"></span>streaming</span>
                     {:else if t.stopped && !t.done}<span class="badge" data-tone="warn" data-stream-state="stopped"><span class="shape" aria-hidden="true"></span>stopped</span>

@@ -91,7 +91,8 @@ module.exports = suite('m770', [
     await card(t, 'tester').getByRole('button', {name:'Reset home'}).click();
     await t.page.keyboard.press('Escape');
     assert.ok(await card(t,'tester').getByRole('button',{name:'Reset home'}).evaluate(e => e === document.activeElement));
-    await t.rail().locator('.proj-item').filter({hasText:other.name}).click();
+    await t.page.locator('.proj-now').click();
+    await t.page.getByRole('dialog', {name: 'Switch project'}).locator('.proj-item').filter({hasText: other.name}).click();
     await card(t, 'builder').waitFor();
     assert.equal(await search.inputValue(), '');
     assert.equal(await t.page.getByRole('tab', {name:'Overview'}).getAttribute('aria-selected'), 'true');

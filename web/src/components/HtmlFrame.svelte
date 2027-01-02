@@ -23,7 +23,7 @@
   // 5.07: the document is built from the tokens of the first render only, so a theme change never reloads the page and never loses what
   // the operator typed. A new theme goes to the loaded page as a theme message instead (filtered tokens, this frame's channel), and
   // again on each load, so a page that loads after the change also gets it. Nothing the page holds is copied out or stored.
-  const doc = $derived(buildSrcdoc(html, {channel, canSubmit, tokens: untrack(tokens)}));
+  const doc = $derived(buildSrcdoc(html, {channel, canSubmit, tokens: untrack(tokens), mode: untrack(() => activeTheme().mode)}));
   const sendTheme = msg => { try { frame?.contentWindow?.postMessage(msg, '*'); } catch { /* the frame is gone */ } };
   $effect(() => { sendTheme(themeMessage(channel, tokens())); });
   function loaded() {

@@ -144,7 +144,7 @@ async function runTest(browser, data, def, vpName) {
     revealColumn: status => page.locator(`.k-col[data-status="${status}"]`).scrollIntoViewIfNeeded(),
     async inspect(name) {
       const drawer = page.getByRole('complementary', {name: 'Card inspector'});
-      const groups = {Overview: ['Details', 'Links'], Execution: ['Attempts', 'Workflow'], Changes: ['Workspace', 'Files', 'Patch'], Review: ['Checks', 'Publish'], Activity: ['History', 'Conversations', 'Knowledge']};
+      const groups = {Overview: ['Details', 'Links'], Execution: ['Attempts', 'Workflow'], Changes: ['Workspace', 'Files', 'Patch'], Review: ['Decision', 'Checks', 'Publish'], Activity: ['History', 'Conversations', 'Knowledge']};
       const matches = label => typeof name === 'string' ? label.toLowerCase() === name.toLowerCase() : name.test(label);
       const group = Object.keys(groups).find(g => matches(g) || groups[g].some(matches));
       assert.ok(group, `Unknown inspector destination: ${name}`);
@@ -156,7 +156,7 @@ async function runTest(browser, data, def, vpName) {
     },
     async advancedOptions() { await page.locator('.drawer summary').filter({hasText: 'Advanced options'}).click(); },
     async expandFilters() { await page.getByRole('button', {name: /^Filters/, expanded: false}).click(); },
-    rail: () => page.getByRole('navigation', {name: 'Workspace'}),
+    rail: () => page.getByRole('complementary', {name: 'Workspace'}),
     // Views are in the left rail (M7.18). Below 761px the rail is a slide-over, so open it first; choosing a view closes it again.
     async go(view) { await t.openRail(); await page.locator('#view-' + view).click(); await page.waitForLoadState('networkidle').catch(() => {}); await page.waitForTimeout(250); },
     async openRail() {

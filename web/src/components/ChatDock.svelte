@@ -32,6 +32,12 @@
     await tick();
     panel?.focus();
   }
+  function miniKey(e) {
+    if (e.key === 'Escape' && !full && !collapsed && !e.defaultPrevented && !e.target?.closest?.('dialog, [role=dialog], [popover]')) {
+      e.preventDefault();
+      collapse();
+    }
+  }
 </script>
 
 {#if !full && ui.project && (!pinned || collapsed)}
@@ -41,8 +47,9 @@
   </button>
 {/if}
 {#if full || pinned}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div class:mini={!full} class:beside={drawerOpen} hidden={!full && collapsed}
-    bind:this={panel} tabindex="-1" role="region" aria-label={full ? 'Full chat' : 'Mini chat'}>
+    bind:this={panel} tabindex="-1" role="region" aria-label={full ? 'Full chat' : 'Mini chat'} onkeydown={miniKey}>
     <LazyView load={VIEW_LOADERS.chat} label="Chat" mini={!full} onminimize={open} onexpand={expand} oncollapse={collapse} />
   </div>
 {/if}
@@ -53,6 +60,11 @@
     right: var(--s-3); bottom: calc(var(--foot-h) + var(--s-3));
   }
   .chat-launcher { border-radius: var(--r-pill); }
+  :global(.main):has(.chat-launcher) { padding-bottom: calc(var(--s-4) + 52px); }
+  @media (max-width: 760px) {
+    .chat-launcher { display: none; }
+    :global(.main):has(.chat-launcher) { padding-bottom: var(--s-3); }
+  }
   .mini {
     width: min(30rem, 100vw - 2 * var(--s-3));
     height: min(38rem, 100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--s-3));

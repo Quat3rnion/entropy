@@ -32,7 +32,7 @@ const labelsOk = async (t, where) => {
   return r;
 };
 const cc = async (t, name) => { await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: new RegExp('^' + name + '( \\d+)?$')}).click(); await t.page.waitForTimeout(300); };
-const PANELS = ['Health', 'Security', 'Access', 'Schedules', 'Notifications', "This tab's action log", 'Project location', 'Project workflow', 'Environments', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Runtime', 'Language servers', 'Display'];
+const PANELS = ['Health', 'Security', 'Access', 'Schedules', 'Notifications', "This tab's action log", 'Project location', 'Project workflow', 'Environments', 'Agents', 'Tool permissions', 'Providers', 'Runtime', 'Language servers', 'Display'];
 const VP = ['desktop', 'tablet', 'mobile'];
 
 // M7.16 layout audit. Fails when a control, chip or field sticks out of the card, note or panel that holds it; when a box that is not meant to scroll sideways
@@ -119,7 +119,7 @@ module.exports = suite('alignment', [
   {name: 'alignment: control heights come from one token set per breakpoint: 34/28/32 on desktop and tablet, 40/34/40 at 360px, for buttons, fields, selects, header combos and segmented buttons', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.open(); const m = await t.page.evaluate(() => { const h = sel => { const e = document.querySelector(sel); return e ? Math.round(e.getBoundingClientRect().height) : null; }; const root = getComputedStyle(document.documentElement);
       return {ctl: root.getPropertyValue('--ctl').trim(), sm: root.getPropertyValue('--ctl-sm').trim(), bar: root.getPropertyValue('--ctl-bar').trim(), dense: root.getPropertyValue('--ctl-dense').trim(), combo: h('.topbar .combo-box input'), picker: h('.picker select'), btn: h('.rail .btn:not(.small):not(.ghost)'), small: h('.rail .btn.small:not(.ghost)'), seg: h('.seg > button')}; });
-    const mobile = t.vp.width <= 760, want = mobile ? {ctl: '40px', sm: '34px', bar: '40px', dense: '40px'} : {ctl: '34px', sm: '28px', bar: '32px', dense: '30px'}; assert.deepEqual({ctl: m.ctl, sm: m.sm, bar: m.bar, dense: m.dense}, want, JSON.stringify(m));
+    const mobile = t.vp.width <= 760, want = mobile ? {ctl: '44px', sm: '40px', bar: '44px', dense: '44px'} : {ctl: '34px', sm: '28px', bar: '32px', dense: '30px'}; assert.deepEqual({ctl: m.ctl, sm: m.sm, bar: m.bar, dense: m.dense}, want, JSON.stringify(m));
     for (const [k, v] of [['combo', want.bar], ['picker', want.bar], ['btn', want.ctl], ['small', want.sm]]) if (m[k] !== null && !(k === 'btn' || k === 'small') || (m[k] !== null && !mobile)) assert.equal(m[k], parseInt(v), `${k}: ${JSON.stringify(m)}`);
     if (m.combo !== null && mobile) assert.ok(m.combo >= 40, 'the header combo is still short on mobile: ' + m.combo);
   }},

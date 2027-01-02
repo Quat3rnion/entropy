@@ -139,7 +139,17 @@
       {#if error}<p class="note" class:warn={absent} class:bad={!absent} role={absent ? 'status' : 'alert'}>{absent ? 'This controller does not expose the Hosts API.' : error}</p>
       {:else if hosts === null}<p class="hint" role="status">Loading hosts…</p>
       {:else if !hosts.length}<p class="hint">No hosts in this project.{ui.auth.required && !role ? ' Add an SSH host to start.' : ''}</p>
-      {:else}<Combo label="Host" options={hostChoices} value={hostId} onchange={choose} placeholder="Search hosts" />{/if}
+      {:else}
+        <Combo label="Host" options={hostChoices} value={hostId} onchange={choose} placeholder="Search hosts" />
+        <ul class="plain cluster host-pills" aria-label="Host overview">
+          {#each hosts as h (h.id)}
+            <li><button type="button" class="btn small" class:primary={h.id === hostId} aria-pressed={h.id === hostId} onclick={() => choose(h.id)}>
+              <span>{redactText(h.name)}</span>
+              <span class="badge xs" data-tone={toneOf(h.status)}>{h.status?.replaceAll('_', ' ') ?? 'unknown'}</span>
+            </button></li>
+          {/each}
+        </ul>
+      {/if}
       {#if addingHost}
         <form class="stack" aria-label="Add host" aria-describedby={formState.problem ? 'host-problem' : undefined} onsubmit={e => { e.preventDefault(); saveHost(); }}>
           <div class="split">

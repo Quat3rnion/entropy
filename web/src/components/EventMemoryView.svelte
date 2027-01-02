@@ -140,7 +140,7 @@
       {#if !status.has_history}<p class="hint">No event log is available.</p>
       {:else}
         {#if issue}<p class="note bad" role="alert">{issue}</p>{/if}
-        <h3>Event log (L2)</h3>
+        <h3>Event log <span class="faint xs">raw events</span></h3>
         <form class="cluster" onsubmit={e => { e.preventDefault(); read(base, eventBase, q.trim()); }}>
           <label class="field"><span>Search events and summaries</span><input bind:value={q} maxlength="500" placeholder="Word or phrase" /></label>
           <button class="btn small" disabled={loading}>Search</button>
@@ -193,7 +193,7 @@
             {#if detail.truncated}<p class="hint">Some content did not fit in this view.</p>{/if}
           </section>
         {/if}
-        <h3>Cited facts (L0)</h3>
+        <h3>Cited facts <span class="faint xs">distilled from events</span></h3>
         {#if !facts.length}<p class="hint">No facts for this profile.</p>{/if}
         {#each facts as fact (fact.id)}
           {@const factPath = `${base}/facts/${enc(fact.id)}`}
@@ -222,7 +222,7 @@
               <button type="button" class="btn small" onclick={() => (edit = null)}>Cancel</button></div>
           </form>
         {/if}
-        <h3>Episode summaries (L1)</h3>
+        <h3>Episode summaries <span class="faint xs">grouped sessions</span></h3>
         {#each episodes as episode (episode.id)}
           <div class="item-card">
             <b>{episode.card ? 'Card run' : 'Session'} · #{episode.from_seq}–#{episode.to_seq}</b>

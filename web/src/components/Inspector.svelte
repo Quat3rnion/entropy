@@ -3,7 +3,7 @@
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import EventGroups from './EventGroups.svelte';
-  import {untrack} from 'svelte';
+  import {tick, untrack} from 'svelte';
   import {ui, cards, selectCard, cardAction, releaseCard, cardContextOf, cardCompactionsOf, cardSpendingOf, isBusy, refreshDetail, refreshDetailFor} from '../lib/store.svelte.js';
   import {missing} from '../lib/cardDetail.js';
   const cardBusy = $derived(isBusy(`card:${ui.selected}`) || !!ui.moving[ui.selected]);
@@ -12,6 +12,7 @@
   import {checkState} from '../lib/checks.js';
   import Receipts from './Receipts.svelte';
   import WorkflowTab from './WorkflowTab.svelte';
+  import CardReviewTab from './CardReviewTab.svelte';
   import LinksTab from './LinksTab.svelte';
   import ForgeCardLinks from './ForgeCardLinks.svelte';
   import CardForgeActivity from './CardForgeActivity.svelte';
@@ -48,7 +49,7 @@
   import {runForAttempt, quickLabel, autoRunOffered} from '../lib/boardText.js';
 
   // outcome: the result of the last action, given only while this inspector covers the page (App.svelte).
-  let {outcome = null} = $props();
+  let {outcome = null, wide = false, onwide = null} = $props();
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
   const QUICK = {draft: ['ready'], ready: ['pause'], running: ['review', 'pause'], paused: ['resume']};
   const NEEDS_WORKFLOW = new Set(['draft', 'triage', 'todo', 'blocked', 'review', 'done', 'canceled']);
@@ -86,7 +87,7 @@
     {id: 'overview', label: 'Overview', pages: ['overview', 'links']},
     {id: 'execution', label: 'Execution', pages: ['attempts', 'workflow']},
     {id: 'changes', label: 'Changes', pages: ['workspace', 'files', 'patch']},
-    {id: 'review', label: 'Review', pages: ['checks', 'publish']},
+    {id: 'review', label: 'Review', pages: ['review', 'checks', 'publish']},
     {id: 'activity', label: 'Activity', pages: ['activity', 'conversations', 'knowledge']}
   ];
   const group = $derived(groups.find(g => g.pages.includes(ui.tab)) ?? groups[0]);
@@ -94,13 +95,14 @@
     links: card ? card.dependencies.length + all.filter(c => c.dependencies.includes(card.id)).length + (ui.forgeLinks ?? []).filter(l => l.card_id === card.id).length : undefined,
     patch: d?.patch?.length, checks: checks?.length, activity: d?.events?.length, attempts: d?.attempts?.length
   });
-  const labels = {overview: 'Details', activity: 'History'};
+  const labels = {overview: 'Details', activity: 'History', review: 'Decision'};
   const pages = $derived(group.pages.map(id => ({id, label: labels[id] ?? id[0].toUpperCase() + id.slice(1), count: counts[id]})));
   let headHeight = $state(0);
   function openGroup(id) { ui.tab = groups.find(g => g.id === id).pages[0]; }
-  function workflow() {
+  async function workflow() {
     ui.tab = 'workflow';
-    queueMicrotask(() => document.getElementById('insp-workflow')?.focus());
+    await tick();
+    (document.getElementById('insp-workflow') ?? document.getElementById('insp-panel'))?.focus();
   }
 
   // Lazy data for the Knowledge and Overview tabs.
@@ -119,7 +121,24 @@
     try { await refreshDetail(); } finally { retrying = false; }
   }
   let artifactRev = $state(0);
-  function markLaunching(id, active) { if (active) launching = id; else if (launching === id) launching = ''; }
+  async function openReview() {
+    ui.tab = 'review';
+    await tick();
+    document.getElementById('insp-panel')?.focus();
+  }
+  async function openLiveRun() {
+    ui.tab = 'attempts';
+    await tick();
+    document.getElementById('insp-panel')?.focus();
+  }
+  function focusAutoRun() {
+    const el = document.querySelector('#inspector [data-card-autorun]');
+    if (el) { el.scrollIntoView({block: 'nearest'}); el.querySelector('button:not(:disabled)')?.focus(); }
+  }
+  function markLaunching(id, active) {
+    if (active) { launching = id; ui.tab = 'attempts'; }
+    else if (launching === id) launching = '';
+  }
   // Keep the result mounted when a status change hides the automatic run form.
   let autoRanOn = $state('');
   const markAutoRun = (id, active) => { if (active) autoRanOn = id; markLaunching(id, active); };
@@ -150,15 +169,21 @@
     <div class="sticky-head" bind:offsetHeight={headHeight}>
       <header class="between">
         <span class="eyebrow">Card <code>{shortId(ui.selected)}</code></span>
-        <button class="btn small ghost" onclick={() => selectCard('')} aria-label="Close inspector">Close</button>
+        <span class="cluster">
+          {#if onwide}<button class="btn small ghost" aria-pressed={wide} onclick={onwide} aria-label={wide ? 'Standard inspector width' : 'Widen inspector'} title={wide ? 'Standard width' : 'Widen inspector'}>{wide ? 'Standard' : 'Wide'}</button>{/if}
+          <button class="btn small ghost" onclick={() => selectCard('')} aria-label="Close inspector">Close</button>
+        </span>
       </header>
       {#if card}
         <h2 id="insp-title" tabindex="-1" use:focusLinkedTitle>{card.title}</h2>
         <div class="cluster">
           <StatusMark status={card.status} /><StalledMark id={cardId} />{#if card.checking}<span class="badge plain wrap-any" data-checking>Checking: <code>{card.checking.command}</code></span>{/if}
           {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}
-          {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={cardBusy} onclick={() => cardAction(a)}>{quickLabel(a)}</button>{/each}
-          {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={workflow}>Workflow actions</button>{/if}
+          {#if !bestOfActive && card.status === 'ready' && !card.waiting_on_model && autoRunOffered(card.status)}<button class="btn primary" disabled={cardBusy} onclick={focusAutoRun}>Run automatically</button>{/if}
+          {#if card.status === 'running' && ui.tab !== 'attempts'}<button class="btn primary" onclick={openLiveRun}>Open live run</button>{/if}
+          {#if card.status === 'review'}<button class="btn primary" onclick={openReview}>Review changes</button>{/if}
+          {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0] && card.status !== 'ready' && !(card.status === 'running' && ui.tab !== 'attempts')} disabled={cardBusy} onclick={() => cardAction(a)}>{quickLabel(a)}</button>{/each}
+          {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn" class:primary={card.status !== 'draft' && card.status !== 'review'} onclick={workflow}>Workflow actions</button>{/if}
           {#if !bestOfActive && card.allowed_moves?.includes('canceled')}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={cardBusy} onconfirm={() => cardAction('cancel')} />{/if}
         </div>
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
@@ -180,6 +205,9 @@
           <p class="note warn" role="status" data-model-wait>{redactText(phaseLabel(card.waiting_on_model.phase, card.waiting_on_model.model))} is waiting for provider capacity. The run continues when a slot is available.</p>
         {/if}
         {#if card.status === 'running'}{#key card.id}<CardResourceWait {card} />{/key}{/if}
+        {#if (card.status === 'running' || launching === card.id) && ui.tab !== 'attempts'}
+          <div class="note info between" role="status" data-live-run-banner><span>A run is in progress. Live output and any pending tool approvals appear in Execution &gt; Attempts.</span><button class="btn small" onclick={openLiveRun}>Open live run</button></div>
+        {/if}
         {#if card.publish && ui.tab !== 'publish'}<button class="btn small" onclick={() => (ui.tab = 'publish')}>{publicationLabel(card.publish)}</button>{/if}
         <CardInteractions {card} />
         {#if card.auto_dispatch_hold && card.status === 'ready'}<p class="note info" role="status" data-dispatch-hold>On hold: start it with Run. Automatic dispatch skips this card until you do.</p>{/if}
@@ -280,6 +308,8 @@
               </figure>
             {/each}
           {/if}
+        {:else if ui.tab === 'review'}
+          {#key card.id}<CardReviewTab {card} events={d.events} />{/key}
         {:else if ui.tab === 'checks'}
           {#if !checks}<p class="hint err">Checks unavailable. This is not the same as not run.</p>
           {:else if !checks.length}
@@ -333,7 +363,7 @@
       {#if card.plan && !planFirst}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
       {#if !card.recipe && !card.phone_workspace_notice}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}
       {#if !bestOfActive && !card.waiting_on_model && (autoRunOffered(card.status) || autoRanOn === card.id)}
-        {#key [card.project_id, card.id, ui.auth.principal?.id].join(':')}<CardAutoRun {card} onrunning={markAutoRun} />{/key}
+        <div data-card-autorun>{#key [card.project_id, card.id, ui.auth.principal?.id].join(':')}<CardAutoRun {card} onrunning={markAutoRun} />{/key}</div>
       {:else if !bestOfActive && card.status === 'running'}<p class="hint xs" data-autorun-hidden>A run is in progress, so an automatic run is not offered.</p>{/if}
     {/if}
   {/if}

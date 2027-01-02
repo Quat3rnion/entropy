@@ -8,7 +8,7 @@
   // backdrop-filter, which makes it a stacking context and the containing block of fixed
   // descendants, so a list left inside it was painted under the job strip and mispositioned.
   function portal(node) {
-    (node.closest('dialog:is([data-variant="best-of"], [data-variant="agent-editor"])') ?? document.body).appendChild(node);
+    (node.closest('dialog') ?? document.body).appendChild(node);
     return {destroy() { node.remove(); }};
   }
   let {
@@ -107,6 +107,10 @@
       e.preventDefault(); if (!open) { show(); return; }
       active = Math.max(0, Math.min(matches.length - 1, active + (e.key === 'ArrowDown' ? 1 : -1)));
       document.getElementById(`${uid}-o${active}`)?.scrollIntoView({block: 'nearest'});
+    } else if (open && (e.key === 'Home' || e.key === 'End')) {
+      e.preventDefault();
+      active = e.key === 'Home' ? 0 : Math.max(0, matches.length - 1);
+      document.getElementById(`${uid}-o${active}`)?.scrollIntoView({block: 'nearest'});
     } else if (e.key === 'Enter') {
       if (open) { e.preventDefault(); const o = matches[active]; if (o) pick(o); }
     } else if (e.key === 'Escape') {
@@ -132,7 +136,7 @@
   {/if}
   <div class="combo-box">
     <input bind:this={input} id={inputId ?? uid} type={filter === undefined ? 'text' : 'search'} role="combobox" autocomplete="off" spellcheck="false" aria-autocomplete="list" aria-haspopup="listbox"
-      aria-expanded={open} aria-controls="{uid}-l" aria-activedescendant={open && matches[active] ? `${uid}-o${active}` : undefined}
+      aria-expanded={open} aria-controls={open ? `${uid}-l` : undefined} aria-activedescendant={open && matches[active] ? `${uid}-o${active}` : undefined}
       aria-describedby={reason || hint ? `${uid}-h` : undefined}
       disabled={disabled || (filter === undefined && (loading || options.length === 0))} placeholder={open ? (selectedLabel || placeholder) : placeholder} title={selectedLabel || undefined}
       value={filter ?? (open ? q : selectedLabel)} oninput={e => { q = e.currentTarget.value; if (filter !== undefined) filter = q; if (options.length) typed(); }} onfocus={show} onclick={() => { if (!open) show(); }} onkeydown={key}>
@@ -149,7 +153,7 @@
         </li>
       {:else}<li class="none" role="option" aria-selected="false" aria-disabled="true">No loaded option matches "{filter ?? q}". {options.length} loaded.</li>{/each}
     </ul>
-    <p class="sr" role="status">{matches.length} of {options.length} options</p>
   {/if}
+  <p class="sr" role="status">{open && options.length ? `${matches.length} of ${options.length} options` : ''}</p>
   {#if reason || hint}<p id="{uid}-h" class="hint" class:bad-t={!!error}>{reason || hint}</p>{/if}
 </div>

@@ -45,7 +45,7 @@ test('runtime list names every process-start setting once and marks secrets', ()
 const css = fs.readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
 const decls = sel => [...css.matchAll(new RegExp('(^|\\n|\\}|\\{)\\s*' + sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{([^}]*)\\}', 'g'))].map(m => m[2]);
 test('control heights come from tokens at both breakpoints, never from a raw number', () => {
-  for (const t of ['--ctl:', '--ctl-sm:', '--ctl-bar:', '--ctl-dense:']) assert.ok(css.includes(t), t); assert.match(css, /@media \(max-width: 760px\) \{ :root \{ --ctl: 40px; --ctl-sm: 34px; --ctl-bar: 40px; --ctl-dense: 40px; \} \}/);
+  for (const t of ['--ctl:', '--ctl-sm:', '--ctl-bar:', '--ctl-dense:']) assert.ok(css.includes(t), t); assert.match(css, /@media \(max-width: 760px\) \{ :root \{ --ctl: var\(--ctl-touch\); --ctl-sm: 40px; --ctl-bar: var\(--ctl-touch\); --ctl-dense: var\(--ctl-touch\); \} \}/);
   for (const sel of ['.btn', '.btn.small', '.picker select', '.topbar .combo-box input', '.c-head .combo-box input', '.c-modelbar .combo-box input', '.cc-nav button']) { const d = decls(sel).join(' '); assert.match(d, /min-height: var\(--ctl/, sel + ': ' + d.slice(0, 80)); assert.doesNotMatch(d, /min-height: \d+px/, sel); }
   assert.doesNotMatch(decls('.seg > button').join(' '), /min-height: \d+px/); assert.equal((css.match(/\.btn \{ min-height: 40px/g) ?? []).length, 0, 'a mobile height override is back');
 });

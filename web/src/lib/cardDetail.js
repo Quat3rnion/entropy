@@ -12,7 +12,7 @@ export const LAZY = ['checks', 'events', 'workspace', 'budget', 'patch', 'childr
 const NEEDS = {
   // Overview also reads the small checks list, so Workflow (Specify from a triage result) opens without a wait.
   overview: ['events', 'children', 'checks'], links: [], attempts: [], workflow: ['events', 'checks'],
-  workspace: ['workspace', 'budget'], files: [], patch: ['patch'], checks: ['checks', 'events'],
+  workspace: ['workspace', 'budget'], files: [], patch: ['patch'], review: ['events', 'checks'], checks: ['checks', 'events'],
   publish: ['checks', 'events'], activity: ['events'], conversations: [], knowledge: []
 };
 // An unknown tab reads everything, so a new tab cannot show a section as unavailable because nobody read it.

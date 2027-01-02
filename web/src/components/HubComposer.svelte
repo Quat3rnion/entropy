@@ -25,6 +25,10 @@
     tick().then(() => { area.focus(); area.setSelectionRange(pos + text.length, pos + text.length); });
   }
   function key(e) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !choices.length) {
+      if (!stale && !busy && body.trim()) { e.preventDefault(); send(e); }
+      return;
+    }
     if (e.isComposing || !choices.length) return;
     if (e.key === 'Escape') cursor = null;
     else if (e.key === 'Enter') insert(choices[active] ?? choices[0]);
@@ -96,7 +100,7 @@
       {/each}
     </div>
   {/if}
-  {#if !direct}<p class="hint" role="status">{mentions.length ? `Wakes ${mentions.join(', ')}.` : 'No agents will wake.'}</p>{/if}
+  {#if !direct}<p class="hint">{mentions.length ? `Wakes ${mentions.join(', ')}.` : 'No agents will wake.'}</p>{/if}
   <details>
     <summary>Link work{card || session ? ' · linked' : ''}</summary>
     <div class="stack tight">

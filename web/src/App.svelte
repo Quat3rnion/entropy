@@ -52,6 +52,7 @@
   $effect(() => { if (gate === 'app') return untrack(() => startPolling()); });
   $effect(() => { if (gate === 'app') startUpdateCheck(); });
   const update = $derived(panelUpdate());
+  let updateDismissed = $state('');
   // The inspector shows a card of the open project only. Without a project it does not open (SH-2).
   let planLink = $state.raw(null);
   const planDrawer = $derived(ui.view === 'plans' && planLink?.project === ui.project && !!ui.selected);
@@ -76,13 +77,15 @@
   const railSheet = $derived(narrow && ui.rail);
   const cardSheet = $derived(narrow && drawerOpen && !ui.rail);
   let drawerEl = $state(), sheetOpener = null;
-  let viewport = $state(window.innerWidth), inspectorWidth = $state(440);
+  let viewport = $state(window.innerWidth), inspectorWide = $state(false);
   const minWidth = 380;
-  const maxWidth = $derived(Math.floor(viewport * 0.55));
-  const width = $derived(Math.min(maxWidth, inspectorWidth));
+  const maxWidth = $derived(Math.max(minWidth, Math.floor(viewport * (inspectorWide ? 0.68 : 0.55))));
+  const width = $derived(inspectorWide ? maxWidth : Math.min(maxWidth, Math.max(minWidth, ui.inspectorWidth || 500)));
   function resizeInspector(value) {
-    inspectorWidth = Math.max(minWidth, Math.min(value, maxWidth));
+    inspectorWide = false;
+    ui.inspectorWidth = Math.max(minWidth, Math.min(value, maxWidth));
   }
+  function toggleInspectorWide() { inspectorWide = !inspectorWide; }
   function sizeKey(e) {
     const sizes = {ArrowLeft: width + 24, ArrowRight: width - 24, Home: minWidth, End: maxWidth};
     if (Object.hasOwn(sizes, e.key)) { e.preventDefault(); resizeInspector(sizes[e.key]); }
@@ -130,8 +133,9 @@
       if (drawerOpen && !typing(e.target)) selectCard('');
       return;
     }
-    if (e.key === '/' && !typing(e.target) && !e.ctrlKey && !e.metaKey) {
-      const s = document.getElementById('search'); if (s) { e.preventDefault(); s.focus(); }
+    if (e.key === '/' && !typing(e.target) && !e.ctrlKey && !e.metaKey && !e.altKey && !ui.palette && !otherModal()) {
+      const s = document.getElementById('search') ?? document.querySelector('[data-page-search], main input[type="search"]');
+      if (s && s.offsetParent !== null) { e.preventDefault(); s.focus(); }
     }
   }
 </script>
@@ -146,7 +150,7 @@
 {/snippet}
 <!-- The card sheet covers the page and makes it inert, so the sheet shows the result of an action itself. -->
 {#snippet sheetOutcome()}
-  <div class="live" aria-live="polite" role="status" onpointerenter={() => (hold = true)} onpointerleave={() => (hold = false)} onfocusin={() => (hold = true)} onfocusout={() => (hold = false)}>{@render progress()}</div>
+  <div class="live" role="status" onpointerenter={() => (hold = true)} onpointerleave={() => (hold = false)} onfocusin={() => (hold = true)} onfocusout={() => (hold = false)}>{@render progress()}</div>
   {@render failed()}
 {/snippet}
 
@@ -165,7 +169,6 @@
 <div class="chrome" bind:this={chromeEl} inert={railSheet || cardSheet}>
   <Header />
   <JobStrip quiet={ui.view === 'chat' && !!ui.project && phone.narrow && (ui.zen || phone.low)} />
-  <Fireworks />
 </div>
 <WindowControls base />
 
@@ -174,15 +177,15 @@
   {#if ui.rail}<!-- svelte-ignore a11y_click_events_have_key_events -->
     <div class="scrim rail-scrim" role="presentation" onclick={() => (ui.rail = false)}></div>{/if}
   <main id="main" class="main" tabindex="-1" inert={railSheet || cardSheet}>
-    <div class="live toast" class:in-flow={ui.view === 'chat' || drawerOpen || !!ui.failure} aria-live="polite" role="status" onpointerenter={() => (hold = true)} onpointerleave={() => (hold = false)} onfocusin={() => (hold = true)} onfocusout={() => (hold = false)}>
+    <div class="live toast" class:in-flow={ui.view === 'chat' || drawerOpen || !!ui.failure} role="status" aria-live="polite" onpointerenter={() => (hold = true)} onpointerleave={() => (hold = false)} onfocusin={() => (hold = true)} onfocusout={() => (hold = false)}>
       {#if !cardSheet}{@render progress()}{/if}
     </div>
     <div class="stack" id="view-panel">
       {#if ui.view !== 'settings'}<h1 class="sr" id="page-title">{comparing ? 'Experiment comparison' : viewName}{ui.project ? `: ${projectLabel(ui.project)}` : ''}</h1>{/if}
       {#if !cardSheet}{@render failed()}{/if}
-      {#if update.newer && !(ui.view === 'settings' && ui.cc === 'updates')}
+      {#if update.newer && updateDismissed !== update.release.version && !(ui.view === 'settings' && ui.cc === 'updates')}
         <div class="note info between"><span><b>Panel update available:</b> {update.release.version}{update.release.prerelease ? ' (pre-release)' : ''}</span>
-          <button class="btn small" onclick={showUpdates}>View update</button></div>
+          <span class="cluster"><button class="btn small" onclick={showUpdates}>View update</button><button class="btn ghost small" onclick={() => (updateDismissed = update.release.version)}>Dismiss</button></span></div>
       {/if}
       {#if comparing}
         <div class="between">
@@ -207,7 +210,7 @@
   </main>
   {#if drawerOpen}
     <aside id="inspector" class="drawer" aria-label="Card inspector" bind:this={drawerEl} inert={railSheet} tabindex="-1">
-      {#if viewport > 1180}
+      {#if viewport > 900}
         <span class="sr" id="splitter-help">Use Left or Right to resize. Home sets the minimum width and End sets the maximum.</span>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
         <div class="inspector-splitter" role="separator" aria-orientation="vertical" aria-label="Inspector width"
@@ -215,11 +218,12 @@
           tabindex="0" onkeydown={sizeKey} onpointerdown={e => e.currentTarget.setPointerCapture(e.pointerId)}
           onpointermove={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) resizeInspector(Math.round(drawerEl.getBoundingClientRect().right - e.clientX)); }}></div>
       {/if}
-      <LazyView load={loadInspector} label="Card inspector" outcome={cardSheet ? sheetOutcome : null} />
+      <LazyView load={loadInspector} label="Card inspector" outcome={cardSheet ? sheetOutcome : null} wide={inspectorWide} onwide={!narrow ? toggleInspectorWide : null} />
     </aside>
   {/if}
 </div>
 <HealthFooter bind:el={footEl} />
+<Fireworks />
 <Palette />
 {#if lightbox.open}<Lightbox />{/if}
 <FiremanEgg />

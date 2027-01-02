@@ -46,7 +46,7 @@
     <form class="c-route-form" onsubmit={e => { e.preventDefault(); save(); }}>
       <div class="c-route-pick"><Combo label="Model of the chat route {eff.key}" hideLabel bind:value={pick} options={opts} loading={routes === null || providers === null}
         empty="No providers configured: there is no model to route chat to." placeholder={eff.route ? 'Search models' : 'No chat route: choose a model'} fallback={eff.route ? targetChoice(eff.route.primary, providers) : ''} /></div>
-      <button type="submit" class="btn small primary" disabled={ui.busy || !dirty || !!conflict} data-chat-route-save>{eff.route ? 'Switch model' : 'Create route'}</button>
+      <button type="submit" class="btn small primary" disabled={ui.busy || !dirty || !!conflict} data-chat-route-save>{eff.route ? (eff.key === ui.project ? 'Save project route' : 'Save global route') : 'Create route'}</button>
     </form>
     <p class="hint xs c-route-state" data-chat-route-state>{#if eff.route}Current: <b data-chat-route-current>{targetText(eff.route.primary, providers)}</b> on route <code>{eff.key}</code>.
       {#if eff.route.fallbacks?.length}Fallbacks (read-only here): <span data-chat-route-fallbacks>{eff.route.fallbacks.map(f => targetText(f, providers)).join(', ')}</span>.{:else}No fallbacks.{/if}{:else}No chat route: the controller uses its built-in choice.{/if}</p>

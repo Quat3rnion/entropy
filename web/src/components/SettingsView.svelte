@@ -272,7 +272,11 @@
       <LspPanel />
 
     {:else if section === 'plugins'}
-      <PluginsView packageFirst={true} />
+      <section class="panel" aria-labelledby="plg-redir">
+        <header><h2 id="plg-redir">Plugins</h2></header>
+        <div class="body"><p class="hint">Plugins moved to the top-level <b>Intelligence &gt; Plugins</b> view to avoid duplicate screens.</p>
+          <div><button class="btn primary small" onclick={() => (ui.view = 'plugins')}>Open Plugins</button></div></div>
+      </section>
 
     {:else if section === 'receipts'}
       <section class="panel" aria-labelledby="r-h">
@@ -382,28 +386,13 @@
       <SessionNaming />
 
     {:else if section === 'usage'}
-      <section class="panel" aria-labelledby="u-h">
-        <header><h2 id="u-h">Usage, all sessions</h2><span class="cluster"><button class="btn small" onclick={() => { ui.view = 'stats'; setTimeout(() => document.getElementById('stats-prices')?.scrollIntoView({block: 'start'}), 400); }} data-open-stats>Open Stats and Prices</button><a class="btn small" href={apiUrl('/usage/export')} target="_blank" rel="noopener">Open raw usage export (JSON)</a></span></header>
-        <div class="body">
-          {#if ui.usageError}<p class="note bad" role="alert">{ui.usageError}</p>{:else if !ui.usage}<p class="hint">Loading usage...</p>
-          {:else}
-            <div class="usage-cue"><UsageRing share={stats.cacheShare} /><p class="muted small">Cache read share.<InfoNote topic="the usage ring">The ring shows the cache read share of input-side tokens: cache read / (input + cache read + cache write). The API reports no context window size, so there is no "context used" gauge.</InfoNote></p></div>
-            <UsageTiles summary={ui.usage} label="Usage of all sessions" />
-            <dl class="kv">
-              <dt>Records</dt><dd>{num(ui.usage.records)}</dd>
-              <dt>Cache read share</dt><dd>{pct(stats.cacheShare)}</dd>
-            </dl>
-            {#if !ui.usage.records}<p class="note info">No usage has been recorded. Zero means nothing recorded.</p>{/if}
-          {/if}
-        </div>
-      </section>
-      <section class="panel" aria-labelledby="us2-h">
-        <header><h2 id="us2-h">Usage of one session</h2></header>
-        <div class="body">
-          <Combo label="Session" bind:value={usageSession} options={sessionOptions(allSessions)} clearable loading={allSessions === null && !allSessionsErr} error={allSessionsErr}
-            empty="The controller has no sessions recorded." placeholder="Search sessions by goal, agent or status" hint="Choose a session to see its own usage. Leave it empty for the all-sessions figures above." />
-          {#if usageSession}<UsageTiles summary={scoped} error={scopedErr} label="Usage of the selected session" />{/if}
-        </div>
+      <section class="panel" aria-labelledby="u-redir">
+        <header><h2 id="u-redir">Usage and statistics</h2></header>
+        <div class="body"><p class="hint">Usage, token breakdown, prices, and raw JSON export live in <b>Ops &gt; Stats</b>.</p>
+          <div class="cluster">
+            <button class="btn primary small" onclick={() => (ui.view = 'stats')} data-open-stats>Open Stats</button>
+            <a class="btn small" href={apiUrl('/usage/export')} target="_blank" rel="noopener">Open raw usage export (JSON)</a>
+          </div></div>
       </section>
 
     {:else}

@@ -70,12 +70,10 @@ function fakeNotes(t, seed = [], {failRead = '', status = 200} = {}) {
 const cardsOf = t => t.data.cards.filter(c => c.status !== 'archived');
 
 module.exports = suite('settings', [
-  {name: 'subscription usage estimate does not replace the reported cost in Settings', viewports: ['desktop', 'mobile'], noWaitRows: true, fn: async t => {
+  {name: 'subscription usage estimate does not replace the reported cost in Stats', viewports: ['desktop', 'mobile'], noWaitRows: true, fn: async t => {
     fake(t.page).route(['GET /api/usage'], r => json(r, {records: 1, input_tokens: 100, output_tokens: 60,
       cache_read_tokens: 0, cache_write_tokens: 0, latency_ms: 900, cost: null, api_equivalent_cost: 0.0024}));
-    await t.open({view: 'settings'});
-    const usageButton = nav(t).getByRole('button', {name: 'Usage', exact: true});
-    await usageButton.press('Enter');
+    await t.open({view: 'stats'});
     const cost = t.page.getByRole('group', {name: 'Usage of all sessions'}).locator('[data-tile="cost"]');
     await cost.scrollIntoViewIfNeeded();
     assert.match(await cost.innerText(), /not reported/);
@@ -86,7 +84,7 @@ module.exports = suite('settings', [
   {name: 'control center: Connect a phone, Access, Notifications, Messaging, Runtime and Plugins are in Controller, Schedules and Profiles are in Project; every group keeps its label', viewports: ['desktop', 'tablet', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeNotes(t, [NT(1), NT(2, {read: true})]); await t.open({view: 'settings'});
     const groups = await nav(t).locator('.group').evaluateAll(es => es.map(e => ({label: e.querySelector('.eyebrow').textContent.trim(), badge: e.querySelector('[data-scope-badge]')?.textContent.trim(), items: [...e.querySelectorAll('button')].map(b => b.textContent.replace(/\d+$/, '').trim()), visible: getComputedStyle(e.querySelector('.eyebrow')).display !== 'none'})));
-    assert.deepEqual(groups.map(g => g.label), ['Controller', 'Models and agents', 'Project', 'This browser']); assert.deepEqual(groups[0].items, ['Health', 'Updates', 'Security', 'Connect a phone', 'Access', 'Notifications', 'Messaging', 'Usage', 'Runtime', 'Resource guard', 'Language servers', 'Plugins']); assert.deepEqual(groups[1].items, ['Providers', 'Session naming', 'Agents', 'Tool permissions']); assert.deepEqual(groups[2].items, ['Project location', 'Project workflow', 'Forge activity', 'Environments', 'Spending limits', 'Profiles', 'Schedules']); assert.deepEqual(groups[3].items, ['Display', "This tab's action log"]); assert.deepEqual(groups.map(g => g.badge), ['Global', 'Global and project', 'Project', 'Browser only']); assert.ok(groups.every(g => g.visible), 'a group label is hidden');
+    assert.deepEqual(groups.map(g => g.label), ['Controller', 'Models and agents', 'Project', 'This browser']); assert.deepEqual(groups[0].items, ['Health', 'Updates', 'Security', 'Connect a phone', 'Access', 'Notifications', 'Messaging', 'Runtime', 'Resource guard', 'Language servers']); assert.deepEqual(groups[1].items, ['Providers', 'Session naming', 'Agents', 'Tool permissions']); assert.deepEqual(groups[2].items, ['Project location', 'Project workflow', 'Forge activity', 'Environments', 'Spending limits', 'Profiles', 'Schedules']); assert.deepEqual(groups[3].items, ['Display', "This tab's action log"]); assert.deepEqual(groups.map(g => g.badge), ['Global', 'Global and project', 'Project', 'Browser only']); assert.ok(groups.every(g => g.visible), 'a group label is hidden');
     await t.page.waitForFunction(() => document.querySelector('.cc-nav [data-unread]')); assert.equal(await nav(t).locator('[data-unread]').innerText(), '1'); await t.shot(`st-nav-${t.vpName}.png`); await noOverflow(t);
   }},
   // ================= authentication =================

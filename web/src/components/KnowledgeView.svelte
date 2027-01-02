@@ -354,8 +354,7 @@
               </dl>
 
               {#if progress.total}
-                <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax={progress.total} aria-valuenow={progress.done} aria-label="Plan checklist progress">
-                  <span style="width:{(progress.done / progress.total) * 100}%"></span></div>
+                <progress class="progress" max={progress.total} value={progress.done} aria-label="Plan checklist progress">{progress.done} of {progress.total}</progress>
                 <p class="muted">{progress.done} of {progress.total} steps done (from the "## Steps" checklist)</p>
               {:else}<p class="hint">No checklist progress: add a "## Steps" heading with "- [ ]" items.</p>{/if}
 

@@ -85,7 +85,7 @@
       <p>Workstations appear here when agents use them in a session or card run.</p>
     </div>
   {:else}
-    <div class="console panel" class:drilling aria-busy={loading}>
+    <div class="ws-console panel" class:drilling aria-busy={loading}>
       <section class="inventory" aria-label="Workstation inventory" bind:this={inventory}>
         <div class="filters stack tight">
           <div class="between">
@@ -135,7 +135,7 @@
   [aria-disabled="true"] { cursor: progress; color: var(--text-2); }
   .context { flex: 1 1 auto; justify-content: end; }
   .context span { flex: 1; justify-content: end; color: var(--text-2); }
-  .console { display: grid; grid-template-columns: clamp(16rem, 28%, 22rem) minmax(0, 1fr); }
+  .ws-console { display: grid; grid-template-columns: clamp(16rem, 28%, 22rem) minmax(0, 1fr); }
   .inventory { border-right: 1px solid var(--line); min-width: 0; }
   .filters { padding: var(--pad-card); }
   .filters select { width: auto; font-size: var(--fs-sm); }
@@ -156,10 +156,10 @@
   .detail { min-width: 0; padding: var(--pad-panel); }
   .back { display: none; }
   @container (max-width: 45rem) {
-    .console { grid-template-columns: minmax(0, 1fr); }
+    .ws-console { grid-template-columns: minmax(0, 1fr); }
     .inventory { border: none; }
     ul { max-height: none; }
-    .drilling .inventory, .console:not(.drilling) .detail { display: none; }
+    .drilling .inventory, .ws-console:not(.drilling) .detail { display: none; }
     .back { display: inline-flex; margin-bottom: var(--gap-block); }
     .context span { justify-content: start; }
     .detail { padding: var(--pad-card); }

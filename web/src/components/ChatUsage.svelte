@@ -23,6 +23,6 @@
         <div><dt>{item.label}</dt><dd>{item.value} {item.unit}</dd></div>
       {/each}</dl>
     {/if}
-    <button type="button" class="link small" onclick={() => { ui.view = 'settings'; ui.cc = 'usage'; }} aria-label="Open the detailed usage breakdown in Control Center">Open usage in Control Center</button>
+    <button type="button" class="link small" onclick={() => { ui.view = 'stats'; }} aria-label="Open the detailed usage breakdown in Stats">Open usage in Stats</button>
   </div>
 </div>
