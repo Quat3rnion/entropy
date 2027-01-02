@@ -380,7 +380,7 @@ pub(super) fn command_output(
         let mut reason = None;
         let mut timed_out = false;
         let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        let drain_stop = (unconfined && group.is_none()).then(|| Arc::new(AtomicBool::new(false)));
+        let drain_stop = (unconfined && permit.is_none()).then(|| Arc::new(AtomicBool::new(false)));
         let _stop_guard = StopOnDrop(drain_stop.clone());
         fn spawn_reader<R: std::io::Read + std::os::fd::AsRawFd + Send + 'static>(
             mut stream: R,
