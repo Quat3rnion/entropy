@@ -248,7 +248,6 @@ fn planning_tool(name: &str) -> bool {
                 | "recipes_list"
                 | "providers_list"
                 | "provider_test"
-                | "card_transcript_read"
                 | "memory_search"
         )
 }
@@ -401,6 +400,18 @@ pub(crate) fn visible_tools(
     Ok(visible)
 }
 
+pub(crate) fn egress_for(offline: bool, local_only: bool) -> ToolEgress {
+    ToolEgress {
+        policy: if offline {
+            NetworkPolicy::Offline
+        } else if local_only {
+            NetworkPolicy::LocalOnly
+        } else {
+            NetworkPolicy::Online
+        },
+    }
+}
+
 pub(crate) fn plugin_http_allowed(
     run: &RunContext<'_>,
     board: Option<&Board>,
@@ -423,6 +434,11 @@ pub(crate) fn plugin_http_allowed(
 }
 
 fn preflight(run: &RunContext<'_>, tool: &str, args: &Value) -> Result<(), Denial> {
+    if CHAT_ONLY_TOOLS.contains(&tool) && run.kind() != RunKind::Chat {
+        return Err(Denial::Early(format!(
+            "tool {tool} is only available in chat runs"
+        )));
+    }
     if crate::working_context::is_tool(tool) && !run.self_managed_context() {
         return Err(Denial::Early(format!(
             "tool {tool} is unavailable in this context mode"
@@ -1229,6 +1245,11 @@ pub(crate) fn registry_gate(
     if crate::working_context::is_tool(name) {
         return Err(ToolError::EgressDenied(format!(
             "{name} needs an active model loop"
+        )));
+    }
+    if CHAT_ONLY_TOOLS.contains(&name) && run.is_none_or(|run| run.kind != RunKind::Chat) {
+        return Err(ToolError::EgressDenied(format!(
+            "{name} is only available in chat runs"
         )));
     }
     if !crate::profiles::memory_tool_available(ctx.services.profile.as_deref(), name) {
@@ -2095,5 +2116,62 @@ mod tests {
             decide(&child, &ctx, call, &dispatch(&egress, Some(&preview)), None),
             Decision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn chat_only_tools_are_denied_at_dispatch_in_card_and_subagent_runs() {
+        let (ctx, store) = setup();
+        store
+            .set("worker", &PermissionSet::new(ToolPermission::Allow))
+            .unwrap();
+        store
+            .set("child", &PermissionSet::new(ToolPermission::Allow))
+            .unwrap();
+        let egress = ToolEgress {
+            policy: NetworkPolicy::Online,
+        };
+        let dispatch = Dispatch::Agent {
+            editor: None,
+            plugins: None,
+            notice: None,
+            egress: &egress,
+            cancellation: None,
+            agent_proposal: None,
+        };
+        let card = RunContext::card(
+            RunIdentity {
+                platform: PlatformCapabilities::linux_for_test(),
+                ..RunIdentity::of(&ctx, "worker", Some("card-session"))
+            },
+            Some(&store),
+            false,
+            &[],
+            &[],
+        );
+        let child = card.child("child", "child-session", "card-session", &[], &store);
+        assert!(card.kind() == RunKind::Card);
+        assert!(child.kind() == RunKind::Child);
+        assert_eq!(egress_for(true, false).policy, NetworkPolicy::Offline);
+        assert_eq!(egress_for(true, true).policy, NetworkPolicy::Offline);
+        assert_eq!(egress_for(false, true).policy, NetworkPolicy::LocalOnly);
+        assert_eq!(egress_for(false, false).policy, NetworkPolicy::Online);
+        for run in [&card, &child] {
+            for tool in ["settings_show", "provider_test"] {
+                let args = json!({});
+                let call = Call {
+                    id: "call",
+                    tool,
+                    args: &args,
+                };
+                assert!(
+                    matches!(decide(run, &ctx, call, &dispatch, None), Decision::Deny(_)),
+                    "{tool} must be denied in non-chat run"
+                );
+            }
+        }
+        assert_eq!(
+            check_plan(true, "card_transcript_read", &json!({"card_id": "c1"})),
+            Err("plan mode: read only (card_transcript_read)".into())
+        );
     }
 }

@@ -276,6 +276,7 @@ pub struct InteractionContext<'a> {
 }
 
 pub(crate) struct ToolRun<'a> {
+    pub kind: crate::run_context::RunKind,
     pub interaction: InteractionContext<'a>,
     pub worker_run_id: Option<&'a str>,
     pub resource_call: Option<(&'a str, &'a str)>,
@@ -590,6 +591,10 @@ impl Builtin {
                 .map(Self::BoardWrite),
         );
         tools
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::all().into_iter().find(|tool| tool.name() == name)
     }
 
     pub fn needs_network(self) -> bool {
@@ -2604,6 +2609,10 @@ fn byte_page(
         log_handle: None,
         revision: None,
     })
+}
+
+pub(crate) fn builtin_needs_network(name: &str) -> bool {
+    Builtin::from_name(name).is_some_and(Builtin::needs_network)
 }
 
 #[derive(Debug, Clone)]

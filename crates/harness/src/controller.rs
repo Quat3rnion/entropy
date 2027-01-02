@@ -41,7 +41,7 @@ use crate::sessions::SessionRegistry;
 use crate::tool_call_policy::{self, Call, Dispatch};
 use crate::tool_permissions::PermissionStore;
 use crate::tools::Authorization;
-use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolServices};
+use crate::tools::{ToolContext, ToolRegistry, ToolServices};
 use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
 use crate::usage::{UsageKind, UsageLedger};

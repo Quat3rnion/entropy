@@ -1185,9 +1185,8 @@ impl Controller {
                             }),
                         )),
                     };
-                    let egress = ToolEgress {
-                        policy: crate::tools::NetworkPolicy::Online,
-                    };
+                    let egress =
+                        tool_call_policy::egress_for(settings.offline, settings.local_only);
                     let registry =
                         ToolRegistry::for_platform(self.platform).without_grep_artifacts();
                     let call_id = uuid::Uuid::new_v4().to_string();
@@ -1199,7 +1198,12 @@ impl Controller {
                             arguments: display.clone(),
                         });
                     }
-                    let cancelled = || session_id.is_some_and(|id| self.sessions.is_stopped(id));
+                    let cancellation = session_id
+                        .map(|id| crate::subagents::Cancellation::new(&self.sessions, id));
+                    let cancelled = || {
+                        session_id.is_some_and(|id| self.sessions.is_stopped(id))
+                            || cancellation.as_ref().is_some_and(|token| token.steering())
+                    };
                     let wait = self
                         .interaction_wait
                         .unwrap_or(std::time::Duration::from_secs(45));
@@ -1236,8 +1240,6 @@ impl Controller {
                         Authorization::Allow(allow) => allow.bound.as_ref().unwrap_or(arguments),
                         _ => arguments,
                     };
-                    let cancellation = session_id
-                        .map(|id| crate::subagents::Cancellation::new(&self.sessions, id));
                     let usage_session = attachment_scope(project_id, session_id);
                     let spending = crate::spending::RunSpend {
                         controller: self,
@@ -1254,6 +1256,7 @@ impl Controller {
                         },
                     };
                     let run = crate::tools::ToolRun {
+                        kind: context.kind(),
                         worker_run_id: None,
                         resource_call: None,
                         resource_progress: None,

@@ -15,7 +15,7 @@ use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::subagents::{SubagentRun, Tasks};
 use crate::tool_call_policy::{self, Call, Decision, Denial, Dispatch};
 use crate::tool_permissions::PermissionStore;
-use crate::tools::{authorize, Authorization, ToolContext, ToolEgress, ToolRegistry, ToolResult};
+use crate::tools::{authorize, Authorization, ToolContext, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord, UsageSample};
 mod completion;
@@ -221,15 +221,7 @@ impl AgentLoop {
             }
             selected_provider = Some(provider);
         }
-        let egress = ToolEgress {
-            policy: if policy.offline {
-                crate::tools::NetworkPolicy::Offline
-            } else if policy.local_only {
-                crate::tools::NetworkPolicy::LocalOnly
-            } else {
-                crate::tools::NetworkPolicy::Online
-            },
-        };
+        let egress = tool_call_policy::egress_for(policy.offline, policy.local_only);
         let agent_name = context.agent().to_owned();
         let mut meter = context
             .profile()
@@ -378,6 +370,7 @@ impl AgentLoop {
         let tool_run = wiring
             .interactions
             .map(|interaction| crate::tools::ToolRun {
+                kind: context.kind(),
                 interaction,
                 worker_run_id: wiring.run_id,
                 resource_call: None,

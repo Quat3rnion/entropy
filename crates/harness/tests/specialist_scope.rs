@@ -265,3 +265,59 @@ fn empty_optional_tool_arguments_count_as_absent() {
         "{read}"
     );
 }
+
+#[test]
+fn specialist_profile_blocks_all_network_builtins() {
+    use harness::profiles::{Profile, ProfileConfig};
+    use harness::tools::ToolError;
+
+    let repo = DisposableRepo::new("specialist-network-builtins");
+    let specialist = Arc::new(Profile {
+        id: "specialist".into(),
+        project_id: "proj".into(),
+        archived: false,
+        config: ProfileConfig {
+            permissions: PermissionSet::new(ToolPermission::Allow),
+            ..ProfileConfig::default()
+        },
+    });
+    let ctx = ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(Workspace::new(repo.root.clone())),
+        card_id: "card".into(),
+        owner: "worker".into(),
+        services: ToolServices {
+            project: Some("proj".into()),
+            profile: Some(specialist),
+            ..Default::default()
+        },
+        board: None,
+        journal: None,
+    };
+    let registry = ToolRegistry::builtins();
+    let egress = ToolEgress {
+        policy: NetworkPolicy::Online,
+    };
+    for tool in [
+        "web_search",
+        "provider_web_search",
+        "provider_image_generate",
+        "provider_image_edit",
+        "provider_test",
+        "docs_add",
+        "docs_refresh",
+        "forge_status",
+        "forge_wait",
+    ] {
+        let err = registry.call(tool, &json!({}), &ctx, &egress);
+        let expected = if tool == "provider_test" {
+            "only available in chat runs"
+        } else {
+            "denied by the active profile"
+        };
+        assert!(
+            matches!(err, Err(ToolError::EgressDenied(ref msg)) if msg.contains(expected)),
+            "expected {expected} for {tool}, got {err:?}"
+        );
+    }
+}

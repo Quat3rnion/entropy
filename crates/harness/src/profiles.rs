@@ -428,7 +428,8 @@ impl Profile {
                     | "secret_request"
                     | "root_request"
                     | "runbook"
-            ) && self.config.permissions.advertises(&self.project_id, name))
+            ) && !crate::tools::builtin_needs_network(name)
+                && self.config.permissions.advertises(&self.project_id, name))
     }
 
     pub(crate) fn restrict_sandbox(&self, settings: &mut crate::sandbox::ProjectSettings) {
@@ -1183,6 +1184,35 @@ mod recall_scope_tests {
         assert!(context.contains("deploy note global"), "{context}");
         for leak in ["foreign", "session", "agent", "linked secret"] {
             assert!(!context.contains(leak), "{leak}: {context}");
+        }
+    }
+
+    #[test]
+    fn specialist_profile_blocks_all_network_builtins() {
+        let specialist = Profile {
+            id: "specialist".into(),
+            project_id: "proj".into(),
+            archived: false,
+            config: ProfileConfig {
+                permissions: PermissionSet::new(ToolPermission::Allow),
+                ..ProfileConfig::default()
+            },
+        };
+        for tool in [
+            "web_search",
+            "provider_web_search",
+            "provider_image_generate",
+            "provider_image_edit",
+            "provider_test",
+            "docs_add",
+            "docs_refresh",
+            "forge_status",
+            "forge_wait",
+        ] {
+            assert!(
+                !specialist.tool_available(tool),
+                "specialist must block network builtin {tool}"
+            );
         }
     }
 }

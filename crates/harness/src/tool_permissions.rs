@@ -263,12 +263,34 @@ impl PermissionSet {
             && rule.permission == ToolPermission::Allow && rule.resource == *resource))
     }
 
-    /// A map reads the whole checkout. Do not bypass a path-scoped policy
-    /// for reading files by asking for signatures instead of contents.
-    pub(crate) fn repo_map_has_path_limits(&self, project: Option<&str>) -> bool {
+    /// Whole-checkout reads cannot be checked against path-scoped rules for
+    /// reading files or for the tool itself.
+    pub(crate) fn has_path_limits(&self, project: Option<&str>, tool: &str) -> bool {
         self.rules.iter().any(|rule| {
             matches!(rule, ToolRule::Ordered(rule) if rule.resource.path.is_some()
-                && (rule.matches_tool(project, "read") || rule.matches_tool(project, "repo_map")))
+                && (rule.matches_tool(project, "read") || rule.matches_tool(project, tool)))
+        })
+    }
+
+    fn dir_has_path_limits(&self, project: Option<&str>, tool: &str, dir: &str) -> bool {
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        self.rules.iter().any(|rule| {
+            let ToolRule::Ordered(rule) = rule else {
+                return false;
+            };
+            if !(rule.matches_tool(project, "read") || rule.matches_tool(project, tool)) {
+                return false;
+            }
+            let Some(pattern) = rule.resource.path.as_deref() else {
+                return false;
+            };
+            let probe = PermissionResource {
+                path: Some(prefix.clone()),
+                ..Default::default()
+            };
+            rule.resource.matches(&probe, rule.literal, None)
+                || pattern.starts_with(&prefix)
+                || pattern.starts_with('*')
         })
     }
 
@@ -470,7 +492,14 @@ impl ToolCheck {
         ctx: &crate::tools::ToolContext<'_>,
     ) -> Result<Self, String> {
         let project = ctx.services.project.as_deref();
-        if name == "repo_map" && set.repo_map_has_path_limits(project) {
+        let is_grep_artifact = name == "grep"
+            && args["glob"]
+                .as_str()
+                .is_some_and(|path| path.trim().starts_with(crate::grep::PREFIX));
+        if (matches!(name, "repo_map" | "glob" | "symbol_navigation")
+            || (name == "grep" && !is_grep_artifact))
+            && set.has_path_limits(project, name)
+        {
             return Ok(Self {
                 resources: vec![PermissionResource::default()],
                 denied: true,
@@ -568,6 +597,60 @@ impl ToolCheck {
                 }
             }
             resources
+        } else if name == "ast" {
+            match args.get("paths") {
+                None | Some(Value::Null) => {
+                    if set.has_path_limits(project, "ast") {
+                        return Ok(Self {
+                            resources: vec![PermissionResource::default()],
+                            denied: true,
+                            ask: vec![],
+                        });
+                    }
+                    vec![resource]
+                }
+                Some(value) => {
+                    let array = value
+                        .as_array()
+                        .ok_or("paths must be an array of strings")?;
+                    if array.is_empty() {
+                        return Err("paths cannot be empty".into());
+                    }
+                    let mut resources = Vec::with_capacity(array.len());
+                    for item in array {
+                        let raw = item.as_str().ok_or("paths entries must be strings")?;
+                        if raw == "." {
+                            if set.has_path_limits(project, "ast") {
+                                return Ok(Self {
+                                    resources: vec![PermissionResource::default()],
+                                    denied: true,
+                                    ask: vec![],
+                                });
+                            }
+                            resources.push(PermissionResource::default());
+                            continue;
+                        }
+                        let path = normalized_path(&ctx.root, raw)?;
+                        if ctx.root.join(&path).is_dir()
+                            && set.dir_has_path_limits(project, "ast", &path)
+                        {
+                            return Ok(Self {
+                                resources: vec![PermissionResource {
+                                    path: Some(path),
+                                    ..Default::default()
+                                }],
+                                denied: true,
+                                ask: vec![],
+                            });
+                        }
+                        resources.push(PermissionResource {
+                            path: Some(path),
+                            ..Default::default()
+                        });
+                    }
+                    resources
+                }
+            }
         } else {
             match name {
                 tool if requires_signed_in_operator(tool) => resource.agent = arg("name"),
@@ -610,15 +693,21 @@ impl ToolCheck {
                     resource.host = arg("url").as_deref().and_then(host)
                 }
                 "web_fetch" => resource.host = arg("url").as_deref().and_then(host),
+                "docs_add" if args["source"]["kind"] == "website" => {
+                    resource.host = args["source"]["url"].as_str().and_then(host);
+                }
                 "forge_status" | "forge_wait" => {
                     resource.host = Some(crate::forge_wait::permission_host(ctx, args)?);
                 }
-                "web_lookup" => {
+                "web_lookup" | "provider_web_search" => {
                     if let Some(store) = ctx.services.providers {
+                        let preferred = (name == "provider_web_search")
+                            .then(|| arg("provider_id"))
+                            .flatten();
                         resource.host = crate::provider_capabilities::pick_provider(
                             store,
                             crate::provider_capabilities::Capability::Search,
-                            None,
+                            preferred.as_deref(),
                         )
                         .ok()
                         .and_then(|provider| provider.endpoint.as_deref().and_then(host));
@@ -2298,5 +2387,150 @@ mod platform_tests {
             .unwrap();
         assert_eq!(again.state, ApprovalState::Pending);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn tool_check_extracts_path_for_ast_and_host_for_docs_add_and_provider_web_search() {
+        let root = std::path::PathBuf::from("/arboretum")
+            .join(format!("entropy-tool-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("secrets/key.rs"), "fn secret() {}\n").unwrap();
+        std::fs::write(root.join("src/ok.rs"), "fn ok() {}\n").unwrap();
+
+        let providers = crate::provider_config::ProviderStore::open_in_memory().unwrap();
+        let mut search_provider = providers
+            .create_with_protocol(
+                "gemini-blocked",
+                crate::provider_config::ProviderKind::Hosted,
+                "gemini-2.5-flash",
+                Some("https://blocked.example/v1beta"),
+                crate::provider_config::AuthSource::Env {
+                    var: "ENTROPY_UNIT_SEARCH_KEY".into(),
+                },
+                crate::provider_config::ProviderProtocol::Gemini,
+            )
+            .unwrap();
+        search_provider.models = vec!["capability:web_search".into()];
+        providers.upsert(&search_provider).unwrap();
+        std::env::set_var("ENTROPY_UNIT_SEARCH_KEY", "fixture-key");
+
+        let ctx = ToolContext {
+            workspace: std::sync::Arc::new(Workspace::new(root.clone())),
+            root: root.clone(),
+            card_id: "card".into(),
+            owner: "worker".into(),
+            services: ToolServices {
+                project: Some("p".into()),
+                providers: Some(&providers),
+                ..Default::default()
+            },
+            board: None,
+            journal: None,
+        };
+        let mut set = PermissionSet::new(ToolPermission::Allow);
+        set.rules.push(ToolRule::Ordered(OrderedRule {
+            tool: "*".into(),
+            permission: ToolPermission::Deny,
+            project: Some("p".into()),
+            literal: false,
+            resource: PermissionResource {
+                path: Some("secrets/*".into()),
+                ..Default::default()
+            },
+        }));
+        set.rules.push(ToolRule::Ordered(OrderedRule {
+            tool: "*".into(),
+            permission: ToolPermission::Deny,
+            project: Some("p".into()),
+            literal: false,
+            resource: PermissionResource {
+                host: Some("blocked.example".into()),
+                ..Default::default()
+            },
+        }));
+
+        // ast with denied file, denied directory, whole checkout, and allowed file
+        assert!(ToolCheck::evaluate(
+            &set,
+            "ast",
+            &serde_json::json!({"action": "search", "pattern": "fn", "paths": ["secrets/key.rs"]}),
+            &ctx,
+        )
+        .unwrap()
+        .denied);
+        assert!(
+            ToolCheck::evaluate(
+                &set,
+                "ast",
+                &serde_json::json!({"action": "search", "pattern": "fn", "paths": ["secrets"]}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+        assert!(
+            ToolCheck::evaluate(
+                &set,
+                "ast",
+                &serde_json::json!({"action": "search", "pattern": "fn"}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+        assert!(
+            !ToolCheck::evaluate(
+                &set,
+                "ast",
+                &serde_json::json!({"action": "search", "pattern": "fn", "paths": ["src/ok.rs"]}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+
+        // whole-checkout search tools respect path limits
+        for tool in ["grep", "glob", "symbol_navigation"] {
+            assert!(
+                ToolCheck::evaluate(&set, tool, &serde_json::json!({"pattern": "fn"}), &ctx)
+                    .unwrap()
+                    .denied,
+                "{tool} must be denied when path limits exist"
+            );
+        }
+
+        // docs_add extracts host only for website sources
+        assert!(ToolCheck::evaluate(
+            &set,
+            "docs_add",
+            &serde_json::json!({"name": "site", "source": {"kind": "website", "url": "https://blocked.example/docs"}}),
+            &ctx,
+        )
+        .unwrap()
+        .denied);
+        assert!(!ToolCheck::evaluate(
+            &set,
+            "docs_add",
+            &serde_json::json!({"name": "local", "source": {"kind": "local", "path": "/tmp/docs"}}),
+            &ctx,
+        )
+        .unwrap()
+        .denied);
+
+        // provider_web_search extracts endpoint host for chosen provider
+        assert!(
+            ToolCheck::evaluate(
+                &set,
+                "provider_web_search",
+                &serde_json::json!({"query": "test", "provider_id": search_provider.id}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+
+        std::env::remove_var("ENTROPY_UNIT_SEARCH_KEY");
+        std::fs::remove_dir_all(root).ok();
     }
 }

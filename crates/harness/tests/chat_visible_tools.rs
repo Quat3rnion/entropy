@@ -432,3 +432,181 @@ fn measure_chat_schema_and_prompt_sizes() {
         tool_names(&request).len()
     );
 }
+
+#[test]
+fn chat_only_tools_are_denied_at_dispatch_in_card_and_subagent_runs() {
+    use harness::agents::{AgentDefinition, AgentScope};
+    use harness::card_run::{run_card, CardRunPolicy};
+    use harness::fixture::DisposableRepo;
+    use harness::model_routing::{ModelRoute, ModelTarget};
+    use harness::tool_permissions::{PermissionSet, ToolPermission};
+    use std::sync::{Arc, Mutex};
+
+    let recorded: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+    let card_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let child_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let parent_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let url = format!("http://{}", server.server_addr());
+    let (srv, rec, card_flag, child_flag, parent_flag) = (
+        server.clone(),
+        recorded.clone(),
+        card_called.clone(),
+        child_called.clone(),
+        parent_called.clone(),
+    );
+    std::thread::spawn(move || {
+        for mut request in srv.incoming_requests() {
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            let model_name = body["model"].as_str().unwrap_or_default().to_string();
+            let messages = body["messages"].as_array().cloned().unwrap_or_default();
+            let tool_results: Vec<(String, String)> = messages
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .map(|m| {
+                    (
+                        m["tool_call_id"].as_str().unwrap_or_default().to_string(),
+                        m["content"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect();
+            let reply = if model_name == "child" {
+                if !child_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                        {"id":"child-settings","type":"function","function":{"name":"settings_show","arguments":"{}"}},
+                        {"id":"child-provider","type":"function","function":{"name":"provider_test","arguments":json!({"provider_id":"missing"}).to_string()}}
+                    ]}}],"usage":{"prompt_tokens":5,"completion_tokens":2}})
+                } else {
+                    let mut out = rec.lock().unwrap();
+                    for (id, text) in tool_results {
+                        out.push(("child".into(), id, text));
+                    }
+                    json!({"choices":[{"message":{"content":"child done"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}})
+                }
+            } else if model_name == "card" {
+                if !card_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                        {"id":"card-settings","type":"function","function":{"name":"settings_show","arguments":"{}"}},
+                        {"id":"card-provider","type":"function","function":{"name":"provider_test","arguments":json!({"provider_id":"missing"}).to_string()}}
+                    ]}}],"usage":{"prompt_tokens":5,"completion_tokens":2}})
+                } else {
+                    let mut out = rec.lock().unwrap();
+                    for (id, text) in tool_results {
+                        out.push(("card".into(), id, text));
+                    }
+                    json!({"choices":[{"message":{"content":"card done"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}})
+                }
+            } else if !parent_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                    {"id":"task-1","type":"function","function":{"name":"task","arguments":json!({"agent":"helper","prompt":"probe","description":"probe"}).to_string()}}
+                ]}}],"usage":{"prompt_tokens":5,"completion_tokens":2}})
+            } else {
+                let mut out = rec.lock().unwrap();
+                for (id, text) in tool_results {
+                    out.push(("parent".into(), id, text));
+                }
+                json!({"choices":[{"message":{"content":"parent done"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}})
+            };
+            let _ = request.respond(
+                Response::from_string(reply.to_string())
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            );
+        }
+    });
+
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("chat-only-dispatch"), 1).unwrap());
+    let project = controller.board.create_project("Main").unwrap().id;
+    let provider_id = controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "parent",
+            Some(&url),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap()
+        .id;
+    controller
+        .agents
+        .upsert(&AgentDefinition {
+            name: "helper".into(),
+            scope: AgentScope::Project(project.clone()),
+            soul_md: String::new(),
+            system_prompt: "Helper.".into(),
+            model: "helper-route".into(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: vec![],
+        })
+        .unwrap();
+    for (key, model_name) in [
+        ("orchestrator", "parent"),
+        ("worker", "card"),
+        ("helper-route", "child"),
+    ] {
+        controller
+            .routes
+            .upsert(&ModelRoute {
+                key: key.into(),
+                project_id: Some(project.clone()),
+                primary: ModelTarget {
+                    provider_id: provider_id.clone(),
+                    model: model_name.into(),
+                },
+                fallbacks: vec![],
+            })
+            .unwrap();
+    }
+    for agent in ["orchestrator", "worker", "helper"] {
+        controller
+            .permissions
+            .set(agent, &PermissionSet::new(ToolPermission::Allow))
+            .unwrap();
+    }
+
+    let repo = DisposableRepo::new("chat-only-card");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"chat_only_card\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    std::fs::create_dir_all(repo.root.join("src")).unwrap();
+    repo.write("src/lib.rs", "#[test]\nfn ok() {}\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-qm", "fixture"]);
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project, "Probe chat-only", "", 3, &[])
+        .unwrap();
+    let _ = run_card(&controller, &card.id, &CardRunPolicy::default()).unwrap();
+
+    let session = controller
+        .sessions
+        .create("orchestrator", &project, "Subagent probe")
+        .unwrap()
+        .id;
+    chat(&controller, &project, &session, "Delegate probe");
+    server.unblock();
+
+    let seen = recorded.lock().unwrap();
+    for expected in [
+        ("card", "card-settings"),
+        ("card", "card-provider"),
+        ("child", "child-settings"),
+        ("child", "child-provider"),
+    ] {
+        let (_, _, content) = seen
+            .iter()
+            .find(|(kind, id, _)| kind == expected.0 && id == expected.1)
+            .unwrap_or_else(|| panic!("missing tool result for {expected:?}: {seen:?}"));
+        assert!(
+            content.contains("only available in chat runs"),
+            "{expected:?} was not denied at dispatch: {content}"
+        );
+    }
+}

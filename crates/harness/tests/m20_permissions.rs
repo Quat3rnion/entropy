@@ -251,3 +251,219 @@ fn concurrent_connections_share_one_request_and_one_final_decision() {
     drop((first, second));
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn inline_at_tool_honors_offline_and_local_only_policy() {
+    use harness::controller::Controller;
+    use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    use serde_json::json;
+    use std::sync::Arc;
+    use tiny_http::{Header, Response, Server};
+
+    let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let url = format!("http://{}", server.server_addr());
+    let srv = server.clone();
+    std::thread::spawn(move || {
+        for request in srv.incoming_requests() {
+            let _ = request.respond(
+                Response::from_string(
+                    json!({"choices":[{"message":{"content":"ok"}}]}).to_string(),
+                )
+                .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            );
+        }
+    });
+
+    let controller = Controller::open_fixture(&Controller::scratch("inline-at-egress"), 1).unwrap();
+    let project = controller.board.create_project("Egress").unwrap().id;
+    let mock_provider = controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "model",
+            Some(&url),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    controller
+        .routes
+        .upsert(&harness::model_routing::ModelRoute {
+            key: "orchestrator".into(),
+            project_id: Some(project.clone()),
+            primary: harness::model_routing::ModelTarget {
+                provider_id: mock_provider.id,
+                model: "model".into(),
+            },
+            fallbacks: vec![],
+        })
+        .unwrap();
+    for (offline, local_only) in [(true, false), (false, true)] {
+        let mut settings = controller.board.project_settings(&project).unwrap();
+        settings.offline = offline;
+        settings.local_only = local_only;
+        controller
+            .board
+            .set_project_settings(&project, &settings)
+            .unwrap();
+        for prompt in [
+            r#"@web_fetch {"url":"https://example.com"}"#,
+            r#"@web_lookup {"query":"test"}"#,
+        ] {
+            let resp = controller
+                .chat_streaming(&project, None, prompt, None, None, &mut |_| {})
+                .unwrap();
+            let err = resp.error.unwrap_or_default();
+            assert!(
+                err.contains("egress denied"),
+                "offline={offline} local_only={local_only} prompt={prompt}: error={err:?} text={}",
+                resp.text
+            );
+        }
+    }
+    server.unblock();
+}
+
+#[test]
+fn tool_check_extracts_path_for_ast_and_host_for_docs_add_and_provider_web_search() {
+    use harness::controller::Controller;
+    use harness::fixture::DisposableRepo;
+    use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    use tiny_http::{Header, Response, Server};
+
+    let next_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let results: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let url = format!("http://{}", server.server_addr());
+    let (srv, calls, rec) = (server.clone(), next_calls.clone(), results.clone());
+    std::thread::spawn(move || {
+        for mut request in srv.incoming_requests() {
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            for message in body["messages"].as_array().into_iter().flatten() {
+                if message["role"] == "tool" {
+                    rec.lock().unwrap().push((
+                        message["tool_call_id"].as_str().unwrap_or_default().into(),
+                        message["content"].as_str().unwrap_or_default().into(),
+                    ));
+                }
+            }
+            let pending = std::mem::take(&mut *calls.lock().unwrap());
+            let reply = if pending.is_empty() {
+                json!({"choices":[{"message":{"content":"done"}}]})
+            } else {
+                let tool_calls: Vec<Value> = pending
+                    .into_iter()
+                    .map(|(name, args)| {
+                        json!({"id": name, "type": "function", "function": {"name": name, "arguments": args.to_string()}})
+                    })
+                    .collect();
+                json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":tool_calls}}]})
+            };
+            let _ = request.respond(
+                Response::from_string(reply.to_string())
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            );
+        }
+    });
+
+    let controller =
+        Controller::open_fixture(&Controller::scratch("tool-check-extractors"), 1).unwrap();
+    let project = controller.board.create_project("Extractors").unwrap().id;
+    let repo = DisposableRepo::new("m20-extractors");
+    std::fs::create_dir_all(repo.root.join("secrets")).unwrap();
+    std::fs::create_dir_all(repo.root.join("src")).unwrap();
+    repo.write("secrets/key.rs", "fn secret() {}\n");
+    repo.write("src/ok.rs", "fn ok() {}\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-qm", "init"]);
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+
+    let mock_provider = controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "model",
+            Some(&url),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    controller
+        .routes
+        .upsert(&harness::model_routing::ModelRoute {
+            key: "orchestrator".into(),
+            project_id: Some(project.clone()),
+            primary: harness::model_routing::ModelTarget {
+                provider_id: mock_provider.id,
+                model: "model".into(),
+            },
+            fallbacks: vec![],
+        })
+        .unwrap();
+    let mut search_provider = controller
+        .providers
+        .create_with_protocol(
+            "gemini-blocked",
+            ProviderKind::Hosted,
+            "gemini-2.5-flash",
+            Some("https://blocked.example/v1beta"),
+            AuthSource::Env {
+                var: "ENTROPY_M20_TEST_KEY".into(),
+            },
+            ProviderProtocol::Gemini,
+        )
+        .unwrap();
+    search_provider.models = vec!["capability:web_search".into()];
+    controller.providers.upsert(&search_provider).unwrap();
+    std::env::set_var("ENTROPY_M20_TEST_KEY", "fixture-key");
+
+    let agent = controller.agents.global().unwrap().name;
+    let policy: PermissionSet = serde_json::from_value(json!({
+        "default": "allow",
+        "order": "last_match",
+        "rules": [
+            {"tool": "*", "permission": "deny", "project": project, "path": "secrets/*"},
+            {"tool": "*", "permission": "deny", "project": project, "host": "blocked.example"}
+        ]
+    }))
+    .unwrap();
+    controller.permissions.set(&agent, &policy).unwrap();
+
+    for (name, args) in [
+        (
+            "ast",
+            json!({"action": "search", "pattern": "fn", "paths": ["secrets/key.rs"]}),
+        ),
+        ("grep", json!({"pattern": "fn"})),
+        ("glob", json!({"pattern": "*.rs"})),
+        ("symbol_navigation", json!({"pattern": "fn"})),
+        (
+            "docs_add",
+            json!({"name": "blocked-docs", "source": {"kind": "website", "url": "https://blocked.example/docs"}}),
+        ),
+        (
+            "provider_web_search",
+            json!({"query": "test", "provider_id": search_provider.id}),
+        ),
+    ] {
+        results.lock().unwrap().clear();
+        *next_calls.lock().unwrap() = vec![(name.into(), args)];
+        let resp = controller
+            .chat_streaming(&project, None, "run", None, None, &mut |_| {})
+            .unwrap();
+        let err = resp.error.unwrap_or_default();
+        assert!(
+            err.contains("is denied"),
+            "expected permission denial for {name}, got error={err:?} text={}",
+            resp.text
+        );
+    }
+
+    std::env::remove_var("ENTROPY_M20_TEST_KEY");
+    server.unblock();
+}
