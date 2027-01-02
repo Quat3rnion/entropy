@@ -1577,3 +1577,192 @@ fn message_tokens_counts_anthropic_thinking_gemini_thought_and_reasoning_details
         estimate_tokens(cjk)
     );
 }
+
+#[test]
+fn two_compactions_keep_surviving_unprotected_user_as_user() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct Model {
+        turn: AtomicUsize,
+        seen: Arc<Mutex<Vec<Vec<ModelMessage>>>>,
+    }
+    impl ModelAdapter for Model {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn context_budget(&self) -> Option<usize> {
+            Some(1_500)
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+            match turn {
+                0 => Ok(ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "big.txt"}),
+                }])),
+                _ => Ok(ModelResponse::Text("done".into())),
+            }
+        }
+    }
+
+    let repo = DisposableRepo::new("m47-two-compactions-user");
+    repo.write("big.txt", &"z".repeat(1_800));
+    // First 3 assistants are dropped on compaction #1; the unprotected old user
+    // turn sits inside the last 4 unprotected messages so it survives compaction
+    // #1 and stays inside the last 4 unprotected messages on compaction #2.
+    let history = vec![
+        ModelMessage::Assistant {
+            text: format!("drop-0 {}", "a".repeat(800)),
+            tool_calls: Vec::new(),
+        },
+        ModelMessage::Assistant {
+            text: format!("drop-1 {}", "b".repeat(800)),
+            tool_calls: Vec::new(),
+        },
+        ModelMessage::Assistant {
+            text: format!("drop-2 {}", "c".repeat(800)),
+            tool_calls: Vec::new(),
+        },
+        ModelMessage::User("surviving old user".into()),
+        ModelMessage::Assistant {
+            text: "recent reply".into(),
+            tool_calls: Vec::new(),
+        },
+    ];
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(Model {
+            turn: AtomicUsize::new(0),
+            seen: seen.clone(),
+        })]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "keep goal",
+        ProjectPolicy::scripted(),
+        &basic_context(&repo),
+        RunOptions {
+            history: Some(&history),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (i, req) in requests.iter().enumerate() {
+        assert!(
+            req.iter()
+                .any(|m| matches!(m, ModelMessage::User(t) if t == "surviving old user")),
+            "request {i} must keep surviving unprotected User as User: {req:?}"
+        );
+        assert!(
+            !req.iter().any(|m| matches!(
+                m,
+                ModelMessage::Assistant { text, .. } if text == "surviving old user"
+            )),
+            "request {i} flipped surviving unprotected User to Assistant: {req:?}"
+        );
+    }
+}
+
+#[test]
+fn working_context_frees_stale_turns_before_shedding_skills_and_does_not_duplicate() {
+    use harness::controller::Controller;
+    use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    use harness::server::Api;
+    use std::sync::Mutex;
+
+    let repo = DisposableRepo::new("m47-wc-defer-shed");
+    repo.write("big.txt", &"x".repeat(2_500));
+    repo.write("small.txt", &"s".repeat(2_500));
+    let dir = Controller::scratch("m47-wc-defer-shed");
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap().id;
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+
+    let api = Api::new(controller.clone());
+    let skill_body = format!("KEEPME_UNIQUE_MARKER\n{}", "k".repeat(5_000));
+    install_hub_skill(&api, &project, &controller.dir, "keepme", &skill_body);
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let mut provider = controller
+        .providers
+        .create_with_protocol(
+            "mock-openai",
+            ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    // adapter_budget = 28_000 * 3 / 4 = 21_000; hard_budget = 28_000 - 4_096 = 23_904.
+    // base (~16.2k) + keepme (5k) = ~21.2k <= 23_904.
+    // turn 1 adds big.txt (~2.5k) -> ~23.7k <= 23_904.
+    // turn 2 adds small.txt (~0.5k) -> ~24.2k > 23_904; dropping stale big.txt leaves ~21.7k <= 23_904.
+    provider.context_windows.insert("model-x".into(), 28_000);
+    controller.providers.upsert(&provider).unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let sink = seen.clone();
+    let replies = vec![
+        json!({"choices":[{"message":{"role":"assistant","tool_calls":[
+            {"id":"c1","type":"function","function":{"name":"read","arguments":json!({"path":"big.txt"}).to_string()}}
+        ]}}]}),
+        json!({"choices":[{"message":{"role":"assistant","tool_calls":[
+            {"id":"c2","type":"function","function":{"name":"read","arguments":json!({"path":"small.txt"}).to_string()}}
+        ]}}]}),
+        json!({"choices":[{"message":{"role":"assistant","content":"done"}}]}),
+    ];
+    std::thread::spawn(move || {
+        for reply in replies {
+            let Some(mut req) = server
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap()
+            else {
+                return;
+            };
+            let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
+            sink.lock().unwrap().push(body);
+            req.respond(tiny_http::Response::from_string(reply.to_string()))
+                .unwrap();
+        }
+    });
+
+    let (status, body) = api.handle(
+        "PUT",
+        &format!("/api/projects/{project}/profiles/general/harness"),
+        r#"{"context_mode":"self_managed","turn_meter":false}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let reply = controller
+        .chat(
+            &project,
+            None,
+            "Use $keepme and read both files",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(reply.text, "done", "{:?}", reply.error);
+
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let final_msgs = requests[2]["messages"].to_string();
+    assert_eq!(
+        final_msgs.matches("KEEPME_UNIQUE_MARKER").count(),
+        1,
+        "skill must survive after stale big.txt is freed and appear exactly once"
+    );
+    assert!(
+        !final_msgs.contains(&"x".repeat(200)),
+        "stale big.txt turn must be dropped to keep the skill"
+    );
+}

@@ -1288,34 +1288,22 @@ impl AgentLoop {
                                 facts = None;
                                 kept_data = size(&new_skills);
                             }
-                            if let Some(limit) = hard_budget {
-                                let base = working.non_context_tokens(&messages) + fixed;
-                                shed_skills(
-                                    base,
-                                    limit,
-                                    &mut requested_skills,
-                                    &mut skills,
-                                    &mut skill_versions,
-                                );
-                                skill_tokens = (!skills.is_empty())
-                                    .then(|| text_tokens(&skills))
-                                    .unwrap_or(0);
-                                new_skills = (!skills.is_empty() && skills != sent_skills)
-                                    .then(|| skills.clone());
-                                kept_data = size(&new_skills);
-                            }
-                            let resent_data =
+                            let mut resent_data =
                                 size(&facts) + size(&(!skills.is_empty()).then(|| skills.clone()));
                             let kept = fixed + kept_data;
                             // A compaction removes the sent copies, so all of
                             // the current data goes again.
                             let resent = fixed + resent_data;
+                            let bypass_hysteresis = retry_context
+                                || hard_budget
+                                    .is_some_and(|limit| active + fixed + kept_data > limit);
                             if let Some((before, after)) = working.compact_to(
                                 &messages,
                                 target_budget.saturating_sub(kept),
                                 target_budget.saturating_sub(resent),
                                 kept_data,
                                 resent_data,
+                                bypass_hysteresis,
                             ) {
                                 did_compact = true;
                                 sent_facts = None;
@@ -1422,6 +1410,74 @@ impl AgentLoop {
                                         before_tokens: active,
                                         after_tokens: active_after,
                                     });
+                                }
+                            }
+                            // Only after compact_to has tried freeing stale
+                            // droppable tool turns (bypassing hysteresis above
+                            // hard_budget): if sent skills remain in CONTEXT
+                            // and hard_budget is still exceeded, shed skills
+                            // and re-run compact_to so the full CONTEXT copy
+                            // is dropped rather than duplicated.
+                            if !did_compact {
+                                if let Some(limit) = hard_budget {
+                                    if new_skills.is_none()
+                                        && !requested_skills.is_empty()
+                                        && working.active_tokens(&messages) + fixed > limit
+                                    {
+                                        let prev_requested = requested_skills.clone();
+                                        let prev_skills = skills.clone();
+                                        let prev_versions = skill_versions.clone();
+                                        let base = working.non_context_tokens(&messages) + fixed;
+                                        shed_skills(
+                                            base,
+                                            limit,
+                                            &mut requested_skills,
+                                            &mut skills,
+                                            &mut skill_versions,
+                                        );
+                                        if skills != prev_skills {
+                                            resent_data = size(&facts)
+                                                + size(
+                                                    &(!skills.is_empty()).then(|| skills.clone()),
+                                                );
+                                            if let Some((before, after)) = working.compact_to(
+                                                &messages,
+                                                target_budget.saturating_sub(fixed),
+                                                target_budget.saturating_sub(fixed + resent_data),
+                                                0,
+                                                resent_data,
+                                                true,
+                                            ) {
+                                                sent_facts = None;
+                                                sent_skills.clear();
+                                                sent_meter = None;
+                                                new_facts = facts.clone();
+                                                skill_tokens = (!skills.is_empty())
+                                                    .then(|| text_tokens(&skills))
+                                                    .unwrap_or(0);
+                                                new_skills =
+                                                    (!skills.is_empty()).then(|| skills.clone());
+                                                adapter.note_compaction();
+                                                emit_trace(
+                                                    wiring.traces,
+                                                    &trace_id,
+                                                    &attempt_id,
+                                                    &agent_name,
+                                                    "context.compacted",
+                                                    &format!("{before} -> {after} tokens"),
+                                                    None,
+                                                );
+                                                notice(HarnessNoticeKind::Compaction {
+                                                    before_tokens: before,
+                                                    after_tokens: after,
+                                                });
+                                            } else {
+                                                requested_skills = prev_requested;
+                                                skills = prev_skills;
+                                                skill_versions = prev_versions;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1532,17 +1588,14 @@ impl AgentLoop {
                                 .map(|(index, message)| crate::compaction::CompactMessage {
                                     id: index.to_string(),
                                     role: match message {
-                                        // Keep the reused context summary as user so
-                                        // compaction #2+ keeps it byte-identical.
-                                        ModelMessage::User(_) if Some(index) == prior_summary => {
-                                            "user"
-                                        }
-                                        ModelMessage::User(_) if replayed.contains(&index) => {
-                                            if replayed_tools.contains(&index) {
-                                                "tool"
-                                            } else {
-                                                "assistant"
-                                            }
+                                        // Reconstructed assistant messages stay ModelMessage::Assistant;
+                                        // a replayed ModelMessage::User is only a tool result (when in
+                                        // replayed_tools), the reused context summary, or a surviving
+                                        // unprotected user turn.
+                                        ModelMessage::User(_)
+                                            if replayed_tools.contains(&index) =>
+                                        {
+                                            "tool"
                                         }
                                         ModelMessage::User(_)
                                         | ModelMessage::UserImages { .. }

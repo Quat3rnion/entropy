@@ -269,6 +269,7 @@ impl WorkingContext {
         resent: usize,
         kept_data: usize,
         resent_data: usize,
+        bypass_hysteresis: bool,
     ) -> Option<(usize, usize)> {
         let before = self.active_tokens(raw);
         if before <= budget {
@@ -316,8 +317,9 @@ impl WorkingContext {
         }
         // When compaction cannot reach `resent` (protected input plus re-sent
         // context data already exceeds the soft budget), avoid busting the
-        // prompt cache and stripping replay items every turn for tiny savings.
-        if budget > 0 && after > resent {
+        // prompt cache and stripping replay items every turn for tiny savings,
+        // unless hard_budget or retry_context requires reclaiming space now.
+        if !bypass_hysteresis && budget > 0 && after > resent {
             let savings = net_before - net_after;
             let min_savings = 256usize.max(resent_data / 4);
             if savings < min_savings {
@@ -508,7 +510,7 @@ mod replay_tests {
         context.sync(&raw, raw.len());
         raw.extend(turn("t1"));
         context.complete_tools(raw.len());
-        assert!(context.compact_to(&raw, 200, 200, 0, 0).is_some());
+        assert!(context.compact_to(&raw, 200, 200, 0, 0, false).is_some());
         let sent = context.project(&raw);
         assert_eq!(sent.len(), 3, "{sent:?}");
         assert!(!sent
@@ -560,6 +562,64 @@ mod replay_tests {
                 .iter()
                 .any(|message| matches!(message, ModelMessage::Reply(_))),
             "condensing an earlier entry must strip later Reply items: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn compact_to_bypasses_hysteresis_when_hard_budget_exceeded() {
+        let turn = |id: &str, out: &str| {
+            [
+                ModelMessage::Reply(Box::new(Reply::default())),
+                ModelMessage::Assistant {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: id.into(),
+                        name: "read".into(),
+                        arguments: json!({}),
+                    }],
+                },
+                ModelMessage::ToolResult {
+                    id: id.into(),
+                    output: out.into(),
+                },
+            ]
+        };
+        let mut raw = vec![ModelMessage::User("goal".into())];
+        let mut context = WorkingContext::new(0, true);
+        context.sync(&raw, raw.len());
+        // Context entry that will be re-sent (~600 tokens -> min_savings = 256).
+        raw.push(ModelMessage::Context {
+            text: "skill ".repeat(480),
+            durable: false,
+        });
+        context.sync(&raw, raw.len());
+        // Older droppable tool turn (~100 tokens < min_savings 256).
+        raw.extend(turn("t1", &"x".repeat(80)));
+        context.complete_tools(raw.len());
+        // Latest tool turn (kept as latest_batch).
+        raw.extend(turn("t2", &"y".repeat(200)));
+        context.complete_tools(raw.len());
+
+        let resent_data = request_tokens(&raw[1..2]);
+        let before = context.active_tokens(&raw);
+        // Set target well below what dropping t1 (~100 tokens) can reach so
+        // `after > resent` and hysteresis engages unless bypassed.
+        let target = before.saturating_sub(200);
+        let resent = target.saturating_sub(resent_data);
+        // Without bypass_hysteresis, savings (~100) < min_savings (256), so it skips.
+        assert!(context
+            .compact_to(&raw, target, resent, 0, resent_data, false)
+            .is_none());
+        // With bypass_hysteresis (e.g. hard_budget exceeded), it drops t1.
+        assert!(context
+            .compact_to(&raw, target, resent, 0, resent_data, true)
+            .is_some());
+        let sent = context.project(&raw);
+        assert!(
+            !sent.iter().any(
+                |message| matches!(message, ModelMessage::ToolResult { id, .. } if id == "t1")
+            ),
+            "expected t1 to be dropped when bypassing hysteresis: {sent:?}"
         );
     }
 }
