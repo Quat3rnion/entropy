@@ -135,17 +135,20 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["action"]),
         ),
         "diagnostics" => (
-            "Get real compiler/language-server diagnostics. With a path: runs the LSP server for that file's language and returns its diagnostics (error/warning/info/hint) after opening the file. Without a path: runs cargo check for whole-workspace Rust diagnostics.",
+            "Get real compiler/language-server diagnostics. With a path: runs the LSP server for that file's language and returns its diagnostics (error/warning/info/hint) after opening the file. Without a path: runs command when provided, otherwise cargo check in Cargo projects.",
             json!({
                 "path": {"type": "string", "description": "Relative file path for LSP diagnostics"},
                 "text": {"type": "string", "description": "Optional buffer text; defaults to the file on disk"},
-                "command": {"type": "string", "description": "Override the workspace command (cargo check mode)"}
+                "command": {"type": "string", "description": "Override the workspace diagnostics command (runs in any project, defaults to cargo check --quiet when Cargo.toml exists)"}
             }),
             json!([]),
         ),
         "tests" => (
             "Run the test suite (default cargo test --quiet) and return the outcome.",
-            json!({"command": {"type": "string", "description": "Test command (default cargo test --quiet)"}}),
+            json!({
+                "command": {"type": "string", "description": "Test command (default cargo test --quiet)"},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 900, "description": "Timeout in seconds (default 300)"}
+            }),
             json!([]),
         ),
         "git_status" => ("Show git status --porcelain for the workspace.", json!({}), json!([])),

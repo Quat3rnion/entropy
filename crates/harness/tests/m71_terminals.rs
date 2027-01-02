@@ -252,3 +252,23 @@ fn checkpoint_restore_replays_cwd_and_chat_request_has_brief() {
         "{last_tool:?}"
     );
 }
+
+#[test]
+fn terminal_persists_state_when_command_sets_exit_trap() {
+    let f = fixture::TerminalFixture::new();
+    f.repo.write("subdir/file", "terminal trap fixture");
+    let first = f.shell("trap 'true' EXIT; cd subdir; export TRAP_OK=yes");
+    assert!(first.starts_with("exit 0 "), "{first}");
+    assert!(
+        first.contains("[terminal default · cwd subdir · env +1"),
+        "{first}"
+    );
+    let next = f.shell("test \"${PWD##*/}\" = subdir && test \"$TRAP_OK\" = yes");
+    assert!(next.starts_with("exit 0 "), "{next}");
+
+    let status = f.shell("trap 'echo user-exit-ran' EXIT; cd ..; (exit 7)");
+    assert!(status.starts_with("exit 7 "), "{status}");
+    assert!(status.contains("user-exit-ran"), "{status}");
+    let back = f.shell("test \"${PWD##*/}\" != subdir");
+    assert!(back.starts_with("exit 0 "), "{back}");
+}

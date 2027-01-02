@@ -63,7 +63,10 @@ __entropy_path_valid() {
 }
 __entropy_finish() {
     local __entropy_rc=$?
-    trap - EXIT
+    if [[ -n ${__entropy_finished:-} ]]; then
+        return "$__entropy_rc"
+    fi
+    __entropy_finished=yes
     local __entropy_options
     __entropy_options="$(builtin shopt -p; builtin set +o)" || :
     if [[ $- == *e* ]]; then
@@ -105,8 +108,10 @@ case "$(builtin pwd -P)/" in
     "$__entropy_root/"*|"$__entropy_home/"*) ;;
     *) [[ $__entropy_host == host ]] || builtin cd -P -- "$__entropy_root" ;;
 esac
+__entropy_finished=
 trap '__entropy_finish' EXIT
 builtin eval -- "$__entropy_command"
+__entropy_finish
 "#;
 
 #[derive(Default, Clone, Serialize, Deserialize)]

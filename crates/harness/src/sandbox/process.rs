@@ -363,124 +363,185 @@ pub(super) fn command_output(
     return crate::windows_exec::collect(&mut child, cancellation, permit, deadline, job);
     #[cfg(not(windows))]
     {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        };
+
+        struct StopOnDrop(Option<Arc<AtomicBool>>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                if let Some(stop) = &self.0 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
         let mut reason = None;
         let mut timed_out = false;
-        let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        std::thread::scope(|scope| {
-            // Owned here, so that a way out ends the command before the scope
-            // waits for the pipe readers.
-            let mut child = child;
-            let output = scope.spawn(move || bounded(&mut stdout));
-            let errors = scope.spawn(move || bounded(&mut stderr));
-            let mut terminating = None;
-            let mut resource_checked = std::time::Instant::now();
-            let status = loop {
-                #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-                if output.is_finished() && errors.is_finished() {
-                    if let Some(panic) = COLLECT_FAULT.take() {
-                        assert!(!panic, "injected collection panic");
-                        return Err(std::io::Error::other("injected collection error"));
-                    }
+        let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let drain_stop = (unconfined && group.is_none()).then(|| Arc::new(AtomicBool::new(false)));
+        let _stop_guard = StopOnDrop(drain_stop.clone());
+        fn spawn_reader<R: std::io::Read + std::os::fd::AsRawFd + Send + 'static>(
+            mut stream: R,
+            stop: Option<Arc<AtomicBool>>,
+        ) -> (
+            std::thread::JoinHandle<()>,
+            mpsc::Receiver<std::io::Result<Vec<u8>>>,
+        ) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let handle = std::thread::spawn(move || {
+                let result = match stop {
+                    Some(stop) => bounded_with_stop(&mut stream, &stop),
+                    None => bounded(&mut stream),
+                };
+                let _ = tx.send(result);
+            });
+            (handle, rx)
+        }
+        let (output, output_rx) = spawn_reader(stdout, drain_stop.clone());
+        let (errors, errors_rx) = spawn_reader(stderr, drain_stop.clone());
+        let mut terminating = None;
+        let mut resource_checked = std::time::Instant::now();
+        let status = loop {
+            #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+            if output.is_finished() && errors.is_finished() {
+                if let Some(panic) = COLLECT_FAULT.take() {
+                    assert!(!panic, "injected collection panic");
+                    return Err(std::io::Error::other("injected collection error"));
                 }
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                if terminating.is_none() && exited_unreaped(&child)? {
-                    // Kill background descendants in this group before releasing
-                    // the slot, even if they closed their inherited output pipes.
-                    // The unreaped leader still owns the group ID.
-                    if let Some(group) = &group {
-                        group.stop()?;
-                    } else {
-                        signal_command(&child, true);
-                    }
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if terminating.is_none() && exited_unreaped(&child)? {
+                // Kill background descendants in this group before releasing
+                // the slot, even if they closed their inherited output pipes.
+                // The unreaped leader still owns the group ID.
+                if let Some(group) = &group {
+                    group.stop()?;
+                } else {
+                    signal_command(&child, true);
+                }
+                break child.wait()?;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let (Some(group), Some(_)) = (&group, terminating) {
+                if group.is_empty()? {
                     break child.wait()?;
                 }
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                if let (Some(group), Some(_)) = (&group, terminating) {
-                    if group.is_empty()? {
-                        break child.wait()?;
-                    }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            if output.is_finished() && errors.is_finished() {
+                if let Some(status) = child.try_wait()? {
+                    break status;
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                if output.is_finished() && errors.is_finished() {
-                    if let Some(status) = child.try_wait()? {
-                        break status;
-                    }
-                }
-                let now = std::time::Instant::now();
-                #[cfg(windows)]
-                if let Some(deadline) = deadline {
-                    if terminating.is_none() && now >= deadline {
-                        // The `timeout` wrapper's wall-clock limit. Ending the job
-                        // kills the whole tree with this exit code, matching the
-                        // coreutils convention the Unix wrapper already produces.
-                        if let Some(job) = &job {
-                            job.terminate(crate::windows_exec::TIMEOUT_EXIT_CODE);
-                        }
-                        let _ = child.kill();
-                        break child.wait()?;
-                    }
-                }
-                let canceled = cancellation.and_then(crate::subagents::Cancellation::reason);
-                if terminating.is_none() {
-                    let resource_stop = if permit.is_some() && now >= resource_checked {
-                        resource_checked = now + std::time::Duration::from_millis(100);
-                        permit.and_then(|permit| permit.stop_reason())
-                    } else {
-                        None
-                    };
-                    if let Some(message) = canceled.or(resource_stop) {
-                        timed_out = message == HOLD_TIMEOUT;
-                        reason = (!timed_out).then_some(message);
-                        if permit.is_some() && canceled.is_none() {
-                            signal_command(&child, false);
-                            terminating =
-                                Some(now + std::time::Duration::from_secs(STOP_GRACE_SECONDS));
-                        } else {
-                            terminating = Some(now);
-                        }
-                    }
-                }
-                if terminating.is_some_and(|until| now >= until) {
-                    #[cfg(any(target_os = "linux", target_os = "android"))]
-                    if let Some(group) = &group {
-                        group.stop()?;
-                    } else {
-                        signal_command(&child, true);
-                    }
-                    #[cfg(windows)]
+            }
+            let now = std::time::Instant::now();
+            #[cfg(windows)]
+            if let Some(deadline) = deadline {
+                if terminating.is_none() && now >= deadline {
+                    // The `timeout` wrapper's wall-clock limit. Ending the job
+                    // kills the whole tree with this exit code, matching the
+                    // coreutils convention the Unix wrapper already produces.
                     if let Some(job) = &job {
-                        // Stop and cancel end the whole tree here, not just the
-                        // shell process. The exit code is irrelevant; the caller
-                        // reports the cancellation reason.
-                        job.terminate(1);
+                        job.terminate(crate::windows_exec::TIMEOUT_EXIT_CODE);
                     }
                     let _ = child.kill();
                     break child.wait()?;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            };
-            child.collected = true;
-            #[cfg(windows)]
-            if let Some(job) = &mut job {
-                // Closing the last job handle ends any descendant still alive, so
-                // the reader threads below see their pipes close.
-                job.close();
             }
-            Ok((
-                Output {
-                    status: if timed_out {
-                        hold_timeout_status(status)
+            let canceled = cancellation.and_then(crate::subagents::Cancellation::reason);
+            if terminating.is_none() {
+                let resource_stop = if permit.is_some() && now >= resource_checked {
+                    resource_checked = now + std::time::Duration::from_millis(100);
+                    permit.and_then(|permit| permit.stop_reason())
+                } else {
+                    None
+                };
+                if let Some(message) = canceled.or(resource_stop) {
+                    timed_out = message == HOLD_TIMEOUT;
+                    reason = (!timed_out).then_some(message);
+                    if permit.is_some() && canceled.is_none() {
+                        signal_command(&child, false);
+                        terminating =
+                            Some(now + std::time::Duration::from_secs(STOP_GRACE_SECONDS));
                     } else {
-                        status
-                    },
-                    stdout: output.join().unwrap()?,
-                    stderr: errors.join().unwrap()?,
+                        terminating = Some(now);
+                    }
+                }
+            }
+            if terminating.is_some_and(|until| now >= until) {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if let Some(group) = &group {
+                    group.stop()?;
+                } else {
+                    signal_command(&child, true);
+                }
+                #[cfg(windows)]
+                if let Some(job) = &job {
+                    // Stop and cancel end the whole tree here, not just the
+                    // shell process. The exit code is irrelevant; the caller
+                    // reports the cancellation reason.
+                    job.terminate(1);
+                }
+                let _ = child.kill();
+                break child.wait()?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        child.collected = true;
+        #[cfg(windows)]
+        if let Some(job) = &mut job {
+            // Closing the last job handle ends any descendant still alive, so
+            // the reader threads below see their pipes close.
+            job.close();
+        }
+        let drain_deadline = drain_stop
+            .as_ref()
+            .map(|_| std::time::Instant::now() + POST_REAP_DRAIN_TIMEOUT);
+        let collect = |handle: std::thread::JoinHandle<()>,
+                       rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
+            let result = match (&drain_stop, drain_deadline) {
+                (Some(stop), Some(deadline)) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    match rx.recv_timeout(remaining) {
+                        Ok(result) => result,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            stop.store(true, Ordering::Relaxed);
+                            rx.recv().unwrap_or_else(|_| {
+                                Err(std::io::Error::other("output reader exited unexpectedly"))
+                            })
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            Err(std::io::Error::other("output reader exited unexpectedly"))
+                        }
+                    }
+                }
+                _ => rx.recv().unwrap_or_else(|_| {
+                    Err(std::io::Error::other("output reader exited unexpectedly"))
+                }),
+            };
+            let _ = handle.join();
+            result
+        };
+        Ok((
+            Output {
+                status: if timed_out {
+                    hold_timeout_status(status)
+                } else {
+                    status
                 },
-                reason,
-            ))
-        })
+                stdout: collect(output, output_rx)?,
+                stderr: collect(errors, errors_rx)?,
+            },
+            reason,
+        ))
     }
 }
+
+/// How long an unconfined command without a cgroup/permit waits for inherited
+/// pipes to close after its leader has been reaped.
+#[cfg(not(windows))]
+const POST_REAP_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What one output stream keeps from its start and from its end.
 #[cfg(not(windows))]
@@ -494,6 +555,71 @@ pub(super) fn truncated(stream: &[u8]) -> bool {
     stream
         .windows(TRUNCATED.len())
         .any(|window| window == TRUNCATED)
+}
+
+#[cfg(not(windows))]
+fn wait_readable(
+    fd: std::os::fd::RawFd,
+    stop: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<bool> {
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if ready > 0 {
+            return Ok(true);
+        }
+        if ready == 0 {
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(not(windows))]
+fn bounded_with_stop<R: std::io::Read + std::os::fd::AsRawFd>(
+    reader: &mut R,
+    stop: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    let mut tail = std::collections::VecDeque::new();
+    let mut omitted = 0;
+    let mut chunk = vec![0; 64 * 1024];
+    let fd = reader.as_raw_fd();
+    while wait_readable(fd, stop)? {
+        let limit = if head.len() < STREAM_HALF {
+            (STREAM_HALF - head.len()).min(chunk.len())
+        } else {
+            chunk.len()
+        };
+        let read = match reader.read(&mut chunk[..limit]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if head.len() < STREAM_HALF {
+            head.extend_from_slice(&chunk[..read]);
+        } else {
+            tail.extend(&chunk[..read]);
+            if tail.len() > STREAM_HALF {
+                let excess = tail.len() - STREAM_HALF;
+                tail.drain(..excess);
+                omitted += excess;
+            }
+        }
+    }
+    Ok(finish_bounded(head, tail, omitted, chunk.len()))
 }
 
 /// Read a stream to its end, keeping a bounded head and tail. The rest is
@@ -520,31 +646,37 @@ pub(super) fn bounded(reader: &mut impl std::io::Read) -> std::io::Result<Vec<u8
             omitted += excess;
         }
     }
+    Ok(finish_bounded(head, tail, omitted, chunk.len()))
+}
+
+#[cfg(not(windows))]
+fn finish_bounded(
+    mut head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    mut omitted: usize,
+    chunk_len: usize,
+) -> Vec<u8> {
     let mut tail = Vec::from(tail);
     if omitted == 0 {
         head.append(&mut tail);
-        return Ok(head);
+        return head;
     }
     // Cut at line ends where possible, so that no line appears in part and
     // the redaction of a secret sees the whole value.
     if let Some(end) = head.iter().rposition(|byte| *byte == b'\n') {
-        if head.len() - end <= chunk.len() {
+        if head.len() - end <= chunk_len {
             omitted += head.len() - end - 1;
             head.truncate(end + 1);
         }
     }
-    if let Some(start) = tail
-        .iter()
-        .take(chunk.len())
-        .position(|byte| *byte == b'\n')
-    {
+    if let Some(start) = tail.iter().take(chunk_len).position(|byte| *byte == b'\n') {
         omitted += start + 1;
         tail.drain(..=start);
     }
     head.extend_from_slice(TRUNCATED);
     head.extend_from_slice(format!("{omitted} bytes omitted]\n").as_bytes());
     head.append(&mut tail);
-    Ok(head)
+    head
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

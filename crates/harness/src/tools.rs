@@ -316,6 +316,102 @@ fn default_cargo<'a>(root: &Path, command: &'a str) -> Result<&'a str, ToolError
     ))
 }
 
+const SHELL_STDOUT_HEAD: usize = 16 * 1024;
+const SHELL_STDOUT_TAIL: usize = 48 * 1024;
+const SHELL_STDERR_HEAD: usize = 2 * 1024;
+const SHELL_STDERR_TAIL: usize = 6 * 1024;
+
+fn optional_command<'a>(
+    args: &'a Value,
+    ctx: &ToolContext,
+    default: &'a str,
+) -> Result<&'a str, ToolError> {
+    match args.get("command") {
+        None | Some(Value::Null) => default_cargo(&ctx.root, default),
+        Some(Value::String(command)) if command.trim().is_empty() => {
+            default_cargo(&ctx.root, default)
+        }
+        Some(Value::String(command)) => Ok(command.as_str()),
+        Some(_) => Err(ToolError::BadArguments("command must be a string".into())),
+    }
+}
+
+fn shell_program(docker: bool) -> &'static str {
+    if cfg!(unix) && !docker && Path::new("/bin/bash").is_file() {
+        "/bin/bash"
+    } else {
+        "sh"
+    }
+}
+
+fn timeout_program(docker: bool) -> &'static str {
+    if docker {
+        "timeout"
+    } else {
+        "/usr/bin/timeout"
+    }
+}
+
+fn timeout_wrapper_args<'a>(
+    docker: bool,
+    duration: &'a str,
+    shell: &'a str,
+    command: &'a str,
+) -> Vec<&'a str> {
+    let mut args = Vec::from(if docker {
+        ["-k", "1"].as_slice()
+    } else {
+        ["--kill-after=1s"].as_slice()
+    });
+    args.extend([duration, shell, "-c", command]);
+    args
+}
+
+fn truncate_head_tail(text: &str, head_bytes: usize, tail_bytes: usize, label: &str) -> String {
+    let cap = head_bytes + tail_bytes;
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let head_end = text.floor_char_boundary(head_bytes.min(text.len()));
+    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(tail_bytes));
+    if head_end >= tail_start {
+        return text.to_string();
+    }
+    let omitted = tail_start - head_end;
+    let head = &text[..head_end];
+    let tail = &text[tail_start..];
+    let mut out = String::with_capacity(head.len() + tail.len() + 128);
+    out.push_str(head);
+    if label.is_empty() {
+        out.push_str(&format!(
+            "\n[output truncated at {cap} bytes; {omitted} bytes omitted from middle; rerun with a narrower command, e.g. head or tail]\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "\n[{label} truncated at {cap} bytes; {omitted} bytes omitted from middle]\n"
+        ));
+    }
+    out.push_str(tail);
+    out
+}
+
+fn format_git_output(notice: &str, output: &std::process::Output) -> String {
+    if output.status.success() {
+        let body = String::from_utf8_lossy(&output.stdout);
+        format!(
+            "{notice}{}",
+            truncate_head_tail(&body, SHELL_STDOUT_HEAD, SHELL_STDOUT_TAIL, "")
+        )
+    } else {
+        let body = String::from_utf8_lossy(&output.stderr);
+        format!(
+            "{notice}exit {}\n{}",
+            output.status.code().unwrap_or(-1),
+            truncate_head_tail(&body, SHELL_STDOUT_HEAD, SHELL_STDOUT_TAIL, "stderr")
+        )
+    }
+}
+
 fn capture_tool<T>(
     checkpoint: Option<DeferredCheckpoint<'_>>,
     root: &Path,
@@ -954,14 +1050,7 @@ impl Builtin {
                     .args(args)
                     .output()
                     .map(|output| ToolResult {
-                        output: String::from_utf8_lossy(if output.status.success() {
-                            &output.stdout
-                        } else {
-                            &output.stderr
-                        })
-                        .chars()
-                        .take(64 * 1024)
-                        .collect(),
+                        output: format_git_output("", &output),
                         log_handle: None,
                         revision: None,
                     })
@@ -986,15 +1075,7 @@ impl Builtin {
                 .map_err(ToolError::Workspace)
         })?;
         Ok(ToolResult {
-            output: format!(
-                "{}{}",
-                out.notice(),
-                String::from_utf8_lossy(if out.output.status.success() {
-                    &out.output.stdout
-                } else {
-                    &out.output.stderr
-                })
-            ),
+            output: format_git_output(&out.notice(), &out.output),
             log_handle: None,
             revision: None,
         })
@@ -1242,19 +1323,48 @@ impl Builtin {
                         revision: None,
                     });
                 }
-                default_cargo(&ctx.root, "cargo check --quiet")?;
+                let command = optional_command(args, ctx, "cargo check --quiet")?;
+                let shell = shell_program(sandbox.environment.is_some());
                 let out = sandbox
-                    .output(&ctx.root, "cargo", ["check", "--quiet"])
+                    .run_interruptible(
+                        &ctx.root,
+                        shell,
+                        &["-c", command],
+                        &[],
+                        None,
+                        "target",
+                        run.and_then(|run| run.cancellation),
+                    )
                     .map_err(ToolError::Workspace)?;
+                if let Some(reason) = out.interrupted {
+                    return Err(ToolError::Interrupted(reason));
+                }
+                let raw_stdout = String::from_utf8_lossy(&out.output.stdout);
+                let raw_stderr = String::from_utf8_lossy(&out.output.stderr);
+                let stdout =
+                    truncate_head_tail(&raw_stdout, SHELL_STDOUT_HEAD, SHELL_STDOUT_TAIL, "");
+                let stderr =
+                    truncate_head_tail(&raw_stderr, SHELL_STDOUT_HEAD, SHELL_STDOUT_TAIL, "stderr");
+                let digest_bytes = if out.output.stderr.is_empty() {
+                    &out.output.stdout
+                } else {
+                    &out.output.stderr
+                };
                 Ok(ToolResult {
                     output: format!(
-                        "{}{}",
+                        "{}exit {}\n{}{}",
                         out.notice(),
-                        String::from_utf8_lossy(&out.output.stderr)
+                        out.output.status.code().unwrap_or(-1),
+                        stdout,
+                        if stderr.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nstderr:\n{stderr}")
+                        }
                     ),
                     log_handle: Some(format!(
                         "diagnostics-{}",
-                        crate::types::revision_of(&out.output.stderr)
+                        crate::types::revision_of(digest_bytes)
                     )),
                     revision: None,
                 })
@@ -1577,15 +1687,13 @@ impl Builtin {
                         process = process.with_secret_env(env, value);
                     }
                 }
+                let docker = sandbox.environment.is_some();
                 let duration = format!("{timeout_secs}s");
-                let mut timeout_args = Vec::from(if sandbox.environment.is_some() {
-                    ["-k", "1"].as_slice()
-                } else {
-                    ["--kill-after=1s"].as_slice()
-                });
-                timeout_args.extend([duration.as_str(), "sh", "-c", command]);
+                let shell = shell_program(docker);
+                let timeout_args = timeout_wrapper_args(docker, duration.as_str(), shell, command);
+                let started = std::time::Instant::now();
                 let (outcome, network_notice) = process
-                    .run_with_network_notice(if sandbox.environment.is_some() { "timeout" } else { "/usr/bin/timeout" }, &timeout_args)
+                    .run_with_network_notice(timeout_program(docker), &timeout_args)
                     .map_err(|e| {
                         let reason = run.and_then(|run| run.cancellation).and_then(|token| token.reason());
                         match reason {
@@ -1593,6 +1701,7 @@ impl Builtin {
                             _ => ToolError::Workspace(process.redact_output(&e.to_string())),
                         }
                     })?;
+                let elapsed = started.elapsed();
                 #[cfg(target_os = "linux")]
                 let merge_notice = temporary_overlay
                     .as_ref()
@@ -1607,12 +1716,14 @@ impl Builtin {
                     .unwrap_or_default();
                 #[cfg(not(target_os = "linux"))]
                 let merge_notice = "";
-                const SHELL_CAP: usize = 64 * 1024;
-                let mut stdout: String = outcome.stdout.chars().take(SHELL_CAP).collect();
-                let stderr: String = outcome.stderr.chars().take(8_000).collect();
-                if outcome.stdout.chars().count() > SHELL_CAP {
-                    stdout.push_str("\n[output truncated at 65536 characters; rerun with a narrower command, e.g. head or tail]\n");
-                }
+                let stdout =
+                    truncate_head_tail(&outcome.stdout, SHELL_STDOUT_HEAD, SHELL_STDOUT_TAIL, "");
+                let stderr = truncate_head_tail(
+                    &outcome.stderr,
+                    SHELL_STDERR_HEAD,
+                    SHELL_STDERR_TAIL,
+                    "stderr",
+                );
                 // Trial 18: a managed command whose writes the workspace policy
                 // denied, and which applied nothing, gets immediate guidance
                 // from the controller's structured outcome. Command stdout is
@@ -1650,6 +1761,12 @@ impl Builtin {
                         // nudge, which would blind-retry the command.
                         if let Some(held) = outcome.resource_hold_expired {
                             resource_hold_guidance(held)
+                        } else if outcome.exit_status == 124
+                            && elapsed >= std::time::Duration::from_secs(timeout_secs)
+                        {
+                            format!(
+                                "\n[command timed out after {timeout_secs}s; raise timeout (up to 900s) or narrow the command]"
+                            )
                         } else if outcome.exit_status != 0 {
                             "\n[non-zero exit; inspect stderr and fix before retrying]".to_string()
                         } else {
@@ -1696,31 +1813,52 @@ impl Builtin {
                 Err(ToolError::Workspace("terminal state requires Linux".into()))
             }
             Self::Tests => {
-                let command = match Self::arg_str(args, "command") {
-                    Ok(command) => command,
-                    Err(_) => default_cargo(&ctx.root, "cargo test --quiet")?,
-                };
+                let command = optional_command(args, ctx, "cargo test --quiet")?;
+                let timeout_secs = args["timeout"].as_u64().unwrap_or(300).clamp(1, 900);
+                let docker = sandbox.environment.is_some();
+                let duration = format!("{timeout_secs}s");
+                let shell = shell_program(docker);
+                let timeout_args = timeout_wrapper_args(docker, duration.as_str(), shell, command);
+                let started = std::time::Instant::now();
                 let out = sandbox
                     .run_interruptible(
                         &ctx.root,
-                        "sh",
-                        &["-c", command],
+                        timeout_program(docker),
+                        &timeout_args,
                         &[],
                         None,
                         "target",
                         run.and_then(|run| run.cancellation),
                     )
                     .map_err(ToolError::Workspace)?;
+                let elapsed = started.elapsed();
                 if let Some(reason) = out.interrupted {
                     return Err(ToolError::Interrupted(reason));
                 }
+                let exit_code = out.output.status.code().unwrap_or(-1);
+                let raw_stdout = String::from_utf8_lossy(&out.output.stdout);
+                let raw_stderr = String::from_utf8_lossy(&out.output.stderr);
+                let stdout =
+                    truncate_head_tail(&raw_stdout, SHELL_STDOUT_HEAD, SHELL_STDOUT_TAIL, "");
+                let stderr =
+                    truncate_head_tail(&raw_stderr, SHELL_STDERR_HEAD, SHELL_STDERR_TAIL, "stderr");
+                let timeout_hint = if exit_code == 124
+                    && elapsed >= std::time::Duration::from_secs(timeout_secs)
+                {
+                    format!(
+                        "\n[command timed out after {timeout_secs}s; raise timeout (up to 900s) or narrow the command]"
+                    )
+                } else {
+                    String::new()
+                };
                 Ok(ToolResult {
                     output: format!(
-                        "{}exit {}\n{}\n{}",
+                        "{}exit {}\n{}\n{}{}",
                         out.notice(),
-                        out.output.status.code().unwrap_or(-1),
-                        String::from_utf8_lossy(&out.output.stdout),
-                        String::from_utf8_lossy(&out.output.stderr)
+                        exit_code,
+                        stdout,
+                        stderr,
+                        timeout_hint
                     ),
                     log_handle: Some(format!(
                         "tests-{}",
@@ -3073,19 +3211,18 @@ impl ToolRegistry {
         let sandbox = if checkpoint.is_some() {
             let command = match builtin {
                 Builtin::Shell | Builtin::ResourceRun => Some(Builtin::arg_str(args, "command")?),
-                Builtin::Tests => Builtin::arg_str(args, "command")
-                    .ok()
-                    .or_else(|| default_cargo(&ctx.root, "cargo test --quiet").ok()),
+                Builtin::Tests => optional_command(args, ctx, "cargo test --quiet").ok(),
                 Builtin::Diagnostics
                     if args["path"].as_str().is_none_or(|p| p.trim().is_empty()) =>
                 {
-                    default_cargo(&ctx.root, "cargo check --quiet").ok()
+                    optional_command(args, ctx, "cargo check --quiet").ok()
                 }
                 _ => None,
             };
             if let Some(command) = command {
+                let shell = shell_program(sandbox.environment.is_some());
                 sandbox
-                    .prepare_command("sh", &["-c", command])
+                    .prepare_command(shell, &["-c", command])
                     .map_err(|err| {
                         match run
                             .and_then(|r| r.cancellation)

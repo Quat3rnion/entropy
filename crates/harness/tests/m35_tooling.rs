@@ -1533,3 +1533,211 @@ fn walk_skips_node_modules_and_venv() {
         assert!(!out.contains(ignored), "should skip {ignored}: {out}");
     }
 }
+
+#[test]
+fn diagnostics_honors_command_in_non_rust_and_rust_projects() {
+    let non_rust = DisposableRepo::new("m35-diag-non-rust");
+    let ctx = context(&non_rust);
+
+    let custom = registry()
+        .call(
+            "diagnostics",
+            &json!({"command": "echo custom-diag-ok; echo custom-diag-err >&2"}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap()
+        .output;
+    assert!(custom.contains("exit 0"), "{custom}");
+    assert!(custom.contains("custom-diag-ok"), "{custom}");
+    assert!(custom.contains("custom-diag-err"), "{custom}");
+
+    let missing = registry()
+        .call("diagnostics", &json!({}), &ctx, &egress())
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("Cargo.toml"), "{missing}");
+
+    let bad = registry()
+        .call("diagnostics", &json!({"command": 42}), &ctx, &egress())
+        .unwrap_err();
+    assert!(
+        matches!(bad, harness::tools::ToolError::BadArguments(_)),
+        "expected BadArguments, got {bad:?}"
+    );
+
+    let rust = DisposableRepo::new("m35-diag-rust");
+    std::fs::write(
+        rust.root.join("Cargo.toml"),
+        "[package]\nname = 'diag-fixture'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    let rust_ctx = context(&rust);
+    let override_out = registry()
+        .call(
+            "diagnostics",
+            &json!({"command": "echo rust-override-ok"}),
+            &rust_ctx,
+            &egress(),
+        )
+        .unwrap()
+        .output;
+    assert!(override_out.contains("exit 0"), "{override_out}");
+    assert!(override_out.contains("rust-override-ok"), "{override_out}");
+
+    let big_out = registry()
+        .call(
+            "diagnostics",
+            &json!({
+                "command": "printf 'DIAG_OUT_HEAD\\n'; yes o | head -n 40000; printf 'DIAG_OUT_TAIL\\n'; printf 'DIAG_ERR_HEAD\\n' >&2; yes e | head -n 40000 >&2; printf 'DIAG_ERR_TAIL\\n' >&2"
+            }),
+            &ctx,
+            &egress(),
+        )
+        .unwrap()
+        .output;
+    assert!(big_out.contains("DIAG_OUT_HEAD"), "{big_out}");
+    assert!(big_out.contains("DIAG_OUT_TAIL"), "{big_out}");
+    assert!(big_out.contains("output truncated at 65536"), "{big_out}");
+    assert!(big_out.contains("DIAG_ERR_HEAD"), "{big_out}");
+    assert!(big_out.contains("DIAG_ERR_TAIL"), "{big_out}");
+    assert!(big_out.contains("stderr truncated at 65536"), "{big_out}");
+}
+
+#[test]
+fn managed_shell_preserves_head_and_tail_and_marks_truncated_stderr_and_timeout() {
+    let repo = DisposableRepo::new("m35-shell-head-tail");
+    let ctx = context(&repo);
+    let out = call(
+        "managed_shell",
+        json!({
+            "command": "printf 'HEAD_OUT\\n'; yes x | head -n 40000; printf 'TAIL_OUT\\n'; printf 'HEAD_ERR\\n' >&2; yes y | head -n 6000 >&2; printf 'TAIL_ERR\\n' >&2"
+        }),
+        &ctx,
+    );
+    assert!(out.contains("HEAD_OUT"), "{out}");
+    assert!(out.contains("TAIL_OUT"), "{out}");
+    assert!(out.contains("output truncated at 65536"), "{out}");
+    assert!(out.contains("HEAD_ERR"), "{out}");
+    assert!(out.contains("TAIL_ERR"), "{out}");
+    assert!(out.contains("stderr truncated at 8192"), "{out}");
+
+    let fast_124 = call(
+        "managed_shell",
+        json!({"command": "exit 124", "timeout": 5}),
+        &ctx,
+    );
+    assert!(fast_124.contains("exit 124"), "{fast_124}");
+    assert!(
+        !fast_124.contains("command timed out"),
+        "fast exit 124 must not emit timeout hint: {fast_124}"
+    );
+
+    let timed_out = call(
+        "managed_shell",
+        json!({"command": "sleep 10", "timeout": 1}),
+        &ctx,
+    );
+    assert!(timed_out.contains("exit 124"), "{timed_out}");
+    assert!(
+        timed_out.contains("command timed out after 1s"),
+        "{timed_out}"
+    );
+
+    if std::path::Path::new("/bin/bash").is_file() {
+        let bash_out = call(
+            "managed_shell",
+            json!({"command": "[[ -n \"${BASH_VERSION:-}\" ]] && echo bash-ok"}),
+            &ctx,
+        );
+        assert!(bash_out.contains("exit 0"), "{bash_out}");
+        assert!(bash_out.contains("bash-ok"), "{bash_out}");
+    }
+}
+
+#[test]
+fn tests_enforces_timeout_caps_output_and_rejects_non_string_command() {
+    let repo = DisposableRepo::new("m35-tests-hardening");
+    std::fs::write(
+        repo.root.join("Cargo.toml"),
+        "[package]\nname = 'tests-fixture'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    let ctx = context(&repo);
+
+    let bad = registry()
+        .call("tests", &json!({"command": 123}), &ctx, &egress())
+        .unwrap_err();
+    assert!(
+        matches!(bad, harness::tools::ToolError::BadArguments(_)),
+        "expected BadArguments, got {bad:?}"
+    );
+
+    let start = std::time::Instant::now();
+    let timed_out = call("tests", json!({"command": "sleep 10", "timeout": 1}), &ctx);
+    assert!(start.elapsed() < std::time::Duration::from_secs(8));
+    assert!(timed_out.contains("exit 124"), "{timed_out}");
+    assert!(
+        timed_out.contains("command timed out after 1s"),
+        "{timed_out}"
+    );
+
+    let capped = call(
+        "tests",
+        json!({
+            "command": "printf 'TEST_HEAD_OUT\\n'; yes a | head -n 40000; printf 'TEST_TAIL_OUT\\n'; printf 'TEST_HEAD_ERR\\n' >&2; yes b | head -n 6000 >&2; printf 'TEST_TAIL_ERR\\n' >&2"
+        }),
+        &ctx,
+    );
+    assert!(capped.contains("TEST_HEAD_OUT"), "{capped}");
+    assert!(capped.contains("TEST_TAIL_OUT"), "{capped}");
+    assert!(capped.contains("output truncated at 65536"), "{capped}");
+    assert!(capped.contains("TEST_HEAD_ERR"), "{capped}");
+    assert!(capped.contains("TEST_TAIL_ERR"), "{capped}");
+    assert!(capped.contains("stderr truncated at 8192"), "{capped}");
+}
+
+#[test]
+fn sandboxed_git_diff_caps_output() {
+    let repo = DisposableRepo::new("m35-git-diff-cap");
+    let ctx = context(&repo);
+    let mut big = String::from("HEAD_DIFF_MARKER\n");
+    big.push_str(&"line of diff content for capping test\n".repeat(2500));
+    big.push_str("TAIL_DIFF_MARKER\n");
+    std::fs::write(repo.root.join("big.txt"), &big).unwrap();
+    repo.git_ok(&["add", "big.txt"]);
+    repo.git_ok(&["commit", "-qm", "add big file"]);
+    let modified = big.replace("content", "changed");
+    std::fs::write(repo.root.join("big.txt"), &modified).unwrap();
+
+    let diff = registry()
+        .call("git_diff", &json!({}), &ctx, &egress())
+        .unwrap()
+        .output;
+    assert!(diff.len() < 66 * 1024, "diff len={}", diff.len());
+    assert!(diff.contains("HEAD_DIFF_MARKER"), "missing head");
+    assert!(diff.contains("TAIL_DIFF_MARKER"), "missing tail");
+    assert!(diff.contains("output truncated at 65536"), "{diff}");
+
+    // DisposableRepo::new initializes git; use a plain sibling directory under /arboretum.
+    let plain_root = harness::controller::Controller::scratch("m35-non-git");
+    std::fs::create_dir_all(&plain_root).unwrap();
+    let plain_ctx = ToolContext {
+        root: plain_root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(plain_root.clone())),
+        card_id: "card-1".to_string(),
+        owner: "A".to_string(),
+        services: ToolServices::default(),
+        board: None,
+        journal: None,
+    };
+    let failed = registry()
+        .call("git_diff", &json!({}), &plain_ctx, &egress())
+        .unwrap()
+        .output;
+    std::fs::remove_dir_all(&plain_root).ok();
+    assert!(
+        failed.contains("exit 129") || failed.contains("exit 128"),
+        "{failed}"
+    );
+}

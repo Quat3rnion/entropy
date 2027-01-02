@@ -549,10 +549,14 @@ impl ToolCheck {
                 .map(str::to_string)
         };
         let diagnostics_path = args["path"].as_str().filter(|s| !s.trim().is_empty());
+        let custom_command = args["command"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
         // The tool refuses without a manifest and runs nothing: ask nothing.
         let no_default = match name {
-            "tests" => arg("command").is_none(),
-            "diagnostics" => diagnostics_path.is_none(),
+            "tests" => custom_command.is_none(),
+            "diagnostics" => diagnostics_path.is_none() && custom_command.is_none(),
             _ => false,
         } && !ctx.root.join("Cargo.toml").is_file();
         if no_default {
@@ -580,8 +584,10 @@ impl ToolCheck {
         }
         let commands = match name {
             "managed_shell" | "resource_run" => arg("command"),
-            "tests" => arg("command").or_else(|| Some("cargo test --quiet".into())),
-            "diagnostics" if diagnostics_path.is_none() => Some("cargo check --quiet".into()),
+            "tests" => custom_command.or_else(|| Some("cargo test --quiet".into())),
+            "diagnostics" if diagnostics_path.is_none() => {
+                custom_command.or_else(|| Some("cargo check --quiet".into()))
+            }
             _ => None,
         };
         let mut normalized = Vec::new();
@@ -2795,6 +2801,111 @@ mod platform_tests {
         );
 
         std::env::remove_var("ENTROPY_UNIT_DEFAULT_GEM_KEY");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn diagnostics_command_evaluated_by_tool_check() {
+        let root = crate::controller::Controller::scratch("diag-perm");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = crate::tools::ToolContext {
+            root: root.clone(),
+            workspace: std::sync::Arc::new(crate::workspace::Workspace::new(root.clone())),
+            card_id: "card-1".into(),
+            owner: "worker".into(),
+            services: crate::tools::ToolServices {
+                project: Some("p".into()),
+                ..Default::default()
+            },
+            board: None,
+            journal: None,
+        };
+
+        let mut deny_rm = PermissionSet::new(ToolPermission::Allow);
+        deny_rm.rules.push(ToolRule::Ordered(OrderedRule {
+            tool: "diagnostics".into(),
+            permission: ToolPermission::Deny,
+            project: Some("p".into()),
+            literal: false,
+            resource: PermissionResource {
+                command: Some("rm*".into()),
+                ..Default::default()
+            },
+        }));
+        assert!(
+            ToolCheck::evaluate(
+                &deny_rm,
+                "diagnostics",
+                &serde_json::json!({"command": "rm -rf ."}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+        assert!(
+            !ToolCheck::evaluate(
+                &deny_rm,
+                "diagnostics",
+                &serde_json::json!({"command": "echo ok"}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
+        assert!(
+            !ToolCheck::evaluate(&deny_rm, "diagnostics", &serde_json::json!({}), &ctx)
+                .unwrap()
+                .denied
+        );
+
+        let mut ask_npm = PermissionSet::new(ToolPermission::Allow);
+        ask_npm.rules.push(ToolRule::Ordered(OrderedRule {
+            tool: "diagnostics".into(),
+            permission: ToolPermission::Ask,
+            project: Some("p".into()),
+            literal: false,
+            resource: PermissionResource {
+                command: Some("npm*".into()),
+                ..Default::default()
+            },
+        }));
+        assert!(!ToolCheck::evaluate(
+            &ask_npm,
+            "diagnostics",
+            &serde_json::json!({"command": "npm test"}),
+            &ctx,
+        )
+        .unwrap()
+        .ask
+        .is_empty());
+
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname='p'\n").unwrap();
+        let mut deny_cargo = PermissionSet::new(ToolPermission::Allow);
+        deny_cargo.rules.push(ToolRule::Ordered(OrderedRule {
+            tool: "diagnostics".into(),
+            permission: ToolPermission::Deny,
+            project: Some("p".into()),
+            literal: false,
+            resource: PermissionResource {
+                command: Some("cargo check*".into()),
+                ..Default::default()
+            },
+        }));
+        assert!(
+            ToolCheck::evaluate(&deny_cargo, "diagnostics", &serde_json::json!({}), &ctx)
+                .unwrap()
+                .denied
+        );
+        assert!(
+            !ToolCheck::evaluate(
+                &deny_cargo,
+                "diagnostics",
+                &serde_json::json!({"command": "echo ok"}),
+                &ctx,
+            )
+            .unwrap()
+            .denied
+        );
         std::fs::remove_dir_all(root).ok();
     }
 }

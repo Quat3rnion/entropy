@@ -41,3 +41,26 @@ fn a_short_output_is_unchanged() {
     assert_eq!(output.stdout, b"out");
     assert_eq!(output.stderr, b"err");
 }
+
+#[test]
+fn unconfined_detached_descendant_stops_draining_after_timeout() {
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "echo before-detach; setsid sh -c 'sleep 6' </dev/null & echo after-detach",
+    ]);
+    let start = std::time::Instant::now();
+    let (output, _) = command_output(&mut command, None, None, true).unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "drain waited too long: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        output.stdout.starts_with(b"before-detach\n")
+            && String::from_utf8_lossy(&output.stdout).contains("after-detach\n"),
+        "{:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
