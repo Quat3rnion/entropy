@@ -131,6 +131,10 @@ pub enum StopKind {
     Commentary,
     /// The output limit cut the reply.
     Truncated,
+    /// The prompt reached the model context window before the reply finished.
+    ContextExceeded,
+    /// The provider timed out on the server before the reply finished.
+    ServerTimeout,
     Refused,
     /// The reply holds nothing to act on.
     Empty,

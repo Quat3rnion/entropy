@@ -649,3 +649,479 @@ fn provider_retry_never_resends_after_provider_output() {
         "provider output blocks any replay"
     );
 }
+
+#[test]
+fn streamed_context_length_exceeded_triggers_compaction_instead_of_stream_incomplete() {
+    use crate::agent::{AgentLoop, InferenceRouter, ProjectPolicy};
+    use crate::provider_config::{AuthSource, ProviderProtocol};
+    use crate::tools::{ToolContext, ToolRegistry, ToolServices};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sse = |body: &str| {
+        tiny_http::Response::from_string(body.to_string()).with_header(
+            tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+        )
+    };
+
+    // 1. Direct check across OpenAI chat SSE, Anthropic SSE, and Responses SSE.
+    for (label, protocol, is_codex, payload) in [
+        (
+            "openai-chat",
+            ProviderProtocol::OpenAI,
+            false,
+            "event: error\ndata: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"maximum context length exceeded\"}}\n\n",
+        ),
+        (
+            "anthropic",
+            ProviderProtocol::Anthropic,
+            false,
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}\n\n",
+        ),
+        (
+            "responses",
+            ProviderProtocol::OpenAI,
+            true,
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Your input exceeds the context window\"}}}\n\n",
+        ),
+    ] {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let mut provider = ProviderStore::open_in_memory()
+            .unwrap()
+            .create_with_protocol(
+                "fixture",
+                ProviderKind::Local,
+                "model",
+                Some(&endpoint),
+                if is_codex {
+                    AuthSource::OAuth {
+                        preset: "codex".into(),
+                        context: None,
+                    }
+                } else {
+                    AuthSource::None
+                },
+                protocol,
+            )
+            .unwrap();
+        provider.max_retries = Some(0);
+        let body = payload.to_string();
+        std::thread::spawn(move || {
+            if let Ok(Some(mut req)) = server.recv_timeout(TEST_WAIT) {
+                let mut sink = String::new();
+                let _ = req.as_reader().read_to_string(&mut sink);
+                let _ = req.respond(sse(&body));
+            }
+        });
+        let io =
+            RequestIo::build(None, RequestIo::provider_client_for(Some(&provider)), None).unwrap();
+        let result = converse_with_provider_retry(
+            &io,
+            &provider,
+            None,
+            &[ModelMessage::User("hello".into())],
+            &[],
+            &mut |_| {},
+        );
+        assert!(
+            matches!(&result, Err(ChatModelError::Http(msg)) if msg.contains("context_length_exceeded")),
+            "{label}: expected ChatModelError::Http(context_length_exceeded), got {result:?}"
+        );
+    }
+
+    // 2. End-to-end AgentLoop compaction recovery on streamed Anthropic overflow.
+    let repo = crate::fixture::DisposableRepo::new("stream-overflow-compact");
+    repo.write(
+        "big.txt",
+        &"line of fixture text for compaction\n".repeat(400),
+    );
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", server.server_addr());
+    let provider = ProviderStore::open_in_memory()
+        .unwrap()
+        .create_with_protocol(
+            "fixture",
+            ProviderKind::Hosted,
+            "claude-test",
+            Some(&endpoint),
+            AuthSource::None,
+            ProviderProtocol::Anthropic,
+        )
+        .unwrap();
+    let bodies: Arc<Mutex<Vec<String>>> = Default::default();
+    let sink = bodies.clone();
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = step.clone();
+    let worker = std::thread::spawn(move || {
+        while let Ok(Some(mut req)) = server.recv_timeout(TEST_WAIT) {
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            sink.lock().unwrap().push(body);
+            let n = step_bg.fetch_add(1, Ordering::SeqCst);
+            let reply = match n {
+                0 => concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":0}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"read\",\"input\":{}}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"big.txt\\\"}\"}}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":10}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                ),
+                1 => "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long\"}}\n\n",
+                _ => concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":30,\"output_tokens\":0}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"recovered\"}}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                ),
+            };
+            let _ = req.respond(sse(reply));
+            if n >= 2 {
+                break;
+            }
+        }
+    });
+    let adapter = ProviderAdapter::new(provider, None, vec![], None);
+    let ctx = ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(crate::workspace::Workspace::new(repo.root.clone())),
+        card_id: "card-stream-overflow".into(),
+        owner: "worker".into(),
+        services: ToolServices::default(),
+        board: None,
+        journal: None,
+    };
+    let steps = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(adapter)]),
+        ToolRegistry::builtins(),
+    )
+    .run("read big.txt", ProjectPolicy::hosted(), &ctx)
+    .expect("streamed context_length_exceeded should compact and retry");
+    worker.join().unwrap();
+    let seen = bodies.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        3,
+        "expected tool call, overflow, compacted retry"
+    );
+    assert!(
+        seen[2].len() < seen[1].len(),
+        "retry request should be compacted: {} vs {}",
+        seen[2].len(),
+        seen[1].len()
+    );
+    assert!(!steps.is_empty());
+}
+
+#[test]
+fn anthropic_model_context_window_exceeded_compacts_instead_of_doubling_max_tokens() {
+    use crate::agent::{AgentLoop, InferenceRouter, ProjectPolicy};
+    use crate::provider_config::{AuthSource, ProviderProtocol};
+    use crate::tools::{ToolContext, ToolRegistry, ToolServices};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let run_case = |replies: Vec<Value>| {
+        let repo = crate::fixture::DisposableRepo::new("anthropic-stop-codes");
+        repo.write(
+            "big.txt",
+            &"line of fixture text for compaction\n".repeat(400),
+        );
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let endpoint = format!("http://{}", server.server_addr());
+        let provider = ProviderStore::open_in_memory()
+            .unwrap()
+            .create_with_protocol(
+                "fixture",
+                ProviderKind::Hosted,
+                "claude-test",
+                Some(&endpoint),
+                AuthSource::None,
+                ProviderProtocol::Anthropic,
+            )
+            .unwrap();
+        let seen: Arc<Mutex<Vec<Value>>> = Default::default();
+        let sink = seen.clone();
+        let count = Arc::new(AtomicUsize::new(0));
+        let srv = server.clone();
+        let worker = std::thread::spawn(move || {
+            for reply in replies {
+                let Ok(Some(mut req)) = srv.recv_timeout(TEST_WAIT) else {
+                    break;
+                };
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                sink.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&body).unwrap());
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+            }
+        });
+        let adapter = ProviderAdapter::new(provider, None, vec![], None);
+        let ctx = ToolContext {
+            root: repo.root.clone(),
+            workspace: Arc::new(crate::workspace::Workspace::new(repo.root.clone())),
+            card_id: "card-anthropic-stop".into(),
+            owner: "worker".into(),
+            services: ToolServices::default(),
+            board: None,
+            journal: None,
+        };
+        let result = AgentLoop::new(
+            InferenceRouter::new(vec![Box::new(adapter)]),
+            ToolRegistry::builtins(),
+        )
+        .run("read big.txt", ProjectPolicy::hosted(), &ctx);
+        server.unblock();
+        worker.join().unwrap();
+        let sent = seen.lock().unwrap().clone();
+        (result, sent)
+    };
+
+    let read_big = json!({
+        "content": [{"type":"tool_use","id":"c1","name":"read","input":{"path":"big.txt"}}],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 50, "output_tokens": 10}
+    });
+    let ctx_exceeded = json!({
+        "content": [
+            {"type":"text","text":"partial answer"},
+            {"type":"tool_use","id":"bad","name":"read","input":{"path":"missing.txt"}}
+        ],
+        "stop_reason": "model_context_window_exceeded",
+        "usage": {"input_tokens": 1000, "output_tokens": 20}
+    });
+    let done = json!({
+        "content": [{"type":"text","text":"recovered"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 200, "output_tokens": 5}
+    });
+
+    // Case 1: single model_context_window_exceeded compacts and keeps max_tokens unchanged.
+    let (result, sent) = run_case(vec![read_big.clone(), ctx_exceeded.clone(), done]);
+    assert!(result.is_ok(), "expected compaction recovery: {result:?}");
+    assert_eq!(sent.len(), 3, "partial tool_use must not run: {sent:?}");
+    assert_eq!(
+        sent[2]["max_tokens"], sent[1]["max_tokens"],
+        "model_context_window_exceeded must not double max_tokens"
+    );
+    assert!(
+        sent[2]["messages"].to_string().len() < sent[1]["messages"].to_string().len(),
+        "expected compacted prompt on retry"
+    );
+
+    // Case 2: repeated model_context_window_exceeded stops cleanly without doubling max_tokens.
+    let (result, sent) = run_case(vec![read_big, ctx_exceeded.clone(), ctx_exceeded]);
+    assert!(result.is_err(), "repeated context overflow must fail");
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[2]["max_tokens"], sent[1]["max_tokens"]);
+
+    // Case 3: server_timeout must not double max_tokens or blame output length.
+    let timeout_reply = json!({
+        "content": [
+            {"type":"text","text":"partial before timeout"},
+            {"type":"tool_use","id":"bad","name":"read","input":{"path":"missing.txt"}}
+        ],
+        "stop_reason": "server_timeout",
+        "usage": {"input_tokens": 50, "output_tokens": 20}
+    });
+    let (result, sent) = run_case(vec![timeout_reply]);
+    assert_eq!(
+        sent.len(),
+        1,
+        "server_timeout must not retry with doubled max_tokens"
+    );
+    let err = format!("{result:?}").to_ascii_lowercase();
+    assert!(
+        err.contains("server") && err.contains("tim"),
+        "expected server timeout error, got {result:?}"
+    );
+    assert!(
+        !err.contains("output limit") && !err.contains("output token limit"),
+        "server_timeout must not blame output length: {result:?}"
+    );
+}
+
+#[test]
+fn http_429_sets_rejected_before_inference_true_and_allows_failover() {
+    use crate::provider_config::AuthSource;
+
+    let status_error_for = |status: u16, headers: &[(&str, &str)]| {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        std::thread::spawn(move || {
+            if let Ok(Some(req)) = server.recv_timeout(TEST_WAIT) {
+                let mut response =
+                    tiny_http::Response::from_string(r#"{"error":{"message":"slow down"}}"#)
+                        .with_status_code(tiny_http::StatusCode(status));
+                for (k, v) in headers {
+                    response = response.with_header(tiny_http::Header::from_bytes(k, v).unwrap());
+                }
+                let _ = req.respond(response);
+            }
+        });
+        let io = RequestIo::build(None, RequestIo::provider_client_for(None), None).unwrap();
+        let response = io
+            .run(|| io.client.post(endpoint).send())
+            .expect("HTTP response");
+        request_status_error(&io, response, None)
+    };
+
+    // 1. Plain 429 Transient sets rejected_before_inference: true.
+    let err = status_error_for(429, &[]);
+    assert!(
+        matches!(
+            err,
+            ChatModelError::Transient {
+                rejected_before_inference: true,
+                ..
+            }
+        ),
+        "expected 429 Transient with rejected_before_inference=true, got {err:?}"
+    );
+    assert!(err.rejected_before_inference());
+
+    // 2. 429 with x-should-retry: false returns RetryRefused with rejected_before_inference: true.
+    let err = status_error_for(429, &[("x-should-retry", "false")]);
+    assert!(
+        matches!(
+            err,
+            ChatModelError::RetryRefused {
+                status: 429,
+                rejected_before_inference: true
+            }
+        ),
+        "expected RetryRefused(429, true), got {err:?}"
+    );
+    assert!(err.rejected_before_inference());
+
+    // 3. Cancellation observing HTTP 429 does not record phantom prompt tokens.
+    {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let sessions = crate::sessions::SessionRegistry::open_in_memory().unwrap();
+        let session = sessions.create("test", "project", "429-cancel").unwrap();
+        let token = crate::subagents::Cancellation::new(&sessions, &session.id);
+        let provider = ProviderStore::open_in_memory()
+            .unwrap()
+            .create(
+                "fixture",
+                ProviderKind::Local,
+                "m",
+                Some(&endpoint),
+                AuthSource::None,
+            )
+            .unwrap();
+        let adapter = ProviderAdapter::new(provider, None, vec![], None).with_cancellation(token);
+        let record = adapter.record();
+        let res = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                if let Ok(Some(mut req)) = server.recv_timeout(TEST_WAIT) {
+                    let mut sink = String::new();
+                    let _ = req.as_reader().read_to_string(&mut sink);
+                    sessions.stop(&session.id, None).unwrap();
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(r#"{"error":{"message":"slow down"}}"#)
+                            .with_status_code(tiny_http::StatusCode(429))
+                            .with_header(
+                                tiny_http::Header::from_bytes("x-should-retry", "false").unwrap(),
+                            ),
+                    );
+                }
+            });
+            adapter.infer(&[ModelMessage::User("long prompt ".repeat(100))])
+        });
+        assert!(res.is_err());
+        let rec = record.lock().unwrap();
+        assert_eq!(
+            rec.sample.input_tokens, 0,
+            "cancelled 429 must not bill phantom prompt tokens: {:?}",
+            rec.sample
+        );
+    }
+
+    // 4. Failover triggers on RetryRefused(429, true) but NOT on RetryRefused(503, false).
+    for (status, should_failover) in [(429u16, true), (503u16, false)] {
+        let primary_srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let primary_url = format!("http://{}", primary_srv.server_addr());
+        let fallback_srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let fallback_url = format!("http://{}", fallback_srv.server_addr());
+        std::thread::spawn(move || {
+            if let Ok(Some(mut req)) = primary_srv.recv_timeout(TEST_WAIT) {
+                let mut sink = String::new();
+                let _ = req.as_reader().read_to_string(&mut sink);
+                let _ = req.respond(
+                    tiny_http::Response::from_string(r#"{"error":{"message":"refused retry"}}"#)
+                        .with_status_code(tiny_http::StatusCode(status))
+                        .with_header(
+                            tiny_http::Header::from_bytes("x-should-retry", "false").unwrap(),
+                        ),
+                );
+            }
+        });
+        std::thread::spawn(move || {
+            if let Ok(Some(mut req)) = fallback_srv.recv_timeout(Duration::from_secs(2)) {
+                let mut sink = String::new();
+                let _ = req.as_reader().read_to_string(&mut sink);
+                let _ = req.respond(tiny_http::Response::from_string(
+                    r#"{"choices":[{"message":{"content":"from fallback"},"finish_reason":"stop"}]}"#,
+                ));
+            }
+        });
+        let providers = Arc::new(ProviderStore::open_in_memory().unwrap());
+        let primary = providers
+            .create(
+                "p1",
+                ProviderKind::Hosted,
+                "m1",
+                Some(&primary_url),
+                AuthSource::None,
+            )
+            .unwrap();
+        let fallback = providers
+            .create(
+                "p2",
+                ProviderKind::Hosted,
+                "m2",
+                Some(&fallback_url),
+                AuthSource::None,
+            )
+            .unwrap();
+        let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
+        let queue = Arc::new(crate::provider_queue::ProviderQueue::open_in_memory().unwrap());
+        let permit = gate.try_acquire_owned(&primary.id).unwrap();
+        let adapter = ProviderAdapter::new(primary, None, vec![], None).with_failover(
+            permit,
+            Failover {
+                providers,
+                gate,
+                queue,
+                local_only: false,
+            },
+            vec![ModelTarget {
+                provider_id: fallback.id,
+                model: "m2".into(),
+            }],
+        );
+        let result = adapter.infer(&[ModelMessage::User("hi".into())]);
+        if should_failover {
+            assert!(
+                matches!(result, Ok(ModelResponse::ModelSwitched { .. })),
+                "expected failover on RetryRefused({status}, true), got {result:?}"
+            );
+            let second = adapter.infer(&[ModelMessage::User("hi".into())]);
+            assert!(
+                matches!(second, Ok(ModelResponse::Text(ref t)) if t == "from fallback"),
+                "{second:?}"
+            );
+        } else {
+            assert!(
+                result.is_err(),
+                "must not fail over on RetryRefused({status}, false): {result:?}"
+            );
+        }
+    }
+}

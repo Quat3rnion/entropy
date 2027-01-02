@@ -752,6 +752,8 @@ fn every_anthropic_stop_reason_has_a_stop_kind() {
         ("schema_enforcement_failed", StopKind::Unknown),
         ("something_new", StopKind::Unknown),
         ("pause_turn", StopKind::Commentary),
+        ("model_context_window_exceeded", StopKind::ContextExceeded),
+        ("server_timeout", StopKind::ServerTimeout),
         ("end_turn", StopKind::Final),
     ] {
         let (response, reply) = stop_of(
@@ -761,24 +763,24 @@ fn every_anthropic_stop_reason_has_a_stop_kind() {
         assert_eq!(reply.unwrap().stop, stop, "{reason}");
         assert_eq!(
             matches!(response, ModelResponse::Text(_)),
-            matches!(stop, StopKind::Refused | StopKind::Unknown),
+            matches!(
+                stop,
+                StopKind::Refused
+                    | StopKind::Unknown
+                    | StopKind::ContextExceeded
+                    | StopKind::ServerTimeout
+            ),
             "{reason}: {response:?}"
         );
     }
-    for reason in [
-        "model_context_window_exceeded",
-        "server_timeout",
-        "max_tokens",
-    ] {
-        let (response, _) = stop_of(
-            ProviderProtocol::Anthropic,
-            json!({"content":partial,"stop_reason":reason}),
-        );
-        assert!(
-            matches!(response, ModelResponse::Truncated(_)),
-            "{reason}: {response:?}"
-        );
-    }
+    let (response, _) = stop_of(
+        ProviderProtocol::Anthropic,
+        json!({"content":partial,"stop_reason":"max_tokens"}),
+    );
+    assert!(
+        matches!(response, ModelResponse::Truncated(_)),
+        "max_tokens: {response:?}"
+    );
 }
 
 #[test]

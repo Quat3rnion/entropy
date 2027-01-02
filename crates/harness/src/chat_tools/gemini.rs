@@ -173,7 +173,7 @@ pub(super) fn gemini(
             .is_some_and(|reason| reason != "STOP"),
     );
     let (truncated, stop) = wire::gemini_stop(&parsed);
-    let mut acc = Accumulator::new(sink);
+    let mut acc = Accumulator::new_for_inline_think(sink, false);
     let mut tool_calls = Vec::new();
     for part in parsed["candidates"][0]["content"]["parts"]
         .as_array()

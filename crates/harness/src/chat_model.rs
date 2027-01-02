@@ -956,6 +956,7 @@ impl ChatEvent {
 struct ThinkSplitter {
     pending: String,
     inside: bool,
+    saw_open: bool,
 }
 
 impl ThinkSplitter {
@@ -972,6 +973,9 @@ impl ThinkSplitter {
                 let before: String = self.pending[..at].to_string();
                 self.emit(&before, &mut out);
                 self.pending = self.pending[at + tag.len()..].to_string();
+                if !self.inside {
+                    self.saw_open = true;
+                }
                 self.inside = !self.inside;
                 continue;
             }
@@ -1011,24 +1015,31 @@ impl ThinkSplitter {
 /// each one to the caller.
 pub(crate) struct Accumulator<'a> {
     sink: &'a mut dyn FnMut(ChatEvent),
-    splitter: ThinkSplitter,
+    splitter: Option<ThinkSplitter>,
     text: String,
     thinking: String,
 }
 
 impl<'a> Accumulator<'a> {
-    pub(crate) fn new(sink: &'a mut dyn FnMut(ChatEvent)) -> Self {
+    pub(crate) fn new_for_inline_think(
+        sink: &'a mut dyn FnMut(ChatEvent),
+        inline_think: bool,
+    ) -> Self {
         Self {
             sink,
-            splitter: ThinkSplitter::default(),
+            splitter: inline_think.then(ThinkSplitter::default),
             text: String::new(),
             thinking: String::new(),
         }
     }
 
     pub(crate) fn content(&mut self, chunk: &str) {
-        for event in self.splitter.feed(chunk) {
-            self.push(event);
+        if let Some(splitter) = &mut self.splitter {
+            for event in splitter.feed(chunk) {
+                self.push(event);
+            }
+        } else if !chunk.is_empty() {
+            self.push(ChatEvent::Delta(chunk.to_string()));
         }
     }
 
@@ -1048,22 +1059,25 @@ impl<'a> Accumulator<'a> {
     }
 
     pub(crate) fn finish(mut self, sample: UsageSample) -> Completion {
-        for event in self.splitter.finish() {
-            self.push(event);
-        }
-        // Some local reasoning templates (e.g. Qwen3/DeepSeek-R1/Nemotron)
-        // prefill `<think>\n` in the prompt so the generated completion
-        // contains only a closing `</think>` tag. Separate that prefilled
-        // chain-of-thought from the final answer text.
-        if let Some((prefix, rest)) = self.text.rsplit_once(ThinkSplitter::CLOSE) {
-            let prefix = prefix.trim();
-            if !prefix.is_empty() {
-                if !self.thinking.is_empty() {
-                    self.thinking.push('\n');
-                }
-                self.thinking.push_str(prefix);
+        if let Some(splitter) = &mut self.splitter {
+            let saw_open = splitter.saw_open;
+            for event in splitter.finish() {
+                self.push(event);
             }
-            self.text = rest.to_owned();
+            // Some local reasoning templates (e.g. Qwen3/DeepSeek-R1/Nemotron)
+            // prefill `<think>\n` in the prompt so the generated completion
+            // contains only a closing `</think>` tag. Separate that prefilled
+            // chain-of-thought from the final answer text only when no native
+            // reasoning and no `<think>` opening tag were already seen.
+            if self.thinking.is_empty() && !saw_open {
+                if let Some((prefix, rest)) = self.text.rsplit_once(ThinkSplitter::CLOSE) {
+                    let prefix = prefix.trim();
+                    if !prefix.is_empty() {
+                        self.thinking.push_str(prefix);
+                    }
+                    self.text = rest.to_owned();
+                }
+            }
         }
         Completion {
             text: self.text.trim_start().to_string(),
@@ -1708,7 +1722,8 @@ fn complete_openai(
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
     let message = &parsed["choices"][0]["message"];
     let mut ignore = |_event: ChatEvent| {};
-    let mut acc = Accumulator::new(&mut ignore);
+    let mut acc =
+        Accumulator::new_for_inline_think(&mut ignore, provider.kind == ProviderKind::Local);
     for key in ["reasoning_content", "reasoning"] {
         if let Some(text) = message[key].as_str() {
             acc.reasoning(text);
@@ -1779,14 +1794,12 @@ fn complete_anthropic(
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
     let text = parsed["content"]
         .as_array()
-        .and_then(|blocks| {
-            blocks
-                .iter()
-                .find(|block| block["type"] == "text")
-                .and_then(|block| block["text"].as_str())
-        })
-        .unwrap_or("")
-        .to_string();
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
     let input = parsed["usage"]["input_tokens"].as_u64().unwrap_or(0);
     let output = parsed["usage"]["output_tokens"].as_u64().unwrap_or(0);
     let cache = parsed["usage"]["cache_read_input_tokens"]
@@ -1854,16 +1867,12 @@ fn complete_gemini_chat(
     let parsed = oauth::gemini_response(provider, &parsed);
     let text = parsed["candidates"][0]["content"]["parts"]
         .as_array()
-        .and_then(|parts| {
-            parts
-                .iter()
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .first()
-                .cloned()
-        })
-        .unwrap_or_default()
-        .to_string();
+        .into_iter()
+        .flatten()
+        .filter(|part| part["thought"].as_bool() != Some(true))
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
     let input = parsed["usageMetadata"]["promptTokenCount"]
         .as_u64()
         .unwrap_or(0);

@@ -781,6 +781,10 @@ impl ModelAdapter for ProviderAdapter {
                                 | ChatModelError::NotSent
                                 | ChatModelError::Quota { partial: false, .. }
                                 | ChatModelError::Auth(_)
+                                | ChatModelError::RetryRefused {
+                                    rejected_before_inference: true,
+                                    ..
+                                }
                         )
                     }) {
                         // Release A before acquiring B, including when the

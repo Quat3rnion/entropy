@@ -255,7 +255,8 @@ pub(super) fn openai(
         first.observe(&event);
         sink(event);
     };
-    let mut acc = Accumulator::new(&mut observe);
+    let mut acc =
+        Accumulator::new_for_inline_think(&mut observe, provider.kind == ProviderKind::Local);
     let mut sample = UsageSample::default();
     let mut reasoning_tokens = 0;
     let mut reported = ReportedUsage::default();
@@ -781,7 +782,7 @@ pub(super) fn responses(
         first.observe(&event);
         sink(event);
     };
-    let mut acc = Accumulator::new(&mut observe);
+    let mut acc = Accumulator::new_for_inline_think(&mut observe, false);
     let mut calls = Vec::new();
     let mut reply = Reply {
         key: replay_key(provider),

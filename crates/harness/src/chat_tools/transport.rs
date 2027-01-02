@@ -173,8 +173,7 @@ pub(super) fn request_status_error(
         return ChatModelError::RetryRefused {
             status,
             rejected_before_inference: matches!(kind, FailureKind::QuotaRateLimited(_))
-                || status == 401
-                || status == 402,
+                || matches!(status, 401 | 402 | 429),
         };
     }
     match kind {
@@ -205,7 +204,7 @@ pub(super) fn request_status_error(
         FailureKind::Transient => ChatModelError::Transient {
             message,
             retry_after,
-            rejected_before_inference: status == 402,
+            rejected_before_inference: matches!(status, 402 | 429),
         },
         FailureKind::Permanent if should_retry == Some(true) => ChatModelError::Transient {
             message,
@@ -609,9 +608,14 @@ pub(super) fn check_stream(
 ) -> Result<(), ChatModelError> {
     match end {
         Ok(done) if done || protocol_end => Ok(()),
-        // Explicit post-acceptance quota and policy errors remain actionable,
+        // Explicit post-acceptance quota, policy, and HTTP errors (such as
+        // streamed context_length_exceeded or cancellation) remain actionable,
         // but cannot authorize another request.
-        Err(error @ (ChatModelError::Quota { .. } | ChatModelError::Policy)) => Err(error),
+        Err(
+            error @ (ChatModelError::Quota { .. }
+            | ChatModelError::Policy
+            | ChatModelError::Http(_)),
+        ) => Err(error),
         _ => Err(ChatModelError::StreamIncomplete),
     }
 }

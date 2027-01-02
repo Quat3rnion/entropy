@@ -593,3 +593,222 @@ mod request_form_tests {
         assert!(matches!(read(&provider), Err(ChatModelError::Timeout)));
     }
 }
+
+#[cfg(test)]
+mod think_splitter_and_completion_tests {
+    use super::*;
+    use crate::provider_config::{AuthSource, ProviderProtocol};
+
+    const TEST_WAIT: Duration = Duration::from_secs(60);
+
+    fn serve_once(body: String, event_stream: bool) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        std::thread::spawn(move || {
+            if let Ok(Some(mut req)) = server.recv_timeout(TEST_WAIT) {
+                let mut sink = String::new();
+                let _ = req.as_reader().read_to_string(&mut sink);
+                let mut resp = tiny_http::Response::from_string(body);
+                if event_stream {
+                    resp = resp.with_header(
+                        tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+                    );
+                }
+                let _ = req.respond(resp);
+            }
+        });
+        endpoint
+    }
+
+    fn make_provider(
+        kind: ProviderKind,
+        protocol: ProviderProtocol,
+        endpoint: &str,
+    ) -> ProviderConfig {
+        ProviderStore::open_in_memory()
+            .unwrap()
+            .create_with_protocol(
+                "fixture",
+                kind,
+                "model",
+                Some(endpoint),
+                AuthSource::None,
+                protocol,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn think_splitter_does_not_corrupt_hosted_answers_mentioning_think_tags() {
+        let answer = "Use </think> to close";
+
+        // Hosted OpenAI chat completions (non-streaming and streaming).
+        let ep = serve_once(
+            json!({"choices":[{"message":{"content": answer},"finish_reason":"stop"}]}).to_string(),
+            false,
+        );
+        let p = make_provider(ProviderKind::Hosted, ProviderProtocol::OpenAI, &ep);
+        let completion = crate::chat_model::complete(
+            &p,
+            None,
+            "sys",
+            &[crate::chat_model::ChatMessage::user("hi")],
+        )
+        .unwrap();
+        assert_eq!(completion.text, answer, "hosted complete_openai");
+        assert_eq!(completion.thinking, "");
+
+        let ep = serve_once(
+            format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{answer}\"}}}}]}}\n\ndata: [DONE]\n\n"
+            ),
+            true,
+        );
+        let p = make_provider(ProviderKind::Hosted, ProviderProtocol::OpenAI, &ep);
+        let turn = converse(
+            &p,
+            None,
+            &[ModelMessage::User("hi".into())],
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(turn.text, answer, "hosted openai sse");
+        assert_eq!(turn.thinking, "");
+
+        // Hosted Anthropic Messages API.
+        let ep = serve_once(
+            format!(
+                concat!(
+                    "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":5,\"output_tokens\":0}}}}}}\n\n",
+                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"{answer}\"}}}}\n\n",
+                    "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":4}}}}\n\n",
+                    "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                ),
+                answer = answer
+            ),
+            true,
+        );
+        let p = make_provider(ProviderKind::Hosted, ProviderProtocol::Anthropic, &ep);
+        let turn = converse(
+            &p,
+            None,
+            &[ModelMessage::User("hi".into())],
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(turn.text, answer, "hosted anthropic");
+        assert_eq!(turn.thinking, "");
+
+        // Hosted Gemini generateContent API.
+        let ep = serve_once(
+            json!({
+                "candidates":[{"content":{"parts":[{"text": answer}]},"finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":4}
+            })
+            .to_string(),
+            false,
+        );
+        let p = make_provider(ProviderKind::Hosted, ProviderProtocol::Gemini, &ep);
+        let turn = converse(
+            &p,
+            None,
+            &[ModelMessage::User("hi".into())],
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(turn.text, answer, "hosted gemini");
+        assert_eq!(turn.thinking, "");
+
+        // Local OpenAI-compat with native reasoning_content must not trigger prefilled </think>.
+        let ep = serve_once(
+            json!({"choices":[{"message":{"reasoning_content":"native thought","content": answer},"finish_reason":"stop"}]}).to_string(),
+            false,
+        );
+        let p = make_provider(ProviderKind::Local, ProviderProtocol::OpenAI, &ep);
+        let turn = converse(
+            &p,
+            None,
+            &[ModelMessage::User("hi".into())],
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(turn.text, answer, "local with native reasoning_content");
+        assert_eq!(turn.thinking, "native thought");
+
+        // Local OpenAI-compat with explicit <think></think> must not trigger prefilled </think> fallback.
+        let ep = serve_once(
+            json!({"choices":[{"message":{"content": "<think></think>Use </think> to close"},"finish_reason":"stop"}]}).to_string(),
+            false,
+        );
+        let p = make_provider(ProviderKind::Local, ProviderProtocol::OpenAI, &ep);
+        let turn = converse(
+            &p,
+            None,
+            &[ModelMessage::User("hi".into())],
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            turn.text, answer,
+            "local with explicit empty <think></think>"
+        );
+        assert_eq!(turn.thinking, "");
+    }
+
+    #[test]
+    fn complete_gemini_chat_skips_thought_parts_and_joins_multi_part_text() {
+        let ep = serve_once(
+            json!({
+                "candidates":[{"content":{"parts":[
+                    {"text":"secret chain of thought","thought":true},
+                    {"text":"Hello, "},
+                    {"text":"world!"}
+                ]}}],
+                "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":5}
+            })
+            .to_string(),
+            false,
+        );
+        let p = make_provider(ProviderKind::Hosted, ProviderProtocol::Gemini, &ep);
+        let completion = crate::chat_model::complete(
+            &p,
+            Some("fixture-key"),
+            "sys",
+            &[crate::chat_model::ChatMessage::user("hi")],
+        )
+        .unwrap();
+        assert_eq!(completion.text, "Hello, world!");
+        assert_eq!(completion.thinking, "");
+    }
+
+    #[test]
+    fn complete_anthropic_joins_multi_block_text() {
+        let ep = serve_once(
+            json!({
+                "content":[
+                    {"type":"thinking","thinking":"internal"},
+                    {"type":"text","text":"Part one. "},
+                    {"type":"text","text":"Part two."}
+                ],
+                "usage":{"input_tokens":8,"output_tokens":6}
+            })
+            .to_string(),
+            false,
+        );
+        let p = make_provider(ProviderKind::Hosted, ProviderProtocol::Anthropic, &ep);
+        let completion = crate::chat_model::complete(
+            &p,
+            Some("fixture-key"),
+            "sys",
+            &[crate::chat_model::ChatMessage::user("hi")],
+        )
+        .unwrap();
+        assert_eq!(completion.text, "Part one. Part two.");
+        assert_eq!(completion.thinking, "");
+    }
+}

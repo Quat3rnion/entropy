@@ -137,9 +137,9 @@ pub(crate) fn mark_history(messages: &mut [Value], operators: &[(usize, usize)])
 /// Whether the reply stopped at a limit, and why it stopped otherwise.
 pub(crate) fn anthropic_stop(reason: Option<&str>) -> (bool, StopKind) {
     let stop = match reason {
-        Some("max_tokens" | "model_context_window_exceeded" | "server_timeout") => {
-            return (true, StopKind::Truncated)
-        }
+        Some("max_tokens") => return (true, StopKind::Truncated),
+        Some("model_context_window_exceeded") => return (false, StopKind::ContextExceeded),
+        Some("server_timeout") => return (false, StopKind::ServerTimeout),
         None | Some("end_turn" | "stop_sequence" | "tool_use") => StopKind::Final,
         Some("pause_turn") => StopKind::Commentary,
         Some("refusal") => StopKind::Refused,

@@ -1562,6 +1562,7 @@ impl AgentLoop {
 
                     let direct = first_task.is_some();
                     started = true;
+                    let mut retried_context = false;
                     let response = if let Some(call) = first_task.take() {
                         ModelResponse::ToolCalls(vec![call])
                     } else {
@@ -1666,7 +1667,7 @@ impl AgentLoop {
                             retry_context_from = Some((sent_tokens, result.unwrap_err()));
                             continue;
                         }
-                        retry_context = false;
+                        retried_context = std::mem::take(&mut retry_context);
                         match result {
                             Ok(response) => response,
                             Err(error) => {
@@ -1769,12 +1770,49 @@ impl AgentLoop {
                             continue;
                         }
                         ModelResponse::Text(text) => {
-                            consecutive_cutoffs = 0;
-                            result_floor = 0;
                             // Scripted adapters describe no reply.
                             let reply = adapter.take_reply();
                             let described = reply.is_some();
                             let reply = reply.unwrap_or_default();
+                            if reply.stop == StopKind::ContextExceeded {
+                                adapter.take_partial();
+                                let error = AgentError::Tool(
+                                    "The model reached its context window before finishing the response.".into(),
+                                );
+                                if !retried_context {
+                                    retry_context = true;
+                                    retry_context_from = Some((sent_tokens, error));
+                                    continue;
+                                }
+                                if corrections.failed(
+                                    &options,
+                                    session_scope,
+                                    cancellation.as_ref(),
+                                    &error,
+                                )? {
+                                    turn_complete = true;
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                            if reply.stop == StopKind::ServerTimeout {
+                                adapter.take_partial();
+                                let error = AgentError::Tool(
+                                    "The provider timed out on the server before finishing the response.".into(),
+                                );
+                                if corrections.failed(
+                                    &options,
+                                    session_scope,
+                                    cancellation.as_ref(),
+                                    &error,
+                                )? {
+                                    turn_complete = true;
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                            consecutive_cutoffs = 0;
+                            result_floor = 0;
                             let blank = reply.stop == StopKind::Empty
                                 || described
                                     && reply.stop == StopKind::Final

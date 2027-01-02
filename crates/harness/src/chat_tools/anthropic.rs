@@ -188,7 +188,7 @@ pub(super) fn anthropic(
         first.observe(&event);
         sink(event);
     };
-    let mut acc = Accumulator::new(&mut observe);
+    let mut acc = Accumulator::new_for_inline_think(&mut observe, false);
     let mut sample = UsageSample::default();
     // block index -> (id, name, partial json)
     let mut reported = ReportedUsage::default();
@@ -349,8 +349,11 @@ pub(super) fn anthropic(
     }
     let mut reply = anthropic_reply(replay_key(provider), blocks.into_values().collect());
     let (truncated, stop) = wire::anthropic_stop(stop_reason.as_deref());
-    // Never run a call of a refused or unexplained reply.
-    if matches!(stop, StopKind::Refused | StopKind::Unknown) {
+    // Never run a call of a refused, unexplained, context-exceeded, or timed-out reply.
+    if matches!(
+        stop,
+        StopKind::Refused | StopKind::Unknown | StopKind::ContextExceeded | StopKind::ServerTimeout
+    ) {
         calls.clear();
         reply.items.clear();
     }
