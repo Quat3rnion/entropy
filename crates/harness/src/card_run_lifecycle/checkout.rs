@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
 };
 
 pub(crate) const CHECKOUT_BUSY: &str =
@@ -78,7 +78,7 @@ impl CheckoutGuard {
         } else {
             directory
         };
-        let mut active = ACTIVE.lock().map_err(|error| error.to_string())?;
+        let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(active.insert(path.clone()).then(|| Self {
             path,
             intent: None,
@@ -182,7 +182,7 @@ impl CheckoutGuard {
         if edits.is_empty() {
             return Ok(());
         }
-        let _write = INTENT_WRITE.lock().map_err(|e| e.to_string())?;
+        let _write = INTENT_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
         let mut intent: Intent =
             serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
@@ -241,7 +241,7 @@ impl CheckoutGuard {
             if plain.lock().map_err(|e| e.to_string())?.contains(&rel) {
                 return Ok(());
             }
-            let _write = INTENT_WRITE.lock().map_err(|e| e.to_string())?;
+            let _write = INTENT_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(contents) = read_optional(&intent_path)? else {
                 return Ok(());
             };
@@ -323,7 +323,7 @@ impl CheckBaseline<'_> {
             return Ok(());
         }
         // Keep the ignored-file fence and retry edits recorded while the card ran.
-        let _write = INTENT_WRITE.lock().map_err(|e| e.to_string())?;
+        let _write = INTENT_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
         let mut intent = match read_optional(self.path)? {
             Some(contents) => {
                 serde_json::from_slice::<Intent>(&contents).map_err(|error| error.to_string())?
@@ -337,9 +337,10 @@ impl CheckBaseline<'_> {
 
 impl Drop for CheckoutGuard {
     fn drop(&mut self) {
-        if let Ok(mut active) = ACTIVE.lock() {
-            active.remove(&self.path);
-        }
+        ACTIVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.path);
     }
 }
 
@@ -511,4 +512,54 @@ fn open_checkout_file(root: &Path, file: &Path) -> std::io::Result<std::fs::File
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn open_checkout_file(root: &Path, file: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(root.join(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CheckoutGuard, ACTIVE, INTENT_WRITE};
+    use crate::attribution::Delta;
+    use crate::fixture::DisposableRepo;
+    use crate::types::revision_of;
+
+    #[test]
+    fn checkout_guard_recovers_from_poisoned_active_and_intent_write() {
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = ACTIVE.lock().unwrap();
+            panic!("poison ACTIVE");
+        });
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = INTENT_WRITE.lock().unwrap();
+            panic!("poison INTENT_WRITE");
+        });
+
+        let repo = DisposableRepo::new("checkout-poison");
+        let state = DisposableRepo::new("checkout-poison-state");
+        let mut guard = CheckoutGuard::claim(&repo.root)
+            .expect("claim must recover from poisoned ACTIVE")
+            .expect("checkout must be free");
+        assert!(guard
+            .check_owner(&state.root, "card-1", true)
+            .unwrap()
+            .is_none());
+        guard.persist().unwrap();
+        let delta = Delta {
+            card_id: "card-1".into(),
+            path: "app.rs".into(),
+            owner: "worker".into(),
+            claim_generation: 0,
+            base_revision: revision_of(b"old"),
+            result_revision: revision_of(b"new"),
+            after: "new".into(),
+            recorded_at: chrono::Utc::now(),
+        };
+        guard
+            .retain_edits(&repo.root, &[delta])
+            .expect("retain_edits must recover from poisoned INTENT_WRITE");
+        drop(guard);
+
+        let reclaimed = CheckoutGuard::claim(&repo.root)
+            .expect("claim after drop must succeed")
+            .expect("drop must release ACTIVE even when poisoned");
+        drop(reclaimed);
+    }
 }

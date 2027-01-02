@@ -410,12 +410,50 @@ impl GitMode {
     }
 }
 
-fn checkout(
-    repo: &DisposableRepo,
+struct VerifierCheckout<'a> {
+    repo: &'a DisposableRepo,
+    dir: PathBuf,
+    cleaned: bool,
+}
+
+impl<'a> VerifierCheckout<'a> {
+    fn remove(mut self) -> Result<(), String> {
+        self.cleaned = true;
+        remove_checkout(self.repo, &self.dir)
+    }
+}
+
+impl std::ops::Deref for VerifierCheckout<'_> {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl AsRef<Path> for VerifierCheckout<'_> {
+    fn as_ref(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for VerifierCheckout<'_> {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            self.cleaned = true;
+            if remove_checkout(self.repo, &self.dir).is_err() {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+    }
+}
+
+fn checkout<'a>(
+    repo: &'a DisposableRepo,
     label: &str,
     revision: &str,
     mode: GitMode,
-) -> Result<PathBuf, String> {
+) -> Result<VerifierCheckout<'a>, String> {
     let path = crate::types::scratch_root().join(format!("{label}-{}", Uuid::new_v4()));
     crate::execution::add_worktree(
         &repo.root,
@@ -425,7 +463,11 @@ fn checkout(
         revision,
     )
     .map_err(|error| format!("create verifier checkout: {}", output_tail(&error)))?;
-    Ok(path)
+    Ok(VerifierCheckout {
+        repo,
+        dir: path,
+        cleaned: false,
+    })
 }
 
 /// Verify a card in two clean checkouts: the untouched base and the base plus
@@ -515,7 +557,7 @@ pub(crate) fn seal_without_checks(
         let revision = seal_candidate(&dir, &base, card_id, deltas, false, mode)?;
         Ok((patch, revision))
     })();
-    let cleaned = remove_checkout(repo, &dir);
+    let cleaned = dir.remove();
     let (patch, revision) = result?;
     cleaned?;
     Ok((
@@ -613,7 +655,7 @@ pub(crate) fn verify_at_revision(
         };
         Ok((Some((base, (check, output, log))), patch, revision))
     })();
-    let cleanup = remove_checkout(repo, &candidate_dir);
+    let cleanup = candidate_dir.remove();
     let (checks, patch, sealed) = checked?;
     cleanup?;
     check_cancel(cancel)?;
@@ -841,7 +883,7 @@ fn check_revision(
     // Verify a fresh checkout of the same commit the publisher will push.
     let dir = checkout(repo, "verify-sealed", sha, mode)?;
     let checked = run(&dir, command, sandbox, notices, cancel);
-    remove_checkout(repo, &dir)?;
+    dir.remove()?;
     Ok(checked)
 }
 
@@ -882,7 +924,7 @@ pub(crate) fn rebuild(
     let mode = GitMode::Standard;
     let base_dir = checkout(repo, "publish-base", new_base, mode)?;
     let (base_check, _, _) = run(&base_dir, command, sandbox, &mut Vec::new(), None);
-    remove_checkout(repo, &base_dir)?;
+    base_dir.remove()?;
     let dir = checkout(repo, "publish-candidate", new_base, mode)?;
     let result = (|| {
         // Send the binary patch as bytes. Converting to text could corrupt paths.
@@ -911,7 +953,22 @@ pub(crate) fn rebuild(
         }
         let path = dir.with_extension("patch");
         std::fs::write(&path, patch.stdout).map_err(|e| e.to_string())?;
-        let applied = git(&dir, &["apply", "--index", "--", path.to_str().unwrap()]);
+        let applied = mode
+            .command(&dir)
+            .and_then(|mut command| {
+                command
+                    .args(["-c", "commit.gpgSign=false", "apply", "--index", "--"])
+                    .arg(&path)
+                    .output()
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|output| {
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(output_tail(&String::from_utf8_lossy(&output.stderr)))
+                }
+            });
         let _ = std::fs::remove_file(path);
         applied.map_err(|message| {
             format!("the approved patch does not apply on {new_base}: {message}")
@@ -933,7 +990,7 @@ pub(crate) fn rebuild(
         }
         Ok((revision, base_check))
     })();
-    let cleanup = remove_checkout(repo, &dir);
+    let cleanup = dir.remove();
     let result = result?;
     cleanup?;
     Ok(result)
@@ -1061,7 +1118,7 @@ pub(crate) fn verify_rework(
                 return Err("An attributed rework path is outside the candidate.".into());
             }
             let target = dir.join(&delta.path);
-            let mut checked_path = dir.clone();
+            let mut checked_path = dir.to_path_buf();
             for component in std::path::Path::new(&delta.path).components() {
                 checked_path.push(component);
                 if std::fs::symlink_metadata(&checked_path)
@@ -1155,14 +1212,21 @@ pub(crate) fn verify_rework(
             Some(patch),
         ))
     })();
-    let cleanup = remove_checkout(repo, &dir);
+    let cleanup = dir.remove();
     let result = result?;
     cleanup?;
     Ok(result)
 }
 
 fn remove_checkout(repo: &DisposableRepo, dir: &std::path::Path) -> Result<(), String> {
-    let output = repo.git(&["worktree", "remove", "--force", dir.to_str().unwrap()]);
+    let output = crate::execution::worktree_turn(&repo.root, || {
+        crate::execution::controller_git()
+            .current_dir(&repo.root)
+            .args(["worktree", "remove", "--force", "--"])
+            .arg(dir)
+            .output()
+    })
+    .map_err(|error| format!("remove verifier checkout: {error}"))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -1563,7 +1627,7 @@ printf 'candidate revision verified\n'
         let nested = "bwrap --unshare-all --unshare-user --disable-userns --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --proc /proc /usr/bin/true";
         let mut notices = vec![];
         let (status, _, log) = run(&dir, nested, &verifier, &mut notices, None);
-        super::remove_checkout(&repo, &dir).unwrap();
+        dir.remove().unwrap();
         assert_eq!(status, CheckOutcome::Passed, "{log}");
         assert!(notices.iter().any(|s| s.contains("unconfined")));
         assert_ne!(
@@ -1679,7 +1743,7 @@ printf 'candidate revision verified\n'
         assert!(sandbox.trusted_worktree(&dir));
         let command = format!("printf %s \"$TMPDIR\" > '{}'\n{tail}", marker.display());
         let (status, _, _) = run(&dir, &command, &sandbox, &mut Vec::new(), cancel);
-        super::remove_checkout(&repo, &dir).unwrap();
+        dir.remove().unwrap();
         (
             status,
             PathBuf::from(std::fs::read_to_string(marker).unwrap()),
@@ -1782,5 +1846,76 @@ printf 'candidate revision verified\n'
         let notices = check("exit 1");
         FREE_BYTES.set(None);
         assert!(low(&notices), "{notices:?}");
+    }
+
+    #[test]
+    fn verifier_remove_checkout_uses_worktree_turn_and_cleans_up_on_panic() {
+        let repo = crate::fixture::DisposableRepo::new("verifier-wt-turn");
+        let mut dir = super::checkout(&repo, "turn-rm", &repo.head(), GitMode::Standard).unwrap();
+        let dir_path = dir.to_path_buf();
+        dir.cleaned = true;
+        let (send, done) = std::sync::mpsc::channel();
+        let thread = crate::execution::worktree_turn(&repo.root, || {
+            let repo_root = repo.root.clone();
+            let dir_copy = dir_path.clone();
+            let handle = std::thread::spawn(move || {
+                let wrapped = crate::fixture::DisposableRepo::wrap(repo_root);
+                let result = super::remove_checkout(&wrapped, &dir_copy);
+                send.send(result).unwrap();
+            });
+            assert!(
+                done.recv_timeout(std::time::Duration::from_millis(200))
+                    .is_err(),
+                "remove_checkout must wait for worktree_turn"
+            );
+            handle
+        });
+        done.recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap()
+            .unwrap();
+        thread.join().unwrap();
+        assert!(!dir_path.exists());
+
+        let panic_checkout =
+            super::checkout(&repo, "panic-rm", &repo.head(), GitMode::Standard).unwrap();
+        let panic_path = panic_checkout.to_path_buf();
+        assert!(panic_path.exists());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = panic_checkout;
+            panic!("simulated verifier panic");
+        }));
+        assert!(outcome.is_err());
+        assert!(!panic_path.exists(), "guard must remove checkout on panic");
+        let list = repo.git(&["worktree", "list", "--porcelain"]);
+        assert!(list.status.success());
+        let panic_name = panic_path.file_name().unwrap().as_encoded_bytes();
+        assert!(
+            !list
+                .stdout
+                .windows(panic_name.len())
+                .any(|chunk| chunk == panic_name),
+            "panic-dropped checkout must be unregistered from git"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let name = format!("verifier-nonutf8-{}-", Uuid::new_v4());
+            let mut bytes = name.into_bytes();
+            bytes.push(0xff);
+            let non_utf8 = scratch_root().join(OsStr::from_bytes(&bytes));
+            let _ = std::fs::remove_dir_all(&non_utf8);
+            crate::execution::add_worktree(
+                &repo.root,
+                || GitMode::Standard.command(&repo.root),
+                None,
+                &non_utf8,
+                &repo.head(),
+            )
+            .unwrap();
+            super::remove_checkout(&repo, &non_utf8).unwrap();
+            assert!(!non_utf8.exists());
+        }
     }
 }

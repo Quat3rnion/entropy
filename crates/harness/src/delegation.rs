@@ -759,21 +759,28 @@ impl<'a> Delegation<'a> {
             self.budgets.set_budget(&card.id, &budget).map_err(error)?;
             tx.execute("INSERT INTO m4_active_children VALUES (?1)", [&card.id])
                 .map_err(error)?;
+            self.board
+                .register_delegated_child(parent, &card.id, spec.worker)
+                .map_err(error)?;
             tx.commit().map_err(error)?;
             Ok(assignment.into_child(card.id, accepted))
         })();
-        if result.is_err() {
+        let mut result = result;
+        if let Err(root_err) = &mut result {
+            let mut failed = Vec::new();
             for claim in claims {
-                self.ws
-                    .release(&claim.path, claim.generation)
-                    .map_err(error)?;
+                if let Err(release_err) = self.ws.release(&claim.path, claim.generation) {
+                    failed.push(format!("{}: {release_err}", claim.path));
+                }
+            }
+            if !failed.is_empty() {
+                root_err.push_str(&format!(
+                    " (failed to release claim(s): {})",
+                    failed.join(", ")
+                ));
             }
         }
-        let child = result?;
-        self.board
-            .register_delegated_child(parent, &child.card_id, spec.worker)
-            .map_err(error)?;
-        Ok(child)
+        result
     }
 
     /// List linked children. A partially provisioned child blocks integration

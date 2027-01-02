@@ -284,7 +284,8 @@ impl Drop for WorktreeGuard {
         if self.registered {
             let _ = worktree_turn(&self.main_repo, || {
                 controller_git()
-                    .args(["worktree", "remove", "--force", self.root.to_str().unwrap()])
+                    .args(["worktree", "remove", "--force", "--"])
+                    .arg(&self.root)
                     .current_dir(&self.main_repo)
                     .output()
             });
@@ -654,7 +655,11 @@ impl<'a> ManagedProcess<'a> {
         if self.secret_env.is_empty() {
             return output.to_string();
         }
-        let mut values: Vec<_> = self.secret_env.values().collect();
+        let mut values: Vec<_> = self
+            .secret_env
+            .values()
+            .filter(|value| !value.is_empty())
+            .collect();
         values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
         let mut output = output.to_string();
         for value in values {
@@ -758,12 +763,16 @@ impl<'a> ManagedProcess<'a> {
         // Only the content that the second snapshot saw can be applied.
         let content = content.filter(|bytes| {
             after.is_some_and(|state| state.matches(bytes))
-                && !self.secret_env.values().any(|value| {
-                    name.contains(value)
-                        || bytes
-                            .windows(value.len())
-                            .any(|chunk| chunk == value.as_bytes())
-                })
+                && !self
+                    .secret_env
+                    .values()
+                    .filter(|value| !value.is_empty())
+                    .any(|value| {
+                        name.contains(value)
+                            || bytes
+                                .windows(value.len())
+                                .any(|chunk| chunk == value.as_bytes())
+                    })
         });
         match content {
             Some(bytes) => {
@@ -803,11 +812,7 @@ impl<'a> ManagedProcess<'a> {
         args: &[&str],
     ) -> Result<(ProcessOutcome, &'static str), AttributionError> {
         let guard = if self.isolation == Isolation::Exclusive {
-            Some(
-                EXCLUSIVE
-                    .lock()
-                    .map_err(|e| ClaimError::Io(format!("exclusive lock: {e}")))?,
-            )
+            Some(EXCLUSIVE.lock().unwrap_or_else(PoisonError::into_inner))
         } else {
             None
         };
@@ -1283,3 +1288,78 @@ mod budget_tests {
 
 #[cfg(all(test, unix))]
 mod displaced_tests;
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::{Isolation, ManagedProcess, WorktreeGuard, EXCLUSIVE};
+    use crate::fixture::DisposableRepo;
+    use crate::workspace::Workspace;
+
+    #[test]
+    fn reconcile_ignores_empty_secret_env_without_panicking() {
+        let repo = DisposableRepo::new("m1-4-empty-secret");
+        let ws = Workspace::new(repo.root.clone());
+        ws.claim("app.rs", "A").unwrap();
+
+        let outcome = ManagedProcess::new(&ws, "card-A", "A")
+            .allow_path("app.rs")
+            .with_secret_env("EMPTY_SECRET", String::new())
+            .run("sh", &["-c", "printf 'updated\\n' > app.rs"])
+            .unwrap();
+
+        assert_eq!(outcome.exit_status, 0, "{outcome:?}");
+        assert!(
+            outcome.applied_paths.contains(&"app.rs".to_string()),
+            "{outcome:?}"
+        );
+        assert!(outcome.denied_paths.is_empty());
+        assert_eq!(repo.read("app.rs"), "updated\n");
+    }
+
+    #[test]
+    fn exclusive_isolation_recovers_from_poisoned_mutex() {
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = EXCLUSIVE.lock().unwrap();
+            panic!("poison exclusive mutex");
+        });
+        let repo = DisposableRepo::new("m1-4-poison-exclusive");
+        let ws = Workspace::new(repo.root.clone());
+        ws.claim("app.rs", "A").unwrap();
+
+        let outcome = ManagedProcess::new(&ws, "card-A", "A")
+            .allow_path("app.rs")
+            .with_isolation(Isolation::Exclusive)
+            .run("sh", &["-c", "printf 'recovered\\n' > app.rs"])
+            .unwrap();
+
+        assert_eq!(outcome.exit_status, 0);
+        assert_eq!(repo.read("app.rs"), "recovered\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_guard_drop_handles_non_utf8_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let repo = DisposableRepo::new("m1-4-non-utf8-wt");
+        let prefix = format!("wt-nonutf8-{}-", uuid::Uuid::new_v4());
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes.push(0xff);
+        let root = crate::types::scratch_root().join(OsStr::from_bytes(&bytes));
+        let _ = std::fs::remove_dir_all(&root);
+        let guard = WorktreeGuard::detached_at(&repo.root, root.clone(), "HEAD").unwrap();
+        assert!(guard.root.join("app.rs").exists());
+        drop(guard);
+        assert!(!root.exists(), "non-UTF-8 worktree must be removed on drop");
+        let list = repo.git(&["worktree", "list", "--porcelain"]);
+        assert!(list.status.success());
+        assert!(
+            !list
+                .stdout
+                .windows(prefix.len())
+                .any(|chunk| chunk == prefix.as_bytes()),
+            "non-UTF-8 worktree must be unregistered from git"
+        );
+    }
+}
