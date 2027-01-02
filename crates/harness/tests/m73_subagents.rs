@@ -338,27 +338,30 @@ fn independent_tasks_overlap_but_at_most_four_can_run() {
     // Seed four active child sessions for the parent and verify the next task
     // call still hits MAX_RUNNING = 4 enforcement in sessions.create_child.
     let db_path = f.controller.dir.join("sessions.db");
-    if db_path.is_file() {
-        let conn = rusqlite::Connection::open(db_path).unwrap();
-        let now = chrono::Utc::now().to_rfc3339();
-        for i in 0..4 {
-            conn.execute(
-                "INSERT INTO sessions (id, agent, project, goal, status, created_at, updated_at, parent_id, profile_id)
-                 VALUES (?1, 'reader', ?2, 'active child', 'running', ?3, ?3, ?4, 'general')",
-                rusqlite::params![format!("ses-cap-{i}"), f.project, now, f.session],
-            )
-            .unwrap();
-        }
-        let capped = f.collect("cap fixture");
-        assert!(
-            capped.iter().any(|(type_, data)| type_ == "tool_result"
-                && data["output"]
-                    .as_str()
-                    .unwrap()
-                    .contains("at most 4 subagents can run per parent")),
-            "{capped:?}"
-        );
+    assert!(
+        db_path.is_file(),
+        "expected sessions.db at {}",
+        db_path.display()
+    );
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    for i in 0..4 {
+        conn.execute(
+            "INSERT INTO sessions (id, agent, project, goal, status, created_at, updated_at, parent_id, profile_id)
+             VALUES (?1, 'reader', ?2, 'active child', 'running', ?3, ?3, ?4, 'general')",
+            rusqlite::params![format!("ses-cap-{i}"), f.project, now, f.session],
+        )
+        .unwrap();
     }
+    let capped = f.collect("cap fixture");
+    assert!(
+        capped.iter().any(|(type_, data)| type_ == "tool_result"
+            && data["output"]
+                .as_str()
+                .unwrap()
+                .contains("at most 4 subagents can run per parent")),
+        "{capped:?}"
+    );
 }
 
 #[test]

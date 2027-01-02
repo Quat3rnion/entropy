@@ -539,8 +539,18 @@ impl SessionStorage for SurrealStorage {
         child: &Session,
         thinking: &str,
         instructions: Option<&Instructions>,
-        failed: bool,
+        next_status: Option<SessionStatus>,
     ) -> Result<(), SessionError> {
+        let label = match next_status {
+            Some(SessionStatus::Failed) => Some("failed"),
+            Some(SessionStatus::Waiting) => Some("waiting"),
+            Some(status) => {
+                return Err(SessionError::Io(format!(
+                    "unexpected subagent finish status: {status:?}"
+                )))
+            }
+            None => None,
+        };
         self.db.transaction(|tx| {
             let changed: Option<i64> = tx.value(
                 "UPDATE ONLY type::record('entropy_transcript', $seq) SET text=$text
@@ -552,13 +562,13 @@ impl SessionStorage for SurrealStorage {
             }
             let now = Utc::now();
             Self::update_time(tx, parent, now)?;
-            if failed || !thinking.is_empty() {
+            if label.is_some() || !thinking.is_empty() {
                 tx.exec(
                     "UPDATE ONLY type::record('entropy_session', $id)
                      SET data.updated_at=$at, updated=$updated,
-                     data.status=(IF $failed AND data.status='running' THEN 'failed' ELSE data.status END)
+                     data.status=(IF $label != NONE AND data.status='running' THEN $label ELSE data.status END)
                      RETURN NONE",
-                    json!({"id":child.id,"at":now,"updated":time(now),"failed":failed}),
+                    json!({"id":child.id,"at":now,"updated":time(now),"label":label}),
                 ).map_err(SessionError::Io)?;
             }
             if !thinking.is_empty() {

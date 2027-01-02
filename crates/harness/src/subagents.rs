@@ -433,6 +433,13 @@ impl Tasks<'_> {
         entry["session_id"] = json!(child.id);
         entry["agent"] = json!(name);
         entry["description"] = json!(description);
+        let next_status = if status == "error" {
+            Some(crate::sessions::SessionStatus::Failed)
+        } else if pending {
+            Some(crate::sessions::SessionStatus::Waiting)
+        } else {
+            None
+        };
         self.controller
             .sessions
             .finish_subagent(
@@ -442,15 +449,9 @@ impl Tasks<'_> {
                 &child,
                 &thinking,
                 instructions.as_ref(),
-                status == "error",
+                next_status,
             )
             .map_err(|e| err(e.to_string()))?;
-        if pending {
-            let _ = self
-                .controller
-                .sessions
-                .set_status(&child.id, crate::sessions::SessionStatus::Waiting);
-        }
         if let Ok(mut recorded) = self.recorded_calls.lock() {
             recorded.insert(call.id.clone());
         }

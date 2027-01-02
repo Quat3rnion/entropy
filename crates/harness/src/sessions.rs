@@ -66,7 +66,7 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
         fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError>;
         fn append_chat_user(&self, id: &str, text: &str, ids: &[&str], consume_draft: bool) -> Result<i64, SessionError>;
         fn deliver_injection(&self, id: &str, kind: Option<InjectionKind>, transcript: bool, close_if_empty: bool, held: &[String]) -> Result<Option<Injection>, SessionError>;
-        fn finish_subagent(&self, parent: &str, index: i64, text: &str, child: &Session, thinking: &str, instructions: Option<&crate::instructions::Instructions>, failed: bool) -> Result<(), SessionError>;
+        fn finish_subagent(&self, parent: &str, index: i64, text: &str, child: &Session, thinking: &str, instructions: Option<&crate::instructions::Instructions>, next_status: Option<SessionStatus>) -> Result<(), SessionError>;
         fn operator_evidence(&self, project: &str, profile: &str, id: &str) -> Result<Vec<(i64, String)>, String>;
         fn queue_forge_event(&self, card: &str, event: &str, running: bool, text: &str) -> Result<bool, SessionError>;
         fn resume_stopped(&self, id: &str) -> Result<(), SessionError>;
@@ -451,13 +451,20 @@ impl SessionRegistry {
         child: &Session,
         thinking: &str,
         instructions: Option<&crate::instructions::Instructions>,
-        failed: bool,
+        next_status: Option<SessionStatus>,
     ) -> Result<(), SessionError> {
         let _order = self.event_guard();
-        self.storage
-            .finish_subagent(parent, index, text, child, thinking, instructions, failed)?;
+        self.storage.finish_subagent(
+            parent,
+            index,
+            text,
+            child,
+            thinking,
+            instructions,
+            next_status,
+        )?;
         self.record_message(parent, "subagent", text, Some(index));
-        if failed {
+        if next_status == Some(SessionStatus::Failed) {
             self.record_terminal(&child.id);
         }
         Ok(())

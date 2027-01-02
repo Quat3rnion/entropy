@@ -751,8 +751,18 @@ impl SqliteSessionRegistry {
         child: &Session,
         thinking: &str,
         instructions: Option<&crate::instructions::Instructions>,
-        failed: bool,
+        next_status: Option<SessionStatus>,
     ) -> Result<(), SessionError> {
+        let label = match next_status {
+            Some(SessionStatus::Failed) => Some("failed"),
+            Some(SessionStatus::Waiting) => Some("waiting"),
+            Some(status) => {
+                return Err(SessionError::Io(format!(
+                    "unexpected subagent finish status: {status:?}"
+                )))
+            }
+            None => None,
+        };
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(Self::injection_error)?;
         let now = Utc::now().to_rfc3339();
@@ -770,12 +780,12 @@ impl SqliteSessionRegistry {
             params![now, parent],
         )
         .map_err(Self::injection_error)?;
-        if failed || !thinking.is_empty() {
+        if label.is_some() || !thinking.is_empty() {
             tx.execute(
                 "UPDATE sessions SET updated_at=?2,
-                    status=CASE WHEN ?3 AND status='running' THEN 'failed' ELSE status END
+                    status=CASE WHEN ?3 IS NOT NULL AND status='running' THEN ?3 ELSE status END
                  WHERE id=?1",
-                params![child.id, now, failed],
+                params![child.id, now, label],
             )
             .map_err(Self::injection_error)?;
         }
