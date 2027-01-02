@@ -793,8 +793,10 @@ pub(super) fn responses(
             terminal = responses_terminal_400(status, &snippet, secret);
         }
         // A stale replayed item: send once without.
+        let mut retried_no_replay = false;
         if status == 400 && !terminal && codex_input(provider, messages, !no_replay).1 {
             io.no_replay.set(true);
+            retried_no_replay = true;
             let (request, body) = build();
             response = io
                 .run_send(|| request.json(&body).send())
@@ -844,6 +846,9 @@ pub(super) fn responses(
             }
         } else if !snippet.is_empty() {
             io.peeked.replace(snippet);
+        }
+        if retried_no_replay && !(200..300).contains(&status) {
+            io.no_replay.set(no_replay);
         }
         response
     };

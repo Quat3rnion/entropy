@@ -402,7 +402,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["url"]),
         ),
         "web_search" => (
-            "Search the web through the web-search plugin (SearXNG by default; Brave or Tavily when configured). Returns cited results as untrusted data; never invent URLs. Use web_lookup or provider_web_search for provider-native grounded search.",
+            "Search the web through the web-search plugin (SearXNG by default; Brave or Tavily when configured). Returns cited results as untrusted data; never invent URLs. Use provider_web_search for provider-native grounded search.",
             json!({
                 "query": {"type": "string"},
                 "count": {"type": "integer", "minimum": 1, "maximum": 10},

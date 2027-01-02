@@ -29,8 +29,8 @@ fn context(repo: &DisposableRepo) -> ToolContext<'_> {
 #[test]
 fn independent_tool_calls_run_concurrently_and_keep_order() {
     let repo = DisposableRepo::new("m44-parallel");
-    std::fs::write(repo.root.join("slow-a.txt"), "x".repeat(30 * 1024 * 1024)).unwrap();
-    std::fs::write(repo.root.join("slow-b.txt"), "y".repeat(30 * 1024 * 1024)).unwrap();
+    std::fs::write(repo.root.join("slow-a.txt"), "x".repeat(14 * 1024 * 1024)).unwrap();
+    std::fs::write(repo.root.join("slow-b.txt"), "y".repeat(14 * 1024 * 1024)).unwrap();
 
     let calls = ["slow-a.txt", "slow-b.txt"]
         .into_iter()
@@ -235,8 +235,8 @@ fn write_and_side_effect_tools_run_serially_and_record_effects() {
 
     let repo = DisposableRepo::new("m44-read-only-allowlist");
     std::fs::write(repo.root.join("a.rs"), "pub const A: i32 = 1;\n").unwrap();
-    std::fs::write(repo.root.join("slow-a.txt"), "x".repeat(30 * 1024 * 1024)).unwrap();
-    std::fs::write(repo.root.join("slow-b.txt"), "y".repeat(30 * 1024 * 1024)).unwrap();
+    std::fs::write(repo.root.join("slow-a.txt"), "x".repeat(14 * 1024 * 1024)).unwrap();
+    std::fs::write(repo.root.join("slow-b.txt"), "y".repeat(14 * 1024 * 1024)).unwrap();
 
     let controller = Controller::open_fixture(&Controller::scratch("m44-ctl"), 1).unwrap();
     let project = controller.board.create_project("m44").unwrap().id;

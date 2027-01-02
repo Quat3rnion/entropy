@@ -2056,12 +2056,14 @@ impl AgentLoop {
                     // this request only.
                     let keeps_meter = adapter.keeps_meter();
                     if first_task.is_none() {
+                        let ends_with_assistant =
+                            matches!(messages.last(), Some(ModelMessage::Assistant { .. }));
                         let data: Vec<&str> = [new_facts.as_deref(), new_skills.as_deref()]
                             .into_iter()
                             .flatten()
                             .collect();
                         let data = data.join("\n");
-                        if !data.is_empty() {
+                        if !ends_with_assistant && !data.is_empty() {
                             messages.push(ModelMessage::Context {
                                 text: data,
                                 durable: false,
@@ -2073,10 +2075,10 @@ impl AgentLoop {
                                 sent_skills = skills;
                             }
                         }
-                        if keeps_meter
+                        if !ends_with_assistant
+                            && keeps_meter
                             && footer.is_some()
                             && meter_key != sent_meter
-                            && !matches!(messages.last(), Some(ModelMessage::Assistant { .. }))
                         {
                             sent_meter = meter_key;
                             messages.extend(footer.clone().map(|text| ModelMessage::Context {

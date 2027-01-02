@@ -116,12 +116,22 @@ pub(super) fn context_length_refusal(status: u16, body: &[u8]) -> Option<String>
     .then(|| format!("HTTP {status}: context_length_exceeded"))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_STATUS_HEADERS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn request_status_error(
     io: &RequestIo<'_>,
     mut response: reqwest::Response,
     secret: Option<&str>,
 ) -> ChatModelError {
     let status = response.status().as_u16();
+    #[cfg(test)]
+    if let Some(hook) = AFTER_STATUS_HEADERS.with_borrow_mut(Option::take) {
+        hook();
+    }
     // Not a timeout, a conflict or a server or gateway error: after those the
     // request can have run.
     io.refused
@@ -502,14 +512,7 @@ impl<'a> RequestIo<'a> {
             }
             let mut request = std::pin::pin!(request());
             let mut wake = tokio::time::interval(Duration::from_millis(50));
-            let mut started = false;
             poll_fn(|cx| {
-                if !started {
-                    if let Some(reason) = token.reason() {
-                        return Poll::Ready(Err(ChatModelError::Http(reason.into())));
-                    }
-                    started = true;
-                }
                 // Once started, poll first so an already-arrived HTTP rejection
                 // (e.g. 429) is classified accurately instead of looking like an
                 // ambiguous post-send cancellation.
@@ -626,6 +629,8 @@ impl<'a> RequestIo<'a> {
     }
 }
 
+const GENERIC_TRANSPORT_ERROR: &str = "could not send or read the provider request";
+
 pub(crate) fn transport_error(err: reqwest::Error) -> ChatModelError {
     // A connect timeout can also satisfy is_connect(). Never treat a
     // timeout as proof that an inference request was not sent.
@@ -638,7 +643,7 @@ pub(crate) fn transport_error(err: reqwest::Error) -> ChatModelError {
         // POST and closed before headers. We cannot prove it did not run.
         ChatModelError::Unknown
     } else {
-        ChatModelError::Http("could not send or read the provider request".into())
+        ChatModelError::Http(GENERIC_TRANSPORT_ERROR.into())
     }
 }
 
@@ -648,6 +653,12 @@ pub(super) fn check_stream(
 ) -> Result<(), ChatModelError> {
     match end {
         Ok(done) if done || protocol_end => Ok(()),
+        // Generic mid-stream transport failures from `transport_error`'s
+        // fallback arm carry no explicit actionable cause and remain
+        // incomplete streams.
+        Err(ChatModelError::Http(message)) if message == GENERIC_TRANSPORT_ERROR => {
+            Err(ChatModelError::StreamIncomplete)
+        }
         // Explicit post-acceptance quota, policy, and HTTP errors (such as
         // streamed context_length_exceeded or cancellation) remain actionable,
         // but cannot authorize another request.

@@ -566,7 +566,7 @@ impl SessionStorage for SurrealStorage {
                 tx.exec(
                     "UPDATE ONLY type::record('entropy_session', $id)
                      SET data.updated_at=$at, updated=$updated,
-                     data.status=(IF $label != NONE AND data.status='running' THEN $label ELSE data.status END)
+                     data.status=(IF $label != NULL AND data.status='running' THEN $label ELSE data.status END)
                      RETURN NONE",
                     json!({"id":child.id,"at":now,"updated":time(now),"label":label}),
                 ).map_err(SessionError::Io)?;

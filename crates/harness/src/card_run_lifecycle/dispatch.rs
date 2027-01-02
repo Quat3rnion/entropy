@@ -395,51 +395,60 @@ impl Controller {
         }
         let card = self.board.card(card_id).map_err(|e| e.to_string())?;
         let attempts = self.board.attempts(card_id).map_err(|e| e.to_string())?;
-        if card.status != CardStatus::Running {
-            let mut released = false;
-            let mut stop_error = None;
-            for attempt in &attempts {
-                if self.left_open(&card, attempt)? {
-                    if let Some(error) = self.stop_card_sessions(card_id).err() {
-                        if stop_error.is_none() {
-                            stop_error = Some(error);
-                        }
+        let stop_if_active = |id: &str, stop_error: &mut Option<String>| match self.sessions.get(id)
+        {
+            Ok(Some(current))
+                if matches!(
+                    current.status,
+                    crate::sessions::SessionStatus::Running
+                        | crate::sessions::SessionStatus::Waiting
+                ) =>
+            {
+                if let Err(error) = self
+                    .sessions
+                    .set_status(&current.id, crate::sessions::SessionStatus::Stopped)
+                {
+                    if stop_error.is_none() {
+                        *stop_error = Some(error.to_string());
                     }
-                    for s in self.attempt_sessions(attempt)? {
-                        if matches!(
-                            s.status,
-                            crate::sessions::SessionStatus::Running
-                                | crate::sessions::SessionStatus::Waiting
-                        ) {
-                            if let Err(error) = self
-                                .sessions
-                                .set_status(&s.id, crate::sessions::SessionStatus::Stopped)
-                            {
-                                if stop_error.is_none() {
-                                    stop_error = Some(error.to_string());
-                                }
-                            }
-                        }
-                    }
-                    let session = self
-                        .board
-                        .run_session(&attempt.id)
-                        .map_err(|e| e.to_string())?;
-                    super::execute::dispatched_error(
-                        self,
-                        card_id,
-                        &attempt.id,
-                        session.as_deref(),
-                        "released by the operator".into(),
-                    )?;
-                    released = true;
                 }
             }
-            if !released {
+            Ok(_) => {}
+            Err(error) => {
+                if stop_error.is_none() {
+                    *stop_error = Some(error.to_string());
+                }
+            }
+        };
+        if card.status != CardStatus::Running {
+            let mut open_attempts = Vec::new();
+            for attempt in &attempts {
+                if self.left_open(&card, attempt)? {
+                    open_attempts.push(attempt);
+                }
+            }
+            if open_attempts.is_empty() {
                 return Err(format!(
                     "only a running card can be released; this card is {:?}",
                     card.status
                 ));
+            }
+            let mut stop_error = self.stop_card_sessions(card_id).err();
+            for attempt in open_attempts {
+                for s in self.attempt_sessions(attempt)? {
+                    stop_if_active(&s.id, &mut stop_error);
+                }
+                let session = self
+                    .board
+                    .run_session(&attempt.id)
+                    .map_err(|e| e.to_string())?;
+                super::execute::dispatched_error(
+                    self,
+                    card_id,
+                    &attempt.id,
+                    session.as_deref(),
+                    "released by the operator".into(),
+                )?;
             }
             self.resources.end_card(card_id)?;
             if let Some(error) = stop_error {
@@ -464,35 +473,31 @@ impl Controller {
             .map_err(|e| e.to_string())?;
         let mut stop_error = self.stop_card_sessions(card_id).err();
         for session in sessions_to_stop {
-            if matches!(
-                session.status,
-                crate::sessions::SessionStatus::Running | crate::sessions::SessionStatus::Waiting
-            ) {
-                if let Err(error) = self
-                    .sessions
-                    .set_status(&session.id, crate::sessions::SessionStatus::Stopped)
-                {
-                    if stop_error.is_none() {
-                        stop_error = Some(error.to_string());
-                    }
-                }
-            }
+            stop_if_active(&session.id, &mut stop_error);
         }
-        for attempt in &open_attempts {
-            if let Ok(Some(run)) = self.lifecycle.run_for_attempt(&attempt.id) {
-                if self.lifecycle.needs_terminal(&run.id).unwrap_or(false) {
-                    let _ = self
-                        .lifecycle
-                        .terminal(&run.id, crate::lifecycle::TerminalKind::Blocked);
-                }
-            }
-        }
-        if let Ok(Some(run)) = self.lifecycle.run_for_card(card_id) {
-            if self.lifecycle.needs_terminal(&run.id).unwrap_or(false) {
-                let _ = self
+        let close_run =
+            |run: crate::lifecycle::WorkerRun| match self.lifecycle.needs_terminal(&run.id) {
+                Ok(true) => match self
                     .lifecycle
-                    .terminal(&run.id, crate::lifecycle::TerminalKind::Blocked);
+                    .terminal(&run.id, crate::lifecycle::TerminalKind::Blocked)
+                {
+                    Ok(_) | Err(crate::lifecycle::LifecycleError::InvalidHandoff { .. }) => {}
+                    Err(err) => eprintln!("{err}"),
+                },
+                Ok(false) => {}
+                Err(err) => eprintln!("{err}"),
+            };
+        for attempt in &open_attempts {
+            match self.lifecycle.run_for_attempt(&attempt.id) {
+                Ok(Some(run)) => close_run(run),
+                Ok(None) => {}
+                Err(err) => eprintln!("{err}"),
             }
+        }
+        match self.lifecycle.run_for_card(card_id) {
+            Ok(Some(run)) => close_run(run),
+            Ok(None) => {}
+            Err(err) => eprintln!("{err}"),
         }
         self.resources.end_card(card_id)?;
         super::reconcile(self)?;

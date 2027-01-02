@@ -1373,3 +1373,140 @@ fn untrusted_context_wrappers_escape_closing_delimiters() {
         assert!(msg.ends_with(&format!("\n{close}")), "{msg}");
     }
 }
+
+#[test]
+fn pause_turn_defers_new_facts_and_meter_when_history_ends_with_assistant() {
+    use harness::controller::Controller;
+    use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    use harness::server::Api;
+    use serde_json::Value;
+
+    let repo = DisposableRepo::new("stable-prompt-pause-turn-facts");
+    let dir = Controller::scratch("stable-prompt-pause-turn-facts");
+    let controller = Arc::new(Controller::open_event_memory_fixture(&dir, 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
+        .unwrap();
+
+    let api = Api::new(controller.clone());
+    let em_base = format!("/api/projects/{}/profiles/general/event-memory", project.id);
+    assert_eq!(
+        api.handle(
+            "PUT",
+            &format!("{em_base}/mode"),
+            r#"{"memory_mode":"event_log"}"#
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        api.handle(
+            "PUT",
+            &format!("/api/projects/{}/profiles/general/harness", project.id),
+            r#"{"context_mode":"compaction","turn_meter":true}"#
+        )
+        .0,
+        200
+    );
+    let session = controller
+        .sessions
+        .create("orchestrator", &project.id, "pause turn")
+        .unwrap();
+    controller
+        .sessions
+        .append(&session.id, "user", "citation anchor for deferred fact")
+        .unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    controller
+        .providers
+        .create_with_protocol(
+            "claude",
+            ProviderKind::Hosted,
+            "claude-sonnet-4",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::Anthropic,
+        )
+        .unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let fact_api = Api::new(controller.clone());
+    let fact_base = em_base.clone();
+    let handle = std::thread::spawn(move || {
+        let replies = [
+            json!({
+                "content": [{"type": "text", "text": "pausing mid-turn"}],
+                "stop_reason": "pause_turn",
+                "usage": {"input_tokens": 4, "output_tokens": 2}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "resumed and done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 4, "output_tokens": 2}
+            }),
+        ];
+        for (idx, reply) in replies.into_iter().enumerate() {
+            let Some(mut request) = server
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap()
+            else {
+                return;
+            };
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            sink.lock().unwrap().push(body);
+            if idx == 0 {
+                let (status, created) = fact_api.handle(
+                    "POST",
+                    &format!("{fact_base}/facts"),
+                    &json!({
+                        "text": "PAUSED_FACT_SHOULD_DEFER",
+                        "citations": [1]
+                    })
+                    .to_string(),
+                );
+                assert_eq!(status, 201, "{created}");
+                let fact: Value = serde_json::from_str(&created).unwrap();
+                let (status, accepted) = fact_api.handle(
+                    "PUT",
+                    &format!("{fact_base}/facts/{}", fact["id"].as_str().unwrap()),
+                    r#"{"accept":true}"#,
+                );
+                assert_eq!(status, 200, "{accepted}");
+            }
+            let _ = request.respond(
+                tiny_http::Response::from_string(reply.to_string()).with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                ),
+            );
+        }
+    });
+
+    let turn = controller
+        .chat(&project.id, Some(&session.id), "start task", None, None)
+        .unwrap();
+    assert_eq!(turn.text, "resumed and done", "{:?}", turn.error);
+    handle.join().unwrap();
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    let last = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .expect("turn 1 messages");
+    assert_eq!(
+        last["role"], "assistant",
+        "pause_turn continuation must not append facts or meter after assistant: {}",
+        reqs[1]["messages"]
+    );
+    assert!(
+        !reqs[1]["messages"]
+            .to_string()
+            .contains("PAUSED_FACT_SHOULD_DEFER"),
+        "new fact must wait until history does not end with assistant: {}",
+        reqs[1]["messages"]
+    );
+}

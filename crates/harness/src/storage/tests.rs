@@ -225,3 +225,45 @@ fn crash_writer() {
     .unwrap();
     hold();
 }
+
+#[test]
+fn finish_subagent_preserves_running_status_when_next_status_is_none() {
+    let backends: &[&str] = if cfg!(feature = "surrealdb") {
+        &["sqlite", "surreal-embedded"]
+    } else {
+        &["sqlite"]
+    };
+    for backend in backends {
+        let dir = StateDir::new();
+        std::fs::write(
+            dir.0.join("storage.toml"),
+            format!("backend = '{backend}'\n"),
+        )
+        .unwrap();
+        let c = Controller::open_fixture(&dir.0, 1).unwrap();
+        let project = c.board.create_project("subagent-status").unwrap();
+        let parent = c.sessions.create("parent", &project.id, "goal").unwrap();
+        let (child, index) = c
+            .sessions
+            .create_child("child", &parent, "subgoal", None, "call-1", "desc")
+            .unwrap();
+        assert_eq!(child.status, crate::sessions::SessionStatus::Running);
+        c.sessions
+            .finish_subagent(
+                &parent.id,
+                index,
+                "progress text",
+                &child,
+                "non-empty thinking",
+                None,
+                None,
+            )
+            .unwrap();
+        let reloaded = c.sessions.get(&child.id).unwrap().unwrap();
+        assert_eq!(
+            reloaded.status,
+            crate::sessions::SessionStatus::Running,
+            "{backend}: finish_subagent(..., None) with thinking must preserve running status"
+        );
+    }
+}

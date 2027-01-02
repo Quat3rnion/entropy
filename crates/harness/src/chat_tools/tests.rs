@@ -1822,4 +1822,77 @@ mod task6_provider_replay_and_wire_tests {
             );
         }
     }
+
+    #[test]
+    fn check_stream_collapses_generic_transport_error_to_incomplete() {
+        assert_eq!(
+            check_stream(
+                Err(ChatModelError::Http(
+                    "could not send or read the provider request".into()
+                )),
+                false
+            ),
+            Err(ChatModelError::StreamIncomplete)
+        );
+        let overflow = ChatModelError::Http("HTTP 400: context_length_exceeded".into());
+        assert_eq!(check_stream(Err(overflow.clone()), false), Err(overflow));
+        let stopped = ChatModelError::Http("stopped by the operator".into());
+        assert_eq!(check_stream(Err(stopped.clone()), false), Err(stopped));
+    }
+
+    #[test]
+    fn responses_retry_restores_no_replay_on_terminal_failure() {
+        let (base, seen) = serve_seq(vec![
+            (
+                400,
+                false,
+                json!({"error":{"message":"stale reasoning item"}}).to_string(),
+            ),
+            (
+                400,
+                false,
+                json!({"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}).to_string(),
+            ),
+        ]);
+        let store = ProviderStore::open_in_memory().unwrap();
+        let provider = make_provider(
+            &store,
+            "openai-retry-terminal",
+            ProviderKind::Hosted,
+            ProviderProtocol::OpenAI,
+            "gpt-test",
+            &base,
+        );
+        let io =
+            RequestIo::build(None, RequestIo::provider_client_for(Some(&provider)), None).unwrap();
+        let messages = [
+            ModelMessage::User("hi".into()),
+            ModelMessage::Reply(Box::new(Reply {
+                key: replay_key(&provider),
+                items: vec![json!({"type":"reasoning","encrypted_content":"enc"})],
+                ..Default::default()
+            })),
+            ModelMessage::Assistant {
+                text: "ok".into(),
+                tool_calls: vec![],
+            },
+        ];
+        let err = openai::responses(
+            &io,
+            &provider,
+            &base,
+            None,
+            &messages,
+            &[],
+            &mut |_| {},
+            &Default::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("context_length_exceeded"), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(
+            !io.no_replay.get(),
+            "terminal 400 after replay-stripped retry must restore io.no_replay"
+        );
+    }
 }
