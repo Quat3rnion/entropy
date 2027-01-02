@@ -879,6 +879,7 @@ impl Runtime<'_> {
                     stream.event(event);
                 }
             },
+            None,
         )
         .result();
         if let (Some(stream), Some(event)) = (self.stream, approval.resolved(context.permissions()))

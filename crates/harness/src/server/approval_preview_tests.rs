@@ -364,7 +364,9 @@ fn reopening_store_revokes_pending_and_unconsumed_approved_previews() {
     assert_eq!(store.pending(None).unwrap(), vec![legacy]);
     for id in [pending.id, approved.id] {
         assert!(matches!(
-            store.take_decision(&id, Instant::now(), || false).unwrap(),
+            store
+                .take_decision(&id, Instant::now(), || false, None)
+                .unwrap(),
             Some(ApprovalDecision::Denied)
         ));
     }

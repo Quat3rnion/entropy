@@ -323,6 +323,7 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
                                 approval_time,
                                 || check_current(c, goal).is_err(),
                                 |_| adapter.yield_provider(),
+                                None,
                             )
                             .result();
                             approval_time = approval_time.saturating_sub(started.elapsed());

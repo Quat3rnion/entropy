@@ -1620,6 +1620,15 @@ fn run_card_inner(
             stream.event(event);
         }
     };
+    let fail_session_before_model = |error: &str| -> Result<CardRunOutcome, String> {
+        if lifecycle.is_some() {
+            project_status(Some((session.id.clone(), SessionStatus::Failed)), None)?;
+        } else {
+            let _ = controller.sessions.fail_running(&session.id);
+        }
+        observer(ChatEvent::SessionEnded);
+        before_model_failure(controller, &card, &worker, error)
+    };
     observer(ChatEvent::SessionStarted {
         session_id: session.id.clone(),
         message_index: None,
@@ -1636,15 +1645,7 @@ fn run_card_inner(
             &specialist,
         ) {
             Ok(environment) => environment,
-            Err(error) => {
-                if lifecycle.is_some() {
-                    project_status(Some((session.id.clone(), SessionStatus::Failed)), None)?;
-                } else {
-                    let _ = controller.sessions.fail_running(&session.id);
-                }
-                observer(ChatEvent::SessionEnded);
-                return before_model_failure(controller, &card, &worker, &error);
-            }
+            Err(error) => return fail_session_before_model(&error),
         }
     };
     if project_mode != crate::sandbox::Mode::Required {
@@ -1979,7 +1980,7 @@ fn run_card_inner(
                         == specialist.id
                 })
                 .collect::<Vec<_>>(),
-            Err(error) => return before_model_failure(controller, &card, &worker, &error),
+            Err(error) => return fail_session_before_model(&error),
         };
     let mut goal = format!(
         "{}\n\n{}",
@@ -1992,7 +1993,7 @@ fn run_card_inner(
             goal.push_str(&json!({"goal": target, "approach": approach}).to_string());
         }
         Ok(None) => {}
-        Err(error) => return before_model_failure(controller, &card, &worker, &error.to_string()),
+        Err(error) => return fail_session_before_model(&error.to_string()),
     }
     let fields = controller
         .board
@@ -2043,7 +2044,7 @@ fn run_card_inner(
                 goal.push_str(&summary);
             }
             Ok(_) => {}
-            Err(error) => return before_model_failure(controller, &card, &worker, &error),
+            Err(error) => return fail_session_before_model(&error),
         }
         #[cfg(test)]
         BEFORE_FORGE_TEXT.with(|hook| {

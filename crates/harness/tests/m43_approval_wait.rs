@@ -205,3 +205,116 @@ fn zero_wait_defers_immediately_matching_the_old_behaviour() {
     assert!(started.elapsed() < Duration::from_secs(20));
     assert!(steps[0].result.output.contains("awaits operator approval"));
 }
+
+#[test]
+fn worker_heartbeat_fires_during_interaction_and_approval_wait() {
+    use harness::controller::Controller;
+    use harness::lifecycle::Lifecycle;
+    use harness::tools::InteractionContext;
+
+    let repo_approval = DisposableRepo::new("m43-hb-approval");
+    let repo_interaction = DisposableRepo::new("m43-hb-interaction");
+
+    let approval_handle = thread::spawn(move || {
+        let ctx = context(&repo_approval);
+        let store = PermissionStore::open_in_memory().unwrap();
+        store
+            .set(
+                "worker",
+                &PermissionSet {
+                    default: ToolPermission::Ask,
+                    order: None,
+                    rules: Vec::new(),
+                },
+            )
+            .unwrap();
+        let lifecycle = Lifecycle::open_in_memory().unwrap();
+        let run = lifecycle.start("card-1", "attempt-1", "worker").unwrap();
+        let _ = loop_().run_with(
+            "read app.rs",
+            ProjectPolicy::scripted(),
+            &ctx,
+            RunOptions {
+                permissions: Some(&store),
+                lifecycle: Some(&lifecycle),
+                run_id: Some(&run.id),
+                approval_wait: Some(Duration::from_secs(17)),
+                ..RunOptions::default()
+            },
+        );
+        let beats = lifecycle.heartbeats(&run.id).unwrap();
+        assert!(
+            beats
+                .iter()
+                .any(|beat| beat.note.contains("Waiting for operator approval")),
+            "expected approval wait heartbeat, got {beats:?}"
+        );
+    });
+
+    let interaction_handle = thread::spawn(move || {
+        let controller = Controller::open_fixture(&Controller::scratch("m43-hb-int"), 1).unwrap();
+        let project = controller.board.create_project("hb").unwrap().id;
+        let card = controller
+            .board
+            .create_card(&project, "Ask", "", 0, &[])
+            .unwrap();
+        let session = controller
+            .sessions
+            .create("worker", &project, "Ask")
+            .unwrap();
+        let run = controller
+            .lifecycle
+            .start(&card.id, "attempt-int", "worker")
+            .unwrap();
+        let mut services = ToolServices::default();
+        services.project = Some(project);
+        let ctx = ToolContext {
+            root: repo_interaction.root.clone(),
+            workspace: Arc::new(harness::workspace::Workspace::new(
+                repo_interaction.root.clone(),
+            )),
+            card_id: card.id.clone(),
+            owner: "worker".to_string(),
+            services,
+            board: Some(controller.board.clone()),
+            journal: Some(Arc::new(Journal::open_in_memory().unwrap())),
+        };
+        let loop_ = AgentLoop::new(
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "c1".to_string(),
+                    name: "ask_operator".to_string(),
+                    arguments: serde_json::json!({"prompt": "Proceed?"}),
+                }]),
+                ModelResponse::Text("done".into()),
+            ]))]),
+            ToolRegistry::builtins(),
+        );
+        let _ = loop_.run_with(
+            "ask operator",
+            ProjectPolicy::scripted(),
+            &ctx,
+            RunOptions {
+                interactions: Some(InteractionContext {
+                    controller: &controller,
+                    card_id: Some(&card.id),
+                    session_id: Some(&session.id),
+                }),
+                lifecycle: Some(&controller.lifecycle),
+                run_id: Some(&run.id),
+                interaction_wait: Some(Duration::from_secs(17)),
+                ..RunOptions::default()
+            },
+        );
+        let beats = controller.lifecycle.heartbeats(&run.id).unwrap();
+        assert!(
+            beats
+                .iter()
+                .any(|beat| beat.note.contains("Waiting for operator interaction")),
+            "expected interaction wait heartbeat, got {beats:?}"
+        );
+    });
+
+    approval_handle.join().unwrap();
+    interaction_handle.join().unwrap();
+}

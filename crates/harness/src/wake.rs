@@ -32,7 +32,7 @@ use crate::spending::RunSpend;
 use crate::tool_permissions::{PermissionResource, ToolPermission};
 use crate::usage::{UsageDetails, UsageKind};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -496,15 +496,31 @@ impl Controller {
         worker: &str,
         message_id: i64,
     ) -> Result<bool, String> {
-        let outbox = Outbox::open(&self.dir)?;
-        let inserted = outbox
+        let mut outbox = Outbox::open(&self.dir)?;
+        let tx = outbox
             .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let dispatched: Option<Option<String>> = tx
+            .query_row(
+                "SELECT dispatched_at FROM message_outbox
+                 WHERE message_id = ?1 AND project = ?2 AND recipient = ?3",
+                params![message_id, project, worker],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        if matches!(dispatched, Some(Some(_))) {
+            return Ok(false);
+        }
+        let inserted = tx
             .execute(
                 "INSERT OR IGNORE INTO wake_cancel (project, worker, message_id)
-             VALUES (?1, ?2, ?3)",
+                 VALUES (?1, ?2, ?3)",
                 params![project, worker, message_id],
             )
             .map_err(db)?;
+        tx.commit().map_err(db)?;
         Ok(inserted == 1)
     }
 
@@ -1009,7 +1025,12 @@ impl Controller {
                                 release: false,
                                 message,
                             })?;
-                        let output = match self.wake_action(wake, &call.name, &call.arguments) {
+                        let output = match self.wake_action(
+                            wake,
+                            card.as_deref(),
+                            &call.name,
+                            &call.arguments,
+                        ) {
                             Ok(text) => text,
                             Err(error) => format!("error: {error}"),
                         };
@@ -1060,7 +1081,13 @@ impl Controller {
 
     /// Execute one `conversation_update` action: reply to the originating
     /// thread, or add an authorized comment on the card the wake concerns.
-    fn wake_action(&self, wake: &PendingWake, tool: &str, args: &Value) -> Result<String, String> {
+    fn wake_action(
+        &self,
+        wake: &PendingWake,
+        card: Option<&str>,
+        tool: &str,
+        args: &Value,
+    ) -> Result<String, String> {
         if tool != TOOL {
             return Err(format!("this turn only has {TOOL}"));
         }
@@ -1081,12 +1108,12 @@ impl Controller {
                 // every member gets the inbox row and no one is woken.
                 let reply = match wake.kind {
                     WakeKind::Mention => SettleReply::Channel {
-                        card: wake.card.as_deref(),
+                        card,
                         session: None,
                     },
                     WakeKind::Direct => SettleReply::Direct {
                         recipients: &[wake.sender.as_str()],
-                        card: wake.card.as_deref(),
+                        card,
                         session: None,
                         channel: wake.channel.as_deref(),
                     },
@@ -1101,10 +1128,7 @@ impl Controller {
                 }
             }
             "note" => {
-                let card = wake
-                    .card
-                    .as_deref()
-                    .ok_or("this wake has no card to note")?;
+                let card = card.ok_or("this wake has no card to note")?;
                 if text.is_empty() || text.len() > 8192 {
                     return Err("note text must not be empty and must be at most 8192 bytes".into());
                 }

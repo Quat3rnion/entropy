@@ -136,12 +136,13 @@ pub(crate) fn authorize(
     wait: std::time::Duration,
     cancelled: impl Fn() -> bool,
     on_pending: impl FnOnce(&crate::tool_permissions::ApprovalRequest),
+    on_heartbeat: Option<&dyn Fn()>,
 ) -> Authorization {
     use crate::tool_call_policy::{decide, Decision, Denial};
     match decide(run, ctx, call, &dispatch, None) {
         Decision::Allow(allow) => Authorization::Allow(allow),
         Decision::Deny(denial) => Authorization::Deny(denial),
-        Decision::Ask(question) => match question.wait(wait, cancelled, on_pending) {
+        Decision::Ask(question) => match question.wait(wait, cancelled, on_pending, on_heartbeat) {
             Ok(Ok(answer)) => match decide(run, ctx, call, &dispatch, Some(answer)) {
                 Decision::Allow(allow) => Authorization::Allow(allow),
                 Decision::Deny(denial) => Authorization::Deny(denial),
@@ -278,6 +279,7 @@ pub struct InteractionContext<'a> {
 pub(crate) struct ToolRun<'a> {
     pub kind: crate::run_context::RunKind,
     pub interaction: InteractionContext<'a>,
+    pub lifecycle: Option<&'a crate::lifecycle::Lifecycle>,
     pub worker_run_id: Option<&'a str>,
     pub resource_call: Option<(&'a str, &'a str)>,
     pub resource_progress: Option<&'a std::sync::mpsc::Sender<Value>>,
@@ -874,9 +876,16 @@ impl Builtin {
             ));
         }
         let item = if item.state == State::Pending {
+            let heartbeat = || {
+                if let (Some(lifecycle), Some(run_id)) = (run.lifecycle, run.worker_run_id) {
+                    let _ = lifecycle.heartbeat(run_id, "Waiting for operator interaction", None);
+                }
+            };
+            let on_heartbeat: Option<&dyn Fn()> =
+                (run.lifecycle.is_some() && run.worker_run_id.is_some()).then_some(&heartbeat);
             controller
                 .interactions
-                .wait_in_run(&item.id, run.wait, run.cancellation)
+                .wait_in_run(&item.id, run.wait, run.cancellation, on_heartbeat)
                 .map_err(|error| {
                     if let Some(reason) = run
                         .cancellation

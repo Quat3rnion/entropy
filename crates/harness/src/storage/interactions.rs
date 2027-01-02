@@ -1,5 +1,6 @@
 use super::*;
 use crate::storage::surreal::{time, Db};
+use std::sync::Mutex;
 
 #[derive(Debug)]
 pub(super) struct SurrealStorage {
@@ -109,20 +110,39 @@ impl InteractionStorage for SurrealStorage {
         id: &str,
         timeout: Duration,
         cancel: Option<&crate::subagents::Cancellation>,
+        on_heartbeat: Option<&dyn Fn()>,
     ) -> Result<Interaction, String> {
         let mut started = Instant::now();
+        let mut last_heartbeat = Instant::now();
         let mut guard = self.epoch.lock().map_err(|err| err.to_string())?;
         loop {
             let item = self.get(id)?.ok_or("interaction not found")?;
             if item.state != State::Pending {
                 return Ok(item);
             }
+            if let Some(heartbeat) = on_heartbeat {
+                if last_heartbeat.elapsed() >= WAIT_HEARTBEAT_INTERVAL {
+                    drop(guard);
+                    heartbeat();
+                    last_heartbeat = Instant::now();
+                    guard = self.epoch.lock().map_err(|err| err.to_string())?;
+                    continue;
+                }
+            }
             if item.executing() {
                 started = Instant::now();
-                (guard, _) = self
-                    .changed
-                    .wait_timeout(guard, Duration::from_millis(100))
-                    .map_err(|e| e.to_string())?;
+                let wait_for = if on_heartbeat.is_some() {
+                    Duration::from_millis(100)
+                        .min(WAIT_HEARTBEAT_INTERVAL.saturating_sub(last_heartbeat.elapsed()))
+                } else {
+                    Duration::from_millis(100)
+                };
+                if !wait_for.is_zero() {
+                    (guard, _) = self
+                        .changed
+                        .wait_timeout(guard, wait_for)
+                        .map_err(|e| e.to_string())?;
+                }
                 continue;
             }
             if let Some(reason) = cancel.and_then(|token| token.reason()) {
@@ -157,6 +177,11 @@ impl InteractionStorage for SurrealStorage {
                 Duration::from_millis(100)
             } else {
                 Duration::from_secs(1)
+            };
+            let interval = if on_heartbeat.is_some() {
+                interval.min(WAIT_HEARTBEAT_INTERVAL.saturating_sub(last_heartbeat.elapsed()))
+            } else {
+                interval
             };
             (guard, _) = self
                 .changed

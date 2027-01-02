@@ -132,15 +132,10 @@ impl Controller {
         adapter = adapter.with_send_validation(move || {
             crate::chat_tools::live_project_inference(&board, &project, &project_settings)
         });
-        if let Some(id) = session_id {
-            adapter =
-                adapter.with_cancellation(crate::subagents::Cancellation::new(&self.sessions, id));
-        } else if scheduled_budget.is_some() {
-            // A sessionless scheduled prompt still gets a token, so the time
-            // limit ends a long model wait.
-            adapter = adapter.with_cancellation(
-                crate::subagents::Cancellation::detached().with_deadline(run_deadline),
-            );
+        if let Some(cancel) =
+            self.chat_cancellation(session_id, scheduled_budget.is_some(), run_deadline)
+        {
+            adapter = adapter.with_cancellation(cancel);
         }
         let vision = provider.accepts_images(&provider.model);
         let mut earlier = Vec::new();
@@ -702,6 +697,11 @@ impl Controller {
             crate::spending::permit(self, project_id, None, session_id, chrono::Utc::now())
                 .map_err(|err| err.to_string())?;
         }
+        let mut running_guard = RunningSessionGuard {
+            sessions: self.sessions.as_ref(),
+            id: None,
+            status: crate::sessions::SessionStatus::Failed,
+        };
         if let Some(id) = session_id.filter(|_| !is_command) {
             self.sessions
                 .resume_stopped(id)
@@ -709,6 +709,7 @@ impl Controller {
             self.sessions
                 .set_status(id, crate::sessions::SessionStatus::Running)
                 .map_err(|err| err.to_string())?;
+            running_guard.id = Some(id);
         }
         if let Some((file, _)) = command {
             response.commands.push(file.name.clone());
@@ -808,6 +809,7 @@ impl Controller {
             if let Some(reason) = outcome.blocked {
                 if let Some(id) = session_id {
                     let _ = self.sessions.fail_running(id);
+                    running_guard.id = None;
                 }
                 response.error = Some(reason.clone());
                 response.text = format!("Model request blocked by plugin: {reason}");
@@ -948,6 +950,8 @@ impl Controller {
                                         if let Some(deferred) = selection.inline_deferral {
                                             deferred.set(Some(provider.id.clone()));
                                         }
+                                        running_guard.status =
+                                            crate::sessions::SessionStatus::Waiting;
                                         return Ok(response);
                                     }
                                     Err(err) => Err(err.to_string()),
@@ -963,6 +967,7 @@ impl Controller {
                                 Err(err) => {
                                     if let Some(id) = session_id {
                                         let _ = self.sessions.fail_running(id);
+                                        running_guard.id = None;
                                     }
                                     let message = if let Ok(name) = self.providers.get(&provider.id)
                                     {
@@ -1245,6 +1250,7 @@ impl Controller {
                                 emit(event);
                             }
                         },
+                        None,
                     );
                     if let (Some(emit), Some(event)) =
                         (&mut sink, approval.resolved(context.permissions()))
@@ -1272,6 +1278,7 @@ impl Controller {
                     };
                     let run = crate::tools::ToolRun {
                         kind: context.kind(),
+                        lifecycle: None,
                         worker_run_id: None,
                         resource_call: None,
                         resource_progress: None,
@@ -1481,7 +1488,48 @@ impl Controller {
                 &format!("controller handled {} chat actions", response.actions.len()),
             );
         }
+        running_guard.id = None;
         Ok(response)
+    }
+
+    fn chat_cancellation(
+        &self,
+        session_id: Option<&str>,
+        has_budget: bool,
+        run_deadline: Option<crate::subagents::Deadline>,
+    ) -> Option<crate::subagents::Cancellation> {
+        if let Some(id) = session_id {
+            Some(
+                crate::subagents::Cancellation::new(&self.sessions, id).with_deadline(run_deadline),
+            )
+        } else if has_budget {
+            // A sessionless scheduled prompt still gets a token, so the time
+            // limit ends a long model wait.
+            Some(crate::subagents::Cancellation::detached().with_deadline(run_deadline))
+        } else {
+            None
+        }
+    }
+}
+
+struct RunningSessionGuard<'a> {
+    sessions: &'a crate::sessions::SessionRegistry,
+    id: Option<&'a str>,
+    status: crate::sessions::SessionStatus,
+}
+
+impl Drop for RunningSessionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            match self.status {
+                crate::sessions::SessionStatus::Failed => {
+                    let _ = self.sessions.fail_running(id);
+                }
+                status => {
+                    let _ = self.sessions.set_status(id, status);
+                }
+            }
+        }
     }
 }
 
@@ -1541,4 +1589,137 @@ struct ChatTurn {
     thinking: Option<String>,
     tools_used: Vec<String>,
     model: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    use crate::sessions::SessionStatus;
+
+    #[test]
+    fn chat_turn_clears_running_status_on_inline_deferral_and_early_error() {
+        let dir = Controller::scratch("chat-session-guard");
+        let controller = Controller::open_fixture(&dir, 1).unwrap();
+        let project = controller.board.create_project("guard").unwrap().id;
+        let provider = controller
+            .providers
+            .create_with_protocol(
+                "local",
+                ProviderKind::Local,
+                "fixture",
+                Some("http://127.0.0.1:9"),
+                AuthSource::None,
+                ProviderProtocol::OpenAI,
+            )
+            .unwrap()
+            .id;
+        controller.gate.set_limit(&provider, Some(1)).unwrap();
+        let held = controller.gate.try_acquire(&provider).unwrap();
+
+        let deferred_session = controller
+            .sessions
+            .create("orchestrator", &project, "defer")
+            .unwrap()
+            .id;
+        let inline_deferral = std::cell::Cell::new(None);
+        let _ = controller
+            .chat_with_kind(
+                &project,
+                Some(&deferred_session),
+                "hello",
+                ChatSelection {
+                    inline_queue_provider: Some("other-provider"),
+                    inline_deferral: Some(&inline_deferral),
+                    ..Default::default()
+                },
+                &[],
+                None,
+                UsageKind::Schedule,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            inline_deferral.into_inner().as_deref(),
+            Some(provider.as_str())
+        );
+        let deferred_state = controller
+            .sessions
+            .get(&deferred_session)
+            .unwrap()
+            .unwrap()
+            .status;
+        assert_ne!(
+            deferred_state,
+            SessionStatus::Running,
+            "inline deferral must clear running status"
+        );
+        drop(held);
+
+        let err_session = controller
+            .sessions
+            .create("orchestrator", &project, "early-err")
+            .unwrap()
+            .id;
+        let project_dir = dir.join("repo");
+        std::fs::create_dir_all(project_dir.join(".entropy/commands")).unwrap();
+        std::fs::write(
+            project_dir.join(".entropy/commands/missing.md"),
+            "---\nagent: missing-agent\n---\nhello\n",
+        )
+        .unwrap();
+        controller
+            .board
+            .set_project_location(&project, project_dir.to_str().unwrap(), None, None)
+            .unwrap();
+        let err = controller.chat_with_kind(
+            &project,
+            Some(&err_session),
+            "/missing",
+            ChatSelection::default(),
+            &[],
+            None,
+            UsageKind::Chat,
+            None,
+            None,
+        );
+        assert!(
+            err.is_err(),
+            "expected unknown command agent error: {err:?}"
+        );
+        let err_state = controller
+            .sessions
+            .get(&err_session)
+            .unwrap()
+            .unwrap()
+            .status;
+        assert_eq!(
+            err_state,
+            SessionStatus::Failed,
+            "early ? exit must fail running session"
+        );
+    }
+
+    #[test]
+    fn session_backed_schedule_attaches_run_deadline_to_cancellation() {
+        let dir = Controller::scratch("chat-schedule-deadline");
+        let controller = Controller::open_fixture(&dir, 1).unwrap();
+        let project = controller.board.create_project("sched").unwrap().id;
+        let session = controller
+            .sessions
+            .create("orchestrator", &project, "scheduled")
+            .unwrap()
+            .id;
+        let deadline = crate::subagents::Deadline::card_budget(
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        );
+        let cancel = controller
+            .chat_cancellation(Some(&session), true, Some(deadline))
+            .expect("session-backed schedule must attach cancellation");
+        assert!(
+            cancel.reason().is_some(),
+            "session-backed schedule cancellation must carry run_deadline"
+        );
+    }
 }

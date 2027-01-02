@@ -150,13 +150,17 @@ impl Question<'_> {
         wait: Duration,
         cancelled: impl Fn() -> bool,
         on_pending: impl FnOnce(&ApprovalRequest),
+        on_heartbeat: Option<&dyn Fn()>,
     ) -> Result<Result<Answer, String>, String> {
         if self.request.state == ApprovalState::Pending {
             on_pending(&self.request);
         }
-        let mut decision =
-            self.store
-                .take_decision(&self.request.id, Instant::now() + wait, &cancelled)?;
+        let mut decision = self.store.take_decision(
+            &self.request.id,
+            Instant::now() + wait,
+            &cancelled,
+            on_heartbeat,
+        )?;
         if cancelled() {
             let _ = self.store.deny(&self.request.id);
             return Err("session stopped".into());
@@ -174,9 +178,12 @@ impl Question<'_> {
                 }
                 return Err(format!("The agent change approval expired after {waited}. Nobody decided. Call {} again to create a new approval request.", self.request.tool));
             } else {
-                decision =
-                    self.store
-                        .take_decision(&self.request.id, Instant::now(), &cancelled)?;
+                decision = self.store.take_decision(
+                    &self.request.id,
+                    Instant::now(),
+                    &cancelled,
+                    on_heartbeat,
+                )?;
             }
         }
         Ok(match decision {
@@ -1595,6 +1602,7 @@ mod tests {
                     |request| {
                         store.approve(&request.id).unwrap();
                     },
+                    None,
                 )
                 .unwrap()
                 .unwrap();
@@ -1633,6 +1641,7 @@ mod tests {
                     |request| {
                         store.approve(&request.id).unwrap();
                     },
+                    None,
                 )
                 .unwrap()
                 .unwrap();
@@ -1915,6 +1924,7 @@ mod tests {
                 |request| {
                     store.approve_with(&request.id, Remember::Session).unwrap();
                 },
+                None,
             )
             .unwrap()
             .unwrap();
@@ -2075,6 +2085,7 @@ mod tests {
                 |request| {
                     store.approve(&request.id).unwrap();
                 },
+                None,
             )
             .unwrap()
             .unwrap();

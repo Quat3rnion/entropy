@@ -1248,12 +1248,33 @@ impl SqliteSessionRegistry {
             ],
         )
         .map_err(|e| SessionError::Io(format!("inject: {e}")))?;
+        let steer_targets = if kind == InjectionKind::Steer {
+            let mut stmt = tx
+                .prepare(
+                    "WITH RECURSIVE family(id) AS (
+                         SELECT id FROM sessions WHERE id = ?1
+                         UNION ALL
+                         SELECT s.id FROM sessions s JOIN family f ON s.parent_id = f.id
+                     )
+                     SELECT id FROM sessions
+                     WHERE id IN (SELECT id FROM family)
+                       AND (id = ?1 OR status IN ('running', 'waiting'))",
+                )
+                .map_err(|e| SessionError::Io(e.to_string()))?;
+            stmt.query_map(params![session_id], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(|e| SessionError::Io(e.to_string()))?
+        } else {
+            Vec::new()
+        };
         tx.commit().map_err(Self::injection_error)?;
         if kind == InjectionKind::Steer {
             let cancels = self.cancel_tokens();
-            if let Some(token) = cancels.get(session_id).and_then(Weak::upgrade) {
-                token.steering.store(true, Ordering::Release);
-                token.generation.fetch_add(1, Ordering::Release);
+            for id in steer_targets {
+                if let Some(token) = cancels.get(&id).and_then(Weak::upgrade) {
+                    token.steering.store(true, Ordering::Release);
+                    token.generation.fetch_add(1, Ordering::Release);
+                }
             }
         }
         Ok(injection)

@@ -402,6 +402,7 @@ pub(crate) fn run_shell(
                 sink(event);
             }
         },
+        None,
     );
     if let (Some(sink), Some(event)) = (
         sink.as_deref_mut(),

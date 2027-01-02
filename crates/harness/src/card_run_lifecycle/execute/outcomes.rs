@@ -643,9 +643,12 @@ pub(super) fn assemble_children(
     if cancellation.stopped() {
         return Err("The operator stopped the card run during assembly verification.".into());
     }
-    let terminal = if verification.as_ref().is_ok_and(|(check, _, _)| {
-        controller.on_phone() || check.candidate == crate::verifier::CheckOutcome::Passed
-    }) {
+    let passed = controller.on_phone()
+        || unchecked(&verification, &sandbox)
+        || verification
+            .as_ref()
+            .is_ok_and(|(check, _, _)| check.candidate == crate::verifier::CheckOutcome::Passed);
+    let terminal = if passed {
         TerminalKind::Review
     } else {
         TerminalKind::Blocked
@@ -666,7 +669,14 @@ pub(super) fn assemble_children(
         .map_err(|e| e.to_string())?;
     controller
         .sessions
-        .set_status(&session.id, SessionStatus::Completed)
+        .set_status(
+            &session.id,
+            if passed {
+                SessionStatus::Completed
+            } else {
+                SessionStatus::Failed
+            },
+        )
         .map_err(|e| e.to_string())?;
     Ok(outcome)
 }

@@ -379,6 +379,7 @@ impl AgentLoop {
             .map(|interaction| crate::tools::ToolRun {
                 kind: context.kind(),
                 interaction,
+                lifecycle: wiring.lifecycle,
                 worker_run_id: wiring.run_id,
                 resource_call: None,
                 resource_progress: None,
@@ -1072,9 +1073,15 @@ impl AgentLoop {
                         } else {
                             Ok(None)
                         };
-                        if let Some(injection) =
-                            next.map_err(|e| AgentError::Tool(e.to_string()))?
+                        let next = next.map_err(|e| AgentError::Tool(e.to_string()))?;
+                        if !turn_complete
+                            && steering
+                            && next.is_none()
+                            && options.subagent.is_some()
                         {
+                            return Err(AgentError::Tool("interrupted by parent steer".into()));
+                        }
+                        if let Some(injection) = next {
                             emit_trace(
                                 wiring.traces,
                                 &trace_id,
@@ -3145,6 +3152,20 @@ impl AgentLoop {
                                 } else if let Err(error) = &proposal {
                                     Authorization::Deny(Denial::Early(error.clone()))
                                 } else {
+                                    let approval_heartbeat = || {
+                                        if let (Some(lifecycle), Some(run_id)) =
+                                            (wiring.lifecycle, wiring.run_id)
+                                        {
+                                            let _ = lifecycle.heartbeat(
+                                                run_id,
+                                                "Waiting for operator approval",
+                                                None,
+                                            );
+                                        }
+                                    };
+                                    let on_heartbeat: Option<&dyn Fn()> =
+                                        (wiring.lifecycle.is_some() && wiring.run_id.is_some())
+                                            .then_some(&approval_heartbeat);
                                     authorize(
                                         context,
                                         ctx,
@@ -3176,6 +3197,7 @@ impl AgentLoop {
                                         },
                                         || interrupt().is_some() || cancelled(),
                                         on_approval,
+                                        on_heartbeat,
                                     )
                                 };
                                 if let Some(event) = approval.resolved(context.permissions()) {

@@ -1825,3 +1825,56 @@ fn wake_preserves_reply_items_and_partial_text_and_enables_cache_marks() {
     assert_eq!(assistant["content"][1]["type"], "text");
     assert_eq!(assistant["content"][1]["text"], "Sending reply now.");
 }
+
+#[test]
+fn cancel_wake_returns_false_after_dispatch_and_wake_action_uses_resolved_card() {
+    let f = Fixture::named("wake-cancel-and-resolved-card");
+    f.allow("scout", "board_comment");
+    let card = f
+        .controller()
+        .board
+        .create_card(&f.project, "resolved target", "", 0, &[])
+        .unwrap();
+    let session = f
+        .controller()
+        .sessions
+        .create("peer", &f.project, "sender")
+        .unwrap();
+    f.controller()
+        .sessions
+        .link_card(&card.id, &session.id)
+        .unwrap();
+    let seen = f.provider(vec![
+        tool_call(
+            "conversation_update",
+            json!({"action": "note", "text": "resolved card note"}),
+        ),
+        answer("noted"),
+    ]);
+    let id = f.seeded_dm_scoped("peer", "scout", "note this card", None, Some(&session.id));
+    f.outbox(id, "scout", "operator", 0, true);
+    let report = f.controller().sweep_wakes().unwrap();
+    assert_eq!(report.dispatched, 1, "{report:?}");
+    f.wait_for_requests(&seen, 2);
+
+    assert!(
+        !f.controller().cancel_wake(&f.project, "scout", id).unwrap(),
+        "cancel_wake must return false after dispatched_at is set"
+    );
+    let cancelled: i64 = f
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM wake_cancel WHERE project = ?1 AND worker = 'scout' AND message_id = ?2",
+            params![f.project, id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cancelled, 0);
+
+    let events = f.controller().board.events(&card.id).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "card.commented"),
+        "expected note on resolved card {}, got {events:?}",
+        card.id
+    );
+}

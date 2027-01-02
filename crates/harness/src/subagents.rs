@@ -393,8 +393,15 @@ impl Tasks<'_> {
         let (result, thinking, instructions) =
             self.run_child(&agent, &parent, &child, card, &call.id, prompt, inline_head);
         let cancellation = Cancellation::new(&self.controller.sessions, &child.id);
+        let pending = !cancellation.stopped()
+            && matches!(
+                result,
+                Err(AgentError::InteractionPending(_) | AgentError::ForgePending(_))
+            );
         let status = if cancellation.stopped() {
             "stopped"
+        } else if pending {
+            "waiting"
         } else if result.is_ok() {
             "done"
         } else {
@@ -438,6 +445,12 @@ impl Tasks<'_> {
                 status == "error",
             )
             .map_err(|e| err(e.to_string()))?;
+        if pending {
+            let _ = self
+                .controller
+                .sessions
+                .set_status(&child.id, crate::sessions::SessionStatus::Waiting);
+        }
         if let Ok(mut recorded) = self.recorded_calls.lock() {
             recorded.insert(call.id.clone());
         }
@@ -454,6 +467,8 @@ impl Tasks<'_> {
                 log_handle: None,
                 revision: None,
             })
+        } else if pending {
+            Err(map_pending_child_result(result).unwrap_err())
         } else if let Err(AgentError::SpendingPaused(reason)) = result {
             Err(ToolError::SpendingPaused(reason))
         } else {
@@ -736,5 +751,41 @@ fn forward(
             let _ = lifecycle.heartbeat(run_id, "waiting for a subagent", None);
             next_heartbeat = Instant::now() + Duration::from_secs(15);
         }
+    }
+}
+
+fn map_pending_child_result(
+    result: Result<String, AgentError>,
+) -> Result<Result<String, AgentError>, ToolError> {
+    match result {
+        Err(AgentError::InteractionPending(id)) => Err(ToolError::InteractionPending(id)),
+        Err(AgentError::ForgePending(wait)) => Err(ToolError::ForgePending(wait)),
+        other => Ok(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_interaction_pending_and_forge_pending_propagate_to_parent() {
+        let mapped = map_pending_child_result(Err(AgentError::InteractionPending("int-1".into())));
+        assert!(matches!(mapped, Err(ToolError::InteractionPending(id)) if id == "int-1"));
+
+        let parked = crate::forge_wait::Parked::publication(
+            crate::forge::Pull {
+                pr: 7,
+                url: "https://github.com/o/r/pull/7".into(),
+                host: "github.com".into(),
+                path: "o/r".into(),
+                branch: "main".into(),
+                kind: crate::forge::ForgeKind::GitHub,
+            },
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+            None,
+        );
+        let mapped = map_pending_child_result(Err(AgentError::ForgePending(Box::new(parked))));
+        assert!(matches!(mapped, Err(ToolError::ForgePending(wait)) if wait.summary()["pr"] == 7));
     }
 }

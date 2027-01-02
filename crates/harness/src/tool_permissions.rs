@@ -1645,10 +1645,18 @@ impl PermissionStore {
         id: &str,
         deadline: Instant,
         cancelled: impl Fn() -> bool,
+        on_heartbeat: Option<&dyn Fn()>,
     ) -> Result<Option<ApprovalDecision>, String> {
+        let mut last_heartbeat = Instant::now();
         loop {
             if cancelled() {
                 return Ok(None);
+            }
+            if let Some(heartbeat) = on_heartbeat {
+                if last_heartbeat.elapsed() >= crate::interactions::WAIT_HEARTBEAT_INTERVAL {
+                    heartbeat();
+                    last_heartbeat = Instant::now();
+                }
             }
             {
                 let conn = self.lock()?;
@@ -1677,7 +1685,15 @@ impl PermissionStore {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            std::thread::sleep(remaining.min(Duration::from_millis(250)));
+            let wait_for = if on_heartbeat.is_some() {
+                remaining.min(Duration::from_millis(250)).min(
+                    crate::interactions::WAIT_HEARTBEAT_INTERVAL
+                        .saturating_sub(last_heartbeat.elapsed()),
+                )
+            } else {
+                remaining.min(Duration::from_millis(250))
+            };
+            std::thread::sleep(wait_for);
         }
     }
 
@@ -2172,7 +2188,9 @@ mod platform_tests {
         );
         assert!(
             matches!(
-                store.take_decision(&id, Instant::now(), || false).unwrap(),
+                store
+                    .take_decision(&id, Instant::now(), || false, None)
+                    .unwrap(),
                 Some(ApprovalDecision::Denied)
             ),
             "the revoked approval can never be redeemed"
@@ -2340,13 +2358,13 @@ mod platform_tests {
         // never installs twice.
         assert!(matches!(
             store
-                .take_decision(&request.id, Instant::now(), || false)
+                .take_decision(&request.id, Instant::now(), || false, None)
                 .unwrap(),
             Some(ApprovalDecision::Once)
         ));
         assert!(matches!(
             store
-                .take_decision(&request.id, Instant::now(), || false)
+                .take_decision(&request.id, Instant::now(), || false, None)
                 .unwrap(),
             Some(ApprovalDecision::Denied)
         ));
@@ -2374,7 +2392,7 @@ mod platform_tests {
             .is_err());
         assert!(matches!(
             store
-                .take_decision(&fresh.id, Instant::now(), || false)
+                .take_decision(&fresh.id, Instant::now(), || false, None)
                 .unwrap(),
             Some(ApprovalDecision::Denied)
         ));
@@ -2400,7 +2418,7 @@ mod platform_tests {
         assert!(!store.expire_pending(&decided.id).unwrap());
         assert!(matches!(
             store
-                .take_decision(&decided.id, Instant::now(), || false)
+                .take_decision(&decided.id, Instant::now(), || false, None)
                 .unwrap(),
             Some(ApprovalDecision::Once)
         ));
@@ -2435,7 +2453,7 @@ mod platform_tests {
         assert!(store.pending(None).unwrap().is_empty());
         assert!(matches!(
             store
-                .take_decision(&unconsumed, Instant::now(), || false)
+                .take_decision(&unconsumed, Instant::now(), || false, None)
                 .unwrap(),
             Some(ApprovalDecision::Denied)
         ));

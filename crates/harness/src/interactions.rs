@@ -178,6 +178,8 @@ pub struct Filter<'a> {
 pub(crate) type PrepareAnswer<'a> =
     Box<dyn FnOnce(&Interaction) -> Result<Option<Value>, String> + 'a>;
 
+pub(crate) const WAIT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
 crate::store_facade::store_facade! {
 InteractionStore(InteractionStorage, SqliteInteractionStore) -> String;
     [field event_sink: Option<(std::sync::Arc<crate::event_memory::EventLog>, std::sync::Weak<crate::sessions::SessionRegistry>)>;]
@@ -187,7 +189,7 @@ InteractionStore(InteractionStorage, SqliteInteractionStore) -> String;
     ]
     pub fn get(&self, id: &str) -> Result<Option<Interaction>, String>;
     pub fn list(&self, filter: Filter<'_>) -> Result<Vec<Interaction>, String>;
-    pub(crate) fn wait_in_run(&self, id: &str, timeout: Duration, cancel: Option<&crate::subagents::Cancellation>) -> Result<Interaction, String>;
+    pub(crate) fn wait_in_run(&self, id: &str, timeout: Duration, cancel: Option<&crate::subagents::Cancellation>, on_heartbeat: Option<&dyn Fn()>) -> Result<Interaction, String>;
     pub(crate) fn deferred_answers(&self, project: &str, card: Option<&str>, session: Option<&str>) -> Result<Vec<Interaction>, String>;
     pub(crate) fn mark_delivered(&self, items: &[Interaction]) -> Result<(), String>;
     pub(crate) fn defer(&self, id: &str) -> Result<(), String>;
@@ -392,22 +394,41 @@ impl SqliteInteractionStore {
         id: &str,
         timeout: Duration,
         cancel: Option<&crate::subagents::Cancellation>,
+        on_heartbeat: Option<&dyn Fn()>,
     ) -> Result<Interaction, String> {
         let mut started = Instant::now();
+        let mut last_heartbeat = Instant::now();
         let mut conn = self.lock()?;
         loop {
             let item = Self::get_in(&conn, id)?.ok_or("interaction not found")?;
             if item.state != State::Pending {
                 return Ok(item);
             }
+            if let Some(heartbeat) = on_heartbeat {
+                if last_heartbeat.elapsed() >= WAIT_HEARTBEAT_INTERVAL {
+                    drop(conn);
+                    heartbeat();
+                    last_heartbeat = Instant::now();
+                    conn = self.lock()?;
+                    continue;
+                }
+            }
             // An approved script runs: its end, not this wait, decides. A stop
             // reaches the run through the root service.
             if item.executing() {
                 started = Instant::now();
-                (conn, _) = self
-                    .changed
-                    .wait_timeout(conn, Duration::from_millis(100))
-                    .map_err(|e| e.to_string())?;
+                let wait_for = if on_heartbeat.is_some() {
+                    Duration::from_millis(100)
+                        .min(WAIT_HEARTBEAT_INTERVAL.saturating_sub(last_heartbeat.elapsed()))
+                } else {
+                    Duration::from_millis(100)
+                };
+                if !wait_for.is_zero() {
+                    (conn, _) = self
+                        .changed
+                        .wait_timeout(conn, wait_for)
+                        .map_err(|e| e.to_string())?;
+                }
                 continue;
             }
             if let Some(reason) = cancel.and_then(|token| token.reason()) {
@@ -430,6 +451,11 @@ impl SqliteInteractionStore {
                 Duration::from_millis(100)
             } else {
                 Duration::from_secs(1)
+            };
+            let interval = if on_heartbeat.is_some() {
+                interval.min(WAIT_HEARTBEAT_INTERVAL.saturating_sub(last_heartbeat.elapsed()))
+            } else {
+                interval
             };
             (conn, _) = self
                 .changed
@@ -626,7 +652,7 @@ impl InteractionStore {
     /// Return the row on resolution or timeout. Defer a still-pending answer
     /// before unlocking, so it cannot fall between this run and the next.
     pub fn wait(&self, id: &str, timeout: Duration) -> Result<Interaction, String> {
-        self.wait_in_run(id, timeout, None)
+        self.wait_in_run(id, timeout, None, None)
     }
 }
 
