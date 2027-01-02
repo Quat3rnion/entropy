@@ -719,14 +719,20 @@ fn skip_escaped(raw: &str, backslash: usize) -> usize {
     next + raw[next..].chars().next().map_or(0, char::len_utf8)
 }
 
-fn skip_quoted(raw: &str, start: usize, quote: u8) -> Option<usize> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Quote {
+    byte: u8,
+    escapes: bool,
+}
+
+fn skip_quoted(raw: &str, start: usize, quote: u8, escapes: bool) -> Option<usize> {
     let bytes = raw.as_bytes();
     let mut i = start + 1;
     while i < bytes.len() {
         if bytes[i] == quote {
             return Some(i);
         }
-        if quote == b'"' && bytes[i] == b'\\' {
+        if escapes && bytes[i] == b'\\' {
             i = skip_escaped(raw, i);
             continue;
         }
@@ -735,14 +741,35 @@ fn skip_quoted(raw: &str, start: usize, quote: u8) -> Option<usize> {
     None
 }
 
-fn skip_balanced(raw: &str, mut i: usize, open: u8, close: u8) -> usize {
+fn skip_escaped_quote(raw: &str, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = start + 2;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes.get(i + 1) == Some(&b'"') {
+                return Some(i);
+            }
+            i = skip_escaped(raw, i);
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_balanced(raw: &str, mut i: usize, open: u8, close: u8) -> (usize, bool) {
     let bytes = raw.as_bytes();
     let mut depth = 1usize;
     while i < bytes.len() {
         let byte = bytes[i];
-        if matches!(byte, b'\'' | b'"') {
-            let Some(end) = skip_quoted(raw, i, byte) else {
-                return line_end(bytes, i + 1);
+        if byte == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+            let Some(end) = skip_quoted(raw, i + 1, b'\'', true) else {
+                return (line_end(bytes, i + 2), true);
+            };
+            i = end + 1;
+        } else if matches!(byte, b'\'' | b'"') {
+            let Some(end) = skip_quoted(raw, i, byte, byte == b'"') else {
+                return (line_end(bytes, i + 1), true);
             };
             i = end + 1;
         } else if byte == b'\\' {
@@ -754,13 +781,13 @@ fn skip_balanced(raw: &str, mut i: usize, open: u8, close: u8) -> usize {
             depth -= 1;
             i += 1;
             if depth == 0 {
-                return i;
+                return (i, false);
             }
         } else {
             i += 1;
         }
     }
-    i
+    (i, false)
 }
 
 fn skip_backtick(raw: &str, mut i: usize) -> usize {
@@ -777,49 +804,105 @@ fn skip_backtick(raw: &str, mut i: usize) -> usize {
     i
 }
 
-fn skip_shell_word(raw: &str, mut i: usize) -> usize {
+fn skip_shell_word(raw: &str, mut i: usize, escapes: bool) -> (usize, bool) {
     let bytes = raw.as_bytes();
     while i < bytes.len() && !is_shell_delim(bytes[i]) {
         match bytes[i] {
-            b'\'' | b'"' => {
-                let Some(close) = skip_quoted(raw, i, bytes[i]) else {
-                    return line_end(bytes, i + 1);
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                let Some(close) = skip_quoted(raw, i + 1, b'\'', true) else {
+                    return (line_end(bytes, i + 2), true);
                 };
                 i = close + 1;
             }
-            b'\\' => i = skip_escaped(raw, i),
-            b'$' if bytes.get(i + 1) == Some(&b'(') => i = skip_balanced(raw, i + 2, b'(', b')'),
-            b'$' if bytes.get(i + 1) == Some(&b'{') => i = skip_balanced(raw, i + 2, b'{', b'}'),
+            b'\'' | b'"' => {
+                let Some(close) = skip_quoted(raw, i, bytes[i], bytes[i] == b'"') else {
+                    return (line_end(bytes, i + 1), true);
+                };
+                i = close + 1;
+            }
+            b'\\' if escapes => i = skip_escaped(raw, i),
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                let (next, unclosed) = skip_balanced(raw, i + 2, b'(', b')');
+                if unclosed {
+                    return (next, true);
+                }
+                i = next;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                let (next, unclosed) = skip_balanced(raw, i + 2, b'{', b'}');
+                if unclosed {
+                    return (next, true);
+                }
+                i = next;
+            }
             b'`' => i = skip_backtick(raw, i + 1),
             _ => i += 1,
         }
     }
-    i
+    (i, false)
 }
 
-fn shell_value_span(raw: &str, start: usize) -> (usize, usize) {
+fn shell_value_span(raw: &str, start: usize, outer: Option<Quote>) -> (usize, usize, &'static str) {
     let bytes = raw.as_bytes();
     let Some(&first) = bytes.get(start) else {
-        return (start, start);
+        return (start, start, "[REDACTED]");
     };
     if is_shell_delim(first) {
-        return (start, start);
+        return (start, start, "[REDACTED]");
     }
-    if matches!(first, b'\'' | b'"') {
-        let Some(close) = skip_quoted(raw, start, first) else {
-            let from = skip_ascii_ws(bytes, start + 1);
-            if bytes[from..].starts_with(b"-----BEGIN") {
-                return (from, bytes.len());
+    let escapes = outer.is_none_or(|quote| quote.escapes);
+    if outer.is_some_and(|quote| quote.byte == b'"' && quote.escapes)
+        && bytes[start..].starts_with(b"\\\"")
+    {
+        if let Some(close) = skip_escaped_quote(raw, start) {
+            let after = close + 2;
+            if bytes.get(after).is_none_or(|b| is_shell_delim(*b)) {
+                return (start, after, "[REDACTED]");
             }
-            return (from, line_end(bytes, from));
+            let (end, _) = skip_shell_word(raw, after, true);
+            return (start, end, "[REDACTED]");
+        }
+        return (start, line_end(bytes, start), "[REDACTED]");
+    }
+    let quoted = if first == b'$' && bytes.get(start + 1) == Some(&b'\'') {
+        Some((start + 1, start + 2, b'\'', true))
+    } else if matches!(first, b'\'' | b'"') {
+        Some((start, start + 1, first, first == b'"'))
+    } else {
+        None
+    };
+    if let Some((qstart, content_start, qbyte, qescapes)) = quoted {
+        let Some(close) = skip_quoted(raw, qstart, qbyte, qescapes) else {
+            if outer.is_none() {
+                let from = skip_ascii_ws(bytes, content_start);
+                let end = if bytes[from..].starts_with(b"-----BEGIN") {
+                    bytes.len()
+                } else {
+                    line_end(bytes, from)
+                };
+                return (start, end, "[REDACTED] (unclosed quote)");
+            }
+            return (start, line_end(bytes, start), "[REDACTED]");
         };
         let after = close + 1;
         if bytes.get(after).is_none_or(|b| is_shell_delim(*b)) {
-            return (start + 1, close);
+            return (content_start, close, "[REDACTED]");
         }
-        return (start, skip_shell_word(raw, after));
+        let (end, unclosed) = skip_shell_word(raw, after, escapes);
+        let marker = if unclosed && outer.is_none() {
+            "[REDACTED] (unclosed quote)"
+        } else {
+            "[REDACTED]"
+        };
+        return (start, end, marker);
     }
-    (start, skip_shell_word(raw, start))
+    let (end, unclosed) = skip_shell_word(raw, start, escapes);
+    let marker = if unclosed && outer.is_none() {
+        "[REDACTED] (unclosed quote)"
+    } else {
+        "[REDACTED]"
+    };
+    (start, end, marker)
 }
 
 fn redact_shell_secrets(raw: &str) -> String {
@@ -827,22 +910,70 @@ fn redact_shell_secrets(raw: &str) -> String {
     let mut out = String::new();
     let mut copied = 0;
     let mut cursor = 0;
+    let mut outer_quote: Option<(Quote, usize, usize)> = None;
     while cursor < bytes.len() {
-        let at_token_start = cursor == 0 || is_shell_delim(bytes[cursor - 1]);
-        if at_token_start && bytes[cursor..].starts_with(b"--") {
+        if let Some((quote, _, quote_end)) = outer_quote {
+            if cursor >= quote_end {
+                outer_quote = None;
+                if cursor == quote_end {
+                    cursor += 1;
+                    continue;
+                }
+            } else if quote.escapes && bytes[cursor] == b'\\' {
+                cursor = skip_escaped(raw, cursor).min(quote_end);
+                continue;
+            }
+        } else {
+            if bytes[cursor] == b'\\' {
+                cursor = skip_escaped(raw, cursor);
+                continue;
+            }
+            if bytes[cursor] == b'$' && bytes.get(cursor + 1) == Some(&b'\'') {
+                let quote = Quote {
+                    byte: b'\'',
+                    escapes: true,
+                };
+                let quote_end =
+                    skip_quoted(raw, cursor + 1, quote.byte, quote.escapes).unwrap_or(bytes.len());
+                outer_quote = Some((quote, cursor + 2, quote_end));
+                cursor += 2;
+                continue;
+            }
+            if matches!(bytes[cursor], b'\'' | b'"') {
+                let quote = Quote {
+                    byte: bytes[cursor],
+                    escapes: bytes[cursor] == b'"',
+                };
+                let quote_end =
+                    skip_quoted(raw, cursor, quote.byte, quote.escapes).unwrap_or(bytes.len());
+                outer_quote = Some((quote, cursor + 1, quote_end));
+                cursor += 1;
+                continue;
+            }
+        }
+        let seg_end = outer_quote.map_or(bytes.len(), |(_, _, end)| end);
+        let seg = &raw[..seg_end];
+        let seg_bytes = seg.as_bytes();
+        let outer = outer_quote.map(|(quote, _, _)| quote);
+        let at_token_start = cursor == 0
+            || is_shell_delim(bytes[cursor - 1])
+            || outer_quote.is_some_and(|(_, start, _)| cursor == start);
+        if at_token_start && seg_bytes[cursor..].starts_with(b"--") {
             let name_start = cursor + 2;
-            if bytes.get(name_start).is_some_and(|b| is_ident_byte(*b)) {
+            if seg_bytes.get(name_start).is_some_and(|b| is_ident_byte(*b)) {
                 let mut name_end = name_start;
-                while bytes.get(name_end).is_some_and(|b| is_flag_byte(*b)) {
+                while seg_bytes.get(name_end).is_some_and(|b| is_flag_byte(*b)) {
                     name_end += 1;
                 }
-                let flag = &raw[name_start..name_end];
-                if bytes.get(name_end) == Some(&b'=') && bytes.get(name_end + 1) != Some(&b'=') {
+                let flag = &seg[name_start..name_end];
+                if seg_bytes.get(name_end) == Some(&b'=')
+                    && seg_bytes.get(name_end + 1) != Some(&b'=')
+                {
                     if secret_name(&flag.replace('-', "_")) {
-                        let (from, to) = shell_value_span(raw, name_end + 1);
+                        let (from, to, marker) = shell_value_span(seg, name_end + 1, outer);
                         if from < to {
                             out.push_str(&raw[copied..from]);
-                            out.push_str("[REDACTED]");
+                            out.push_str(marker);
                             copied = to;
                             cursor = to;
                             continue;
@@ -852,25 +983,25 @@ fn redact_shell_secrets(raw: &str) -> String {
                     continue;
                 }
                 if secret_flag(flag)
-                    && bytes
+                    && seg_bytes
                         .get(name_end)
                         .is_some_and(|b| matches!(b, b' ' | b'\t'))
                 {
                     let mut val_start = name_end;
-                    while bytes
+                    while seg_bytes
                         .get(val_start)
                         .is_some_and(|b| matches!(b, b' ' | b'\t'))
                     {
                         val_start += 1;
                     }
-                    if bytes
+                    if seg_bytes
                         .get(val_start)
                         .is_some_and(|b| !is_shell_delim(*b) && !matches!(b, b'-' | b'#'))
                     {
-                        let (from, to) = shell_value_span(raw, val_start);
+                        let (from, to, marker) = shell_value_span(seg, val_start, outer);
                         if from < to {
                             out.push_str(&raw[copied..from]);
-                            out.push_str("[REDACTED]");
+                            out.push_str(marker);
                             copied = to;
                             cursor = to;
                             continue;
@@ -881,23 +1012,32 @@ fn redact_shell_secrets(raw: &str) -> String {
                 continue;
             }
         }
-        if is_ident_byte(bytes[cursor]) && (cursor == 0 || !is_ident_byte(bytes[cursor - 1])) {
+        if is_ident_byte(seg_bytes[cursor])
+            && (cursor == 0 || !is_ident_byte(seg_bytes[cursor - 1]))
+        {
             let mut ident_end = cursor;
-            while bytes.get(ident_end).is_some_and(|b| is_ident_byte(*b)) {
+            while seg_bytes.get(ident_end).is_some_and(|b| is_ident_byte(*b)) {
                 ident_end += 1;
             }
-            if bytes.get(ident_end) == Some(&b'=') && bytes.get(ident_end + 1) != Some(&b'=') {
-                if secret_name(&raw[cursor..ident_end]) {
-                    let (from, to) = shell_value_span(raw, ident_end + 1);
+            let assign_eq = if seg_bytes.get(ident_end) == Some(&b'+') {
+                ident_end + 1
+            } else {
+                ident_end
+            };
+            if seg_bytes.get(assign_eq) == Some(&b'=')
+                && seg_bytes.get(assign_eq + 1) != Some(&b'=')
+            {
+                if secret_name(&seg[cursor..ident_end]) {
+                    let (from, to, marker) = shell_value_span(seg, assign_eq + 1, outer);
                     if from < to {
                         out.push_str(&raw[copied..from]);
-                        out.push_str("[REDACTED]");
+                        out.push_str(marker);
                         copied = to;
                         cursor = to;
                         continue;
                     }
                 }
-                cursor = ident_end + 1;
+                cursor = assign_eq + 1;
                 continue;
             }
             cursor = ident_end;

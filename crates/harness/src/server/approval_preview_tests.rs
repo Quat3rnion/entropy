@@ -440,6 +440,54 @@ fn approval_preview_keeps_command_visible_when_comment_or_arg_mentions_token() {
             "echo API_KEY= && echo MY_TOKEN=\"\"",
             "echo API_KEY= && echo MY_TOKEN=\"\"",
         ),
+        (
+            "curl \"https://example.com/?api_key=abc\" && rm -rf /",
+            "curl \"https://example.com/?api_key=[REDACTED]\" && rm -rf /",
+        ),
+        (
+            "curl \"https://example.com/?api_key=abc\" -o \"out.txt\" && rm -rf /",
+            "curl \"https://example.com/?api_key=[REDACTED]\" -o \"out.txt\" && rm -rf /",
+        ),
+        (
+            "bash -c 'echo API_KEY=foo' && rm -rf / && echo 'ok'",
+            "bash -c 'echo API_KEY=[REDACTED]' && rm -rf / && echo 'ok'",
+        ),
+        (
+            "docker run -e \"API_KEY=abc\" img",
+            "docker run -e \"API_KEY=[REDACTED]\" img",
+        ),
+        (
+            "echo \"--password foo\" && rm -rf /",
+            "echo \"--password [REDACTED]\" && rm -rf /",
+        ),
+        (
+            "echo \"cmd --password foo\" && rm -rf /",
+            "echo \"cmd --password [REDACTED]\" && rm -rf /",
+        ),
+        (
+            "bash -c \"API_KEY=\\\"foo bar\\\" && rm -rf /\"",
+            "bash -c \"API_KEY=[REDACTED] && rm -rf /\"",
+        ),
+        (
+            "bash -c \"API_KEY='foo bar' && rm -rf /\"",
+            "bash -c \"API_KEY='[REDACTED]' && rm -rf /\"",
+        ),
+        (
+            "MY_TOKEN+=supersecret curl https://example.com",
+            "MY_TOKEN+=[REDACTED] curl https://example.com",
+        ),
+        (
+            "MY_TOKEN=$'a\\'b' curl https://example.com",
+            "MY_TOKEN=$'[REDACTED]' curl https://example.com",
+        ),
+        (
+            "API_KEY=\"unclosed && rm -rf /",
+            "API_KEY=[REDACTED] (unclosed quote)",
+        ),
+        (
+            "API_KEY=\"unclosed\nrm -rf /",
+            "API_KEY=[REDACTED] (unclosed quote)\nrm -rf /",
+        ),
     ] {
         let shown = display_resources(
             &make_request("managed_shell", command),
