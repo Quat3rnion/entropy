@@ -903,14 +903,18 @@ fn run_card_inner(
     // Resolve specialist services before reserving capacity. Failure to open
     // a private store must not strand a worker before a session exists.
     let memory = controller.profile_memory(&specialist)?;
-    let profile_context = if specialist.specialist() {
+    let mut profile_context_blocks = Vec::new();
+    if specialist.specialist() {
         let input = format!("{} {}", card.title, card.body);
-        let mut context = controller.profile_context(&specialist, &input)?;
-        controller.append_profile_skills(&specialist, &input, &mut context);
-        context
-    } else {
-        String::new()
-    };
+        let memory_context = controller.profile_context(&specialist, &input)?;
+        if !memory_context.is_empty() {
+            profile_context_blocks.push(crate::agent::ContextBlock {
+                text: memory_context,
+                durable: false,
+            });
+        }
+        profile_context_blocks.extend(controller.profile_skill_blocks(&specialist, &input));
+    }
     let ceilings = controller.specialist_ceilings(&specialist, true)?;
     // Readied then reserved through the same dispatch path a worker uses.
     // A card already Ready (or triaged back and re-promoted) stays as is.
@@ -2150,7 +2154,7 @@ fn run_card_inner(
     }
     let options = |read_only, continue_run, focus_paths: &BTreeSet<String>| RunOptions {
         agent,
-        system_extra: (!profile_context.is_empty()).then_some(profile_context.as_str()),
+        context_blocks: &profile_context_blocks,
         repo_map: ssh_bridge.is_none().then(|| crate::repo_map::Focus {
             focus_paths: focus_paths.iter().take(64).cloned().collect(),
             mentions: format!(

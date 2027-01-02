@@ -214,13 +214,17 @@ pub(super) fn looks_like_written_tool_call(text: &str) -> bool {
     .any(|tag| trimmed.ends_with(tag))
 }
 
+/// Update the run-start system message with trusted global `<state>/AGENTS.md`
+/// guidance only, announce newly loaded paths, and return delimited repository
+/// guidance to place in a durable `ModelMessage::Context` message.
 pub(super) fn refresh_instructions(
     message: &mut ModelMessage,
     system: &str,
     instructions: &mut crate::instructions::Instructions,
     observer: Option<&(dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
-) {
-    *message = ModelMessage::System(format!("{system}{}", instructions.text()));
+) -> Option<String> {
+    let global = instructions.render_global().unwrap_or_default();
+    *message = ModelMessage::System(format!("{system}{global}"));
     let paths = instructions.take_new_paths();
     if !paths.is_empty() {
         notify(
@@ -228,6 +232,7 @@ pub(super) fn refresh_instructions(
             crate::chat_model::ChatEvent::Instructions { paths },
         );
     }
+    instructions.render_repo()
 }
 
 /// Guidance files loaded mid-run reach the model as appended history, never

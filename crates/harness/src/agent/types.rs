@@ -421,6 +421,14 @@ pub struct AgentLoop {
     pub tools: ToolRegistry,
 }
 
+/// Run-start context data delivered as a `ModelMessage::Context` message
+/// rather than concatenated into `ModelMessage::System`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextBlock {
+    pub text: String,
+    pub durable: bool,
+}
+
 /// Optional observability and control surfaces for one run.
 pub struct RunOptions<'a> {
     pub agent: Option<&'a AgentDefinition>,
@@ -462,9 +470,12 @@ pub struct RunOptions<'a> {
     pub user_images: &'a [ImageInput],
     /// The original user text when the model's goal is a private expansion.
     pub audit_goal: Option<&'a str>,
-    /// Extra system text appended after the agent's own prompt (memory and
-    /// approved-skill context for chat).
+    /// Extra system text appended after the agent's own prompt (chat guidance
+    /// rules and static prompt sections; never untrusted or dynamic context).
     pub system_extra: Option<&'a str>,
+    /// Context blocks delivered as `ModelMessage::Context` messages after the
+    /// current user goal (never concatenated into `ModelMessage::System`).
+    pub context_blocks: &'a [ContextBlock],
     /// Checkout context for a card run, separate from its durable instructions.
     pub repo_map: Option<crate::repo_map::Focus>,
     /// Receives each tool call, tool result and approval wait as it happens,
@@ -547,6 +558,7 @@ impl Default for RunOptions<'_> {
             user_images: &[],
             audit_goal: None,
             system_extra: None,
+            context_blocks: &[],
             repo_map: None,
             observer: None,
             tool_errors_to_model: false,

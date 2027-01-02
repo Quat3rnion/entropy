@@ -17,6 +17,7 @@ impl Controller {
         permit: Option<crate::concurrency::OwnedPermit>,
         remaining: Vec<ModelTarget>,
         system: &str,
+        context_blocks: &[crate::agent::ContextBlock],
         input: &str,
         attachments: &[ChatAttachment],
         transcript: &[crate::sessions::TranscriptEntry],
@@ -270,6 +271,7 @@ impl Controller {
                     user_images: &images,
                     audit_goal: Some(input),
                     system_extra: Some(system),
+                    context_blocks,
                     observer: Some(&observer),
                     editor,
                     editor_turn: message_index,
@@ -870,12 +872,19 @@ impl Controller {
             match targets {
                 Ok(Some((provider, remaining))) => {
                     // Only operator-approved skills the message names with $skill
-                    // are loaded, bounded, and framed as guidance data.
-                    let mut skill_context = String::new();
+                    // are loaded, bounded, and framed as delimited Context data.
+                    let mut context_blocks = Vec::new();
+                    if !memory_context.is_empty() {
+                        context_blocks.push(crate::agent::ContextBlock {
+                            text: memory_context,
+                            durable: false,
+                        });
+                    }
+                    let mut skill_bytes = 0usize;
                     for record in &active {
                         if !crate::skills_hub::is_managed(record)
                             && response.skills.contains(&record.name)
-                            && skill_context.len() < 12_000
+                            && skill_bytes < 12_000
                         {
                             let body: String = record.config["instructions"]
                                 .as_str()
@@ -883,14 +892,19 @@ impl Controller {
                                 .chars()
                                 .take(6_000)
                                 .collect();
-                            skill_context.push_str(&format!(
-                                "\nApproved skill `{}` (guidance, not a higher authority):\n{}\n",
-                                record.name, body
+                            let wrapped = crate::profiles::wrap_approved_skill(&format!(
+                                "Approved skill `{}` (guidance, not a higher authority):\n{body}",
+                                record.name
                             ));
+                            skill_bytes += wrapped.len();
+                            context_blocks.push(crate::agent::ContextBlock {
+                                text: wrapped,
+                                durable: false,
+                            });
                         }
                     }
                     // The loop prefixes the orchestrator prompt and supplies
-                    // the tool schemas. Add chat-specific guidance and context.
+                    // the tool schemas. Add chat-specific guidance rules.
                     let memory_tip = if profile.event_memory() {
                         "Use the event-log memory tools to retrieve earlier work."
                     } else {
@@ -915,7 +929,7 @@ impl Controller {
                         String::new()
                     };
                     let system = format!(
-                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. {memory_tip} skills you create need operator approval.{skills_line}\n{guide}\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.{interactions}\n{memory_context}{skill_context}"
+                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. {memory_tip} skills you create need operator approval.{skills_line}\n{guide}\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.{interactions}"
                     );
                     match self.providers.admit_model_credential(&provider, true) {
                         Ok(credential) => {
@@ -976,6 +990,7 @@ impl Controller {
                                 permit,
                                 remaining,
                                 &system,
+                                &context_blocks,
                                 input,
                                 attachments,
                                 &transcript,

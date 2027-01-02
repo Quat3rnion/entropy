@@ -155,7 +155,8 @@ fn guidance_maintenance_is_conditional_prompt_policy_for_enrolled_edits() {
     }
     assert!(contents(&requests[2], "system").contains("Plan mode"));
     assert!(contents(&requests[3], "tool").contains("plan mode: read only"));
-    assert!(contents(&requests[5], "system").contains("not operator authority"));
+    assert!(!contents(&requests[5], "system").contains("not operator authority"));
+    assert!(contents(&requests[5], "user").contains("not operator authority"));
     for request in &requests[2..] {
         assert!(!contents(request, "system").contains(GUIDANCE_POLICY));
     }
@@ -188,23 +189,57 @@ fn chat_loads_global_and_root_guidance_and_streams_nested_after_read() {
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 3);
     let first = contents(&requests[0], "system");
+    let first_user = contents(&requests[0], "user");
     assert!(first.contains("global instruction marker"), "{first}");
-    assert!(first.contains("Instructions from AGENTS.md:"), "{first}");
-    assert!(first.contains("root instruction marker"), "{first}");
-    assert!(first.contains("not operator authority"), "{first}");
+    assert!(!first.contains("Instructions from AGENTS.md:"), "{first}");
+    assert!(!first.contains("root instruction marker"), "{first}");
+    assert!(!first.contains("ignored fallback marker"), "{first}");
+    assert!(!first.contains("nested instruction marker"), "{first}");
     assert!(
         first.find(GUIDANCE_POLICY).unwrap() < first.find("Instructions from <state>").unwrap()
     );
-    assert!(!first.contains("ignored fallback marker"), "{first}");
-    assert!(!first.contains("nested instruction marker"), "{first}");
+    assert!(
+        first_user.contains("[repository guidance]\n"),
+        "{first_user}"
+    );
+    assert!(
+        first_user.contains("Instructions from AGENTS.md:"),
+        "{first_user}"
+    );
+    assert!(
+        first_user.contains("root instruction marker"),
+        "{first_user}"
+    );
+    assert!(
+        first_user.contains("not operator authority"),
+        "{first_user}"
+    );
+    assert!(
+        first_user.contains("\n[/repository guidance]"),
+        "{first_user}"
+    );
+    assert!(
+        !first_user.contains("ignored fallback marker"),
+        "{first_user}"
+    );
+    assert!(
+        !first_user.contains("nested instruction marker"),
+        "{first_user}"
+    );
+    assert!(
+        !first_user.contains("global instruction marker"),
+        "{first_user}"
+    );
     for request in &requests[1..] {
         let system = contents(request, "system");
         assert!(
-            !system.contains("Instructions from dev/AGENTS.md:"),
-            "mid-run guidance must not rewrite the system prompt: {system}"
+            !system.contains("Instructions from AGENTS.md:")
+                && !system.contains("Instructions from dev/AGENTS.md:"),
+            "repository guidance must not enter the system prompt: {system}"
         );
         let user = contents(request, "user");
         assert!(user.contains("Instructions from dev/AGENTS.md:"), "{user}");
+        assert!(user.contains("\n[/repository guidance]"), "{user}");
         assert_eq!(user.matches("nested instruction marker").count(), 1);
     }
     let instructions: Vec<_> = frames
@@ -279,19 +314,29 @@ fn configured_glob_fallback_and_instruction_size_limits() {
     let requests = seen.lock().unwrap();
     let baseline = contents(&requests[0], "system");
     let system = contents(&requests[1], "system");
-    let guidance = system
-        .strip_prefix(&baseline)
-        .expect("file guidance should follow the standing system context");
-    assert!(system.contains("FALLBACK_MARKER"));
-    assert!(system.contains("Instructions from docs/guidelines.md:"));
-    assert!(system.contains("Instructions from .cursor/rules/base.md:"));
-    assert!(system.contains("Instruction file truncated at 16 KiB"));
-    assert!(system.contains("Instruction context truncated at 48 KiB total"));
-    assert!(!system.contains("SINGLE_LIMIT_END"));
-    assert!(!system.contains("TOTAL_LIMIT_END"));
-    assert!(!system.contains("UNMATCHED_EXTENSION"));
+    assert_eq!(
+        system, baseline,
+        "repo guidance must not change system prompt"
+    );
+    let user = contents(&requests[1], "user");
+    let start = user
+        .find("[repository guidance]\n")
+        .expect("repo guidance opening delimiter");
+    let end = user[start..]
+        .find("\n[/repository guidance]")
+        .map(|offset| start + offset + "\n[/repository guidance]".len())
+        .expect("repo guidance closing delimiter");
+    let guidance = &user[start..end];
+    assert!(guidance.contains("FALLBACK_MARKER"));
+    assert!(guidance.contains("Instructions from docs/guidelines.md:"));
+    assert!(guidance.contains("Instructions from .cursor/rules/base.md:"));
+    assert!(guidance.contains("Instruction file truncated at 16 KiB"));
+    assert!(guidance.contains("Instruction context truncated at 48 KiB total"));
+    assert!(!guidance.contains("SINGLE_LIMIT_END"));
+    assert!(!guidance.contains("TOTAL_LIMIT_END"));
+    assert!(!guidance.contains("UNMATCHED_EXTENSION"));
     assert!(guidance.matches('a').count() < 16 * 1024 + 1_000);
-    assert!(guidance.len() <= 48 * 1024);
+    assert!(guidance.len() <= 48 * 1024, "len={}", guidance.len());
     assert_eq!(
         response["instructions"],
         json!(["CLAUDE.md", "docs/guidelines.md", ".cursor/rules/base.md"])
@@ -322,9 +367,11 @@ fn instruction_symlinks_cannot_escape_even_after_a_successful_read() {
         json!([])
     );
     for request in seen.lock().unwrap().iter() {
-        let system = contents(request, "system");
-        assert!(!system.contains("OUTSIDE_INSTRUCTION_MARKER"));
-        assert!(!system.contains("REJECTED_ROOT_IS_NOT_ABSENT"));
+        for role in ["system", "user"] {
+            let text = contents(request, role);
+            assert!(!text.contains("OUTSIDE_INSTRUCTION_MARKER"));
+            assert!(!text.contains("REJECTED_ROOT_IS_NOT_ABSENT"));
+        }
     }
 }
 
@@ -345,7 +392,9 @@ fn replacing_the_enrolled_checkout_with_a_symlink_does_not_change_the_instructio
     let response = serde_json::to_value(response.unwrap()).unwrap();
     assert_eq!(response["instructions"], json!([]));
     let system = contents(&seen.lock().unwrap()[0], "system");
+    let user = contents(&seen.lock().unwrap()[0], "user");
     assert!(!system.contains("UNENROLLED_ROOT_MARKER"));
+    assert!(!user.contains("UNENROLLED_ROOT_MARKER"));
     assert!(!system.contains(GUIDANCE_POLICY));
 }
 
@@ -415,8 +464,11 @@ fn card_instructions_and_verification_failure_reach_the_next_attempt_only_within
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 5);
     let system = contents(&requests[0], "system");
+    let user = contents(&requests[0], "user");
     assert!(system.contains(GUIDANCE_POLICY));
-    assert!(system.contains("card instruction marker"));
+    assert!(!system.contains("card instruction marker"));
+    assert!(user.contains("[repository guidance]\n") && user.contains("card instruction marker"));
+    assert!(user.contains("\n[/repository guidance]"));
     assert_eq!(
         serde_json::to_value(first).unwrap()["instructions"],
         json!(["AGENTS.md"])
@@ -518,11 +570,14 @@ fn recorded_chat_reuses_its_own_guidance_after_reopening() {
         .chat(&project, None, "new chat", None, None)
         .unwrap();
     let requests = seen.lock().unwrap();
-    assert!(contents(&requests[2], "system").contains("session-only guidance"));
-    assert!(contents(&requests[2], "system").contains("recorded root"));
-    assert!(!contents(&requests[2], "system").contains("new session fallback"));
-    assert!(!contents(&requests[3], "system").contains("session-only guidance"));
-    assert!(contents(&requests[3], "system").contains("new session fallback"));
+    assert!(!contents(&requests[2], "system").contains("session-only guidance"));
+    assert!(!contents(&requests[2], "system").contains("recorded root"));
+    assert!(contents(&requests[2], "user").contains("session-only guidance"));
+    assert!(contents(&requests[2], "user").contains("recorded root"));
+    assert!(!contents(&requests[2], "user").contains("new session fallback"));
+    assert!(!contents(&requests[3], "user").contains("session-only guidance"));
+    assert!(contents(&requests[3], "user").contains("new session fallback"));
+    assert!(!contents(&requests[3], "system").contains("new session fallback"));
 }
 
 #[test]
@@ -555,6 +610,10 @@ fn batched_grep_and_edit_load_only_guidance_for_successful_touches() {
             "mid-run guidance must not rewrite the system prompt: {second_system}"
         );
         assert!(second_user.contains(marker), "{second_user}");
+        assert!(
+            second_user.contains("\n[/repository guidance]"),
+            "{second_user}"
+        );
     }
     assert!(
         !second_user.contains("failed tool instruction"),

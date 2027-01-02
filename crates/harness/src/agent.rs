@@ -70,9 +70,9 @@ use self::helpers::{
 };
 pub(crate) use self::types::reply_budget;
 pub use self::types::{
-    AgentError, AgentLoop, HostedAdapter, ImageInput, InferenceMeasurements, InferenceRoute,
-    InferenceRouter, LocalAdapter, ModelAdapter, ModelMessage, ModelResponse, ModelUsage, Phase,
-    ProjectPolicy, Reply, RunOptions, ScriptedModel, Step, StopKind, ToolCall,
+    AgentError, AgentLoop, ContextBlock, HostedAdapter, ImageInput, InferenceMeasurements,
+    InferenceRoute, InferenceRouter, LocalAdapter, ModelAdapter, ModelMessage, ModelResponse,
+    ModelUsage, Phase, ProjectPolicy, Reply, RunOptions, ScriptedModel, Step, StopKind, ToolCall,
 };
 impl AgentLoop {
     pub fn new(router: InferenceRouter, tools: ToolRegistry) -> Self {
@@ -523,8 +523,6 @@ impl AgentLoop {
                 system.push_str(" Your final answer must be only a JSON object with three arrays of strings: \"steps\", \"files\", and \"checks\". Include at least one step. List the files you expect to change and the checks you would run after approval. Do not run checks that write or execute project code.");
             }
         } else {
-            #[cfg(target_os = "linux")]
-            system.push_str(&terminal_brief);
             if ctx.services.memory.is_some()
                 && !has_entropy_guide
                 && (has_tool("memory") || has_tool("dream"))
@@ -871,8 +869,20 @@ impl AgentLoop {
                     }
                 }
                 let mut messages = vec![ModelMessage::System(system.clone())];
+                let mut initial_guidance = Vec::new();
                 if let Some(instructions) = instructions.as_deref_mut() {
-                    refresh_instructions(&mut messages[0], &system, instructions, options.observer);
+                    if let Some(repo_guidance) = refresh_instructions(
+                        &mut messages[0],
+                        &system,
+                        instructions,
+                        options.observer,
+                    ) {
+                        initial_guidance.push(messages.len());
+                        messages.push(ModelMessage::Context {
+                            text: repo_guidance,
+                            durable: true,
+                        });
+                    }
                 }
                 if let Some(history) = options.history {
                     messages.extend(history.iter().cloned());
@@ -903,6 +913,35 @@ impl AgentLoop {
                         images: options.user_images.to_vec(),
                     }
                 });
+                // Per-turn context blocks and the terminal brief follow
+                // history and the new user goal so prior turns stay immutable
+                // and nothing untrusted or dynamic enters ModelMessage::System.
+                for block in options.context_blocks {
+                    if !block.text.is_empty() {
+                        if block.durable {
+                            initial_guidance.push(messages.len());
+                        }
+                        messages.push(ModelMessage::Context {
+                            text: block.text.clone(),
+                            durable: block.durable,
+                        });
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if !plan_read_only && !terminal_brief.trim().is_empty() {
+                    messages.push(ModelMessage::Context {
+                        text: format!(
+                            "[terminal brief]\n{}\n[/terminal brief]",
+                            terminal_brief.trim()
+                        ),
+                        durable: false,
+                    });
+                }
+                if let Some(working) = &mut working {
+                    for index in initial_guidance {
+                        working.guidance_appended(index);
+                    }
+                }
                 let mut tool_image_positions = VecDeque::new();
                 // Compacted calls and results use plain messages on the wire.
                 // Do not mistake them for protected user input next time.
@@ -2406,9 +2445,12 @@ impl AgentLoop {
                                 }
                                 if !guidance.is_empty() {
                                     messages.push(ModelMessage::Context {
- text: format!("Repository guidance loaded after the run started:\n{guidance}"),
- durable: true,
- });
+                                        text: format!(
+                                            "Repository guidance loaded after the run started:\n{}",
+                                            crate::instructions::wrap_repo_guidance(&guidance)
+                                        ),
+                                        durable: true,
+                                    });
                                     record_guidance_audit(session_scope, &guidance_paths);
                                     if let Some(working) = &mut working {
                                         working.guidance_appended(messages.len() - 1);
@@ -3377,9 +3419,12 @@ impl AgentLoop {
                             }
                             if !guidance.is_empty() {
                                 messages.push(ModelMessage::Context {
- text: format!("Repository guidance loaded after the run started:\n{guidance}"),
- durable: true,
- });
+                                    text: format!(
+                                        "Repository guidance loaded after the run started:\n{}",
+                                        crate::instructions::wrap_repo_guidance(&guidance)
+                                    ),
+                                    durable: true,
+                                });
                                 record_guidance_audit(session_scope, &guidance_paths);
                                 if let Some(working) = &mut working {
                                     working.guidance_appended(messages.len() - 1);

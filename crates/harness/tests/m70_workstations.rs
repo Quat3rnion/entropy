@@ -436,9 +436,20 @@ fn card_initial_request_contains_workstation_brief_and_restarts_terminal_profile
         .unwrap()["content"]
         .as_str()
         .unwrap();
+    assert!(!system.contains("Terminal brief"), "{system}");
+    let brief = captured[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .find(|text| text.contains("Terminal brief"))
+        .unwrap_or("");
     assert!(
-        system.contains("Terminal brief") && system.contains("Inbox: 0"),
-        "{system}"
+        brief.starts_with("[terminal brief]\n")
+            && brief.contains("Inbox: 0")
+            && brief.ends_with("\n[/terminal brief]"),
+        "{brief}"
     );
     assert!(captured[1].to_string().contains("first"), "{captured:?}");
 }

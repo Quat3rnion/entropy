@@ -588,15 +588,17 @@ impl Tasks<'_> {
                 |p| p.instruction_root(&self.controller.dir),
             );
             instructions.load_initial(&instruction_root, &project.instructions);
-            let context =
-                if let Some(profile) = ctx.services.profile.as_deref().filter(|p| p.specialist()) {
-                    let mut context = self.controller.profile_context(profile, prompt)?;
-                    self.controller
-                        .append_profile_skills(profile, prompt, &mut context);
-                    context
-                } else {
-                    String::new()
-                };
+            let mut context_blocks = Vec::new();
+            if let Some(profile) = ctx.services.profile.as_deref().filter(|p| p.specialist()) {
+                let memory_context = self.controller.profile_context(profile, prompt)?;
+                if !memory_context.is_empty() {
+                    context_blocks.push(crate::agent::ContextBlock {
+                        text: memory_context,
+                        durable: false,
+                    });
+                }
+                context_blocks.extend(self.controller.profile_skill_blocks(profile, prompt));
+            }
             let observer = move |event| {
                 let _ = sender.send(event);
             };
@@ -608,7 +610,7 @@ impl Tasks<'_> {
                     );
                     let options = RunOptions {
                         agent: Some(agent),
-                        system_extra: (!context.is_empty()).then_some(context.as_str()),
+                        context_blocks: &context_blocks,
                         environment: self.options.environment,
                         observer: Some(&observer),
                         deadline,

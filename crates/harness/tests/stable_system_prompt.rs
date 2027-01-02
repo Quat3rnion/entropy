@@ -124,8 +124,26 @@ fn guidance_loaded_mid_run_never_rewrites_the_system_prompt() {
         "the system prompt names the running agent: {first}"
     );
     assert!(
-        first.contains("root guidance marker"),
-        "run-start guidance stays in the system prompt"
+        !first.contains("root guidance marker"),
+        "repository guidance must not enter the system prompt: {first}"
+    );
+    let root_ctx = |message: &ModelMessage| {
+        matches!(
+            message,
+            ModelMessage::Context { text, durable: true }
+                if text.starts_with("[repository guidance]\n")
+                    && text.contains("root guidance marker")
+                    && text.ends_with("\n[/repository guidance]")
+        )
+    };
+    assert_eq!(
+        requests[0]
+            .iter()
+            .filter(|message| root_ctx(message))
+            .count(),
+        1,
+        "run-start repo guidance arrives once in delimited durable Context: {:?}",
+        requests[0]
     );
     for request in requests.iter() {
         assert_eq!(
@@ -152,7 +170,15 @@ fn guidance_loaded_mid_run_never_rewrites_the_system_prompt() {
 
     // (c) The mid-run guidance still reaches the model: exactly once, as a
     // user message in the later request, and never in the first.
-    let nested = |message: &ModelMessage| matches!(message, ModelMessage::Context { text, durable: true } if text.contains("nested guidance marker"));
+    let nested = |message: &ModelMessage| {
+        matches!(
+            message,
+            ModelMessage::Context { text, durable: true }
+                if text.contains("[repository guidance]\n")
+                    && text.contains("nested guidance marker")
+                    && text.ends_with("\n[/repository guidance]")
+        )
+    };
     assert!(
         !requests[0].iter().any(nested),
         "guidance not yet loaded must not appear early"
@@ -499,4 +525,258 @@ fn facts_stay_in_place_and_the_meter_trails() {
             "an older message changed between requests"
         );
     }
+}
+
+/// Across two chat turns where classic memory recall, `$skill` invocation, and
+/// Linux workstation state all change, the system prompt stays byte-identical
+/// and untrusted/dynamic context arrives in delimited user-role Context
+/// messages placed after prior conversation history.
+#[test]
+fn multi_turn_chat_keeps_system_prompt_identical_across_memory_skill_and_terminal_changes() {
+    use harness::controller::Controller;
+    use harness::extension_catalog::{ExtensionKind, ExtensionScope};
+    use harness::memory_graph::{MemoryEntry, MemoryKind, MemoryScope, MemoryStatus};
+    use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    use serde_json::Value;
+
+    let repo = DisposableRepo::new("stable-prompt-multiturn");
+    repo.write("AGENTS.md", "repo guidance marker");
+    let dir = Controller::scratch("stable-prompt-multiturn");
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
+        .unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+
+    let now = chrono::Utc::now();
+    for (title, body) in [
+        ("alphatoken", "MEM_ALPHA_BODY"),
+        ("betatoken", "MEM_BETA_BODY"),
+    ] {
+        controller
+            .memory
+            .upsert(&MemoryEntry {
+                id: String::new(),
+                title: title.into(),
+                body: body.into(),
+                kind: MemoryKind::Fact,
+                scope: MemoryScope::Project {
+                    id: project.id.clone(),
+                },
+                tags: vec![],
+                source: "test".into(),
+                evidence: vec![],
+                salience: 0.5,
+                confidence: 0.5,
+                status: MemoryStatus::Active,
+                superseded_by: None,
+                pinned: false,
+                access_count: 0,
+                created_at: now,
+                updated_at: now,
+                last_accessed: None,
+            })
+            .unwrap();
+    }
+
+    let skill = controller
+        .extensions
+        .add_catalog(
+            ExtensionKind::Skill,
+            "deploycheck",
+            "operator",
+            ExtensionScope::Project(project.id.clone()),
+            json!({
+                "instructions": "SKILL_DEPLOYCHECK_BODY",
+                "files": {}
+            }),
+        )
+        .unwrap();
+    controller
+        .extensions
+        .install(&skill.id, true, "reviewed")
+        .unwrap();
+    controller.extensions.set_enabled(&skill.id, true).unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let replies = vec![
+        json!({"choices":[{"message":{"role":"assistant","tool_calls":[
+            {"id":"sh-1","type":"function","function":{"name":"managed_shell","arguments":json!({"command":"echo changed > \"$HOME/state.txt\""}).to_string()}}
+        ]}}]}).to_string(),
+        r#"{"choices":[{"message":{"role":"assistant","content":"turn 1 done"}}]}"#.to_string(),
+        r#"{"choices":[{"message":{"role":"assistant","content":"turn 2 done"}}]}"#.to_string(),
+    ];
+    std::thread::spawn(move || {
+        for reply in replies {
+            let Some(mut request) = server
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap()
+            else {
+                return;
+            };
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            sink.lock().unwrap().push(body);
+            request
+                .respond(tiny_http::Response::from_string(reply))
+                .unwrap();
+        }
+    });
+
+    let session = controller
+        .sessions
+        .create("orchestrator", &project.id, "multi turn")
+        .unwrap();
+    let turn1 = controller
+        .chat(
+            &project.id,
+            Some(&session.id),
+            "alphatoken run $deploycheck",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(turn1.text, "turn 1 done", "{:?}", turn1.error);
+    let turn2 = controller
+        .chat(
+            &project.id,
+            Some(&session.id),
+            "betatoken next step",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(turn2.text, "turn 2 done", "{:?}", turn2.error);
+
+    let system = |request: &Value| {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .filter_map(|message| message["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let has_user_block = |request: &Value, open: &str, needle: &str, close: &str| {
+        request["messages"].as_array().unwrap().iter().any(|msg| {
+            msg["role"] == "user"
+                && msg["content"].as_str().is_some_and(|text| {
+                    text.starts_with(open) && text.contains(needle) && text.ends_with(close)
+                })
+        })
+    };
+
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3, "two turns with one shell call");
+    let first_sys = system(&requests[0]);
+    for request in requests.iter() {
+        let sys = system(request);
+        assert_eq!(sys, first_sys, "system prompt changed between requests");
+        for forbidden in [
+            "repo guidance marker",
+            "MEM_ALPHA_BODY",
+            "MEM_BETA_BODY",
+            "SKILL_DEPLOYCHECK_BODY",
+            "Terminal brief",
+        ] {
+            assert!(
+                !sys.contains(forbidden),
+                "unexpected {forbidden:?} in system prompt: {sys}"
+            );
+        }
+    }
+
+    // Turn 1 carries repo guidance, alpha memory, $deploycheck skill, and
+    // terminal brief in delimited user-role Context messages.
+    assert!(has_user_block(
+        &requests[0],
+        "[repository guidance]\n",
+        "repo guidance marker",
+        "\n[/repository guidance]"
+    ));
+    assert!(has_user_block(
+        &requests[0],
+        "[recalled memory]\n",
+        "MEM_ALPHA_BODY",
+        "\n[/recalled memory]"
+    ));
+    assert!(!requests[0].to_string().contains("MEM_BETA_BODY"));
+    assert!(has_user_block(
+        &requests[0],
+        "[approved skill]\n",
+        "SKILL_DEPLOYCHECK_BODY",
+        "\n[/approved skill]"
+    ));
+    if cfg!(target_os = "linux") {
+        assert!(has_user_block(
+            &requests[0],
+            "[terminal brief]\n",
+            "Terminal brief",
+            "\n[/terminal brief]"
+        ));
+    }
+
+    // Within Turn 1, request 0 is a byte-identical prefix of request 1.
+    let r0 = requests[0]["messages"].as_array().unwrap();
+    let r1 = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(&r1[..r0.len()], r0);
+
+    // Turn 2 carries repo guidance, beta memory (not alpha), no skill body,
+    // and terminal brief; and preserves [system, repo_guidance, user_1] at the
+    // front (per-turn context blocks sit after history and the new user goal).
+    let r2 = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(&r2[..3], &r0[..3], "Turn 1 prefix drifted on Turn 2");
+    assert!(has_user_block(
+        &requests[2],
+        "[repository guidance]\n",
+        "repo guidance marker",
+        "\n[/repository guidance]"
+    ));
+    assert!(has_user_block(
+        &requests[2],
+        "[recalled memory]\n",
+        "MEM_BETA_BODY",
+        "\n[/recalled memory]"
+    ));
+    assert!(!requests[2].to_string().contains("MEM_ALPHA_BODY"));
+    assert!(!requests[2].to_string().contains("SKILL_DEPLOYCHECK_BODY"));
+    if cfg!(target_os = "linux") {
+        assert!(has_user_block(
+            &requests[2],
+            "[terminal brief]\n",
+            "Terminal brief",
+            "\n[/terminal brief]"
+        ));
+    }
+    let turn2_user_pos = r2
+        .iter()
+        .position(|msg| msg["role"] == "user" && msg["content"] == "betatoken next step")
+        .expect("turn 2 user prompt");
+    let turn2_mem_pos = r2
+        .iter()
+        .position(|msg| {
+            msg["role"] == "user"
+                && msg["content"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("[recalled memory]\n"))
+        })
+        .expect("turn 2 recalled memory");
+    assert!(
+        turn2_mem_pos > turn2_user_pos,
+        "per-turn context blocks must follow history and the new user turn"
+    );
 }

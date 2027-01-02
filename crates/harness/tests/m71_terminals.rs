@@ -224,10 +224,20 @@ fn checkpoint_restore_replays_cwd_and_chat_request_has_brief() {
         .iter()
         .find(|message| message["role"] == "system")
         .unwrap();
-    assert!(system["content"]
+    assert!(!system["content"]
         .as_str()
         .unwrap()
         .contains("Terminal brief"));
+    assert!(requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["role"] == "user"
+            && message["content"].as_str().is_some_and(|text| {
+                text.starts_with("[terminal brief]\n")
+                    && text.contains("Terminal brief")
+                    && text.ends_with("\n[/terminal brief]")
+            })));
     let rows = f.controller.sessions.transcript(&session.id).unwrap();
     assert!(
         rows.iter().any(|row| !row.reverted

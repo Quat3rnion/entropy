@@ -12,6 +12,13 @@ const FILE_LIMIT: usize = 16 * 1024;
 const TOTAL_LIMIT: usize = 48 * 1024;
 const TOTAL_NOTICE: &str = "\n\n[Instruction context truncated at 48 KiB total.]";
 const FILE_NOTICE: &str = "\n[Instruction file truncated at 16 KiB.]";
+const GLOBAL_PATH: &str = "<state>/AGENTS.md";
+const REPO_OPEN: &str = "[repository guidance]\n";
+const REPO_CLOSE: &str = "\n[/repository guidance]";
+
+pub(crate) fn wrap_repo_guidance(text: &str) -> String {
+    format!("{REPO_OPEN}{}{REPO_CLOSE}", text.trim_matches('\n'))
+}
 
 pub(crate) const MAINTENANCE: &str = "\n\nProject guidance maintenance: Apply this \
     only when the task authorizes workspace changes and you are making those changes. \
@@ -72,15 +79,27 @@ impl Instructions {
         self.files.iter().map(|file| file.path.clone()).collect()
     }
 
-    pub(crate) fn text(&self) -> String {
+    /// Trusted operator guidance from `<state>/AGENTS.md` for
+    /// `ModelMessage::System`.
+    pub(crate) fn render_global(&self) -> Option<String> {
         let mut text = String::new();
-        for file in &self.files {
+        for file in self.files.iter().filter(|file| file.path == GLOBAL_PATH) {
+            text.push_str(&file.text);
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Repository guidance (`AGENTS.md`, `CLAUDE.md`, configured patterns)
+    /// wrapped in closing delimiters for `ModelMessage::Context { durable: true }`.
+    pub(crate) fn render_repo(&self) -> Option<String> {
+        let mut text = String::new();
+        for file in self.files.iter().filter(|file| file.path != GLOBAL_PATH) {
             text.push_str(&file.text);
         }
         if self.total_truncated {
             text.push_str(TOTAL_NOTICE);
         }
-        text
+        (!text.is_empty()).then(|| wrap_repo_guidance(&text))
     }
 
     /// Load the state and root guidance plus the configured patterns, once.
@@ -93,7 +112,7 @@ impl Instructions {
             return;
         };
         if let Ok(state) = state_dir.canonicalize() {
-            self.load(&state, "AGENTS.md", "<state>/AGENTS.md");
+            self.load(&state, "AGENTS.md", GLOBAL_PATH);
         }
         // Only absence, not an unreadable file or a rejected symlink, selects
         // the fallback.
@@ -214,6 +233,8 @@ impl Instructions {
         );
         let remaining = TOTAL_LIMIT
             - TOTAL_NOTICE.len()
+            - REPO_OPEN.len()
+            - REPO_CLOSE.len()
             - self.files.iter().map(|file| file.text.len()).sum::<usize>();
         if remaining <= header.len() {
             self.total_truncated = true;
@@ -390,7 +411,10 @@ mod notice_tests {
         }
         let mut guidance = Instructions::new(Some(&root), None);
         guidance.load_initial(&dir.join("state"), &[]);
-        assert!(!guidance.text().contains(TOTAL_NOTICE));
+        assert!(!guidance
+            .render_repo()
+            .unwrap_or_default()
+            .contains(TOTAL_NOTICE));
         guidance.take_new_paths();
         guidance.load_touched(touched);
         assert!(guidance.total_truncated);
@@ -401,7 +425,7 @@ mod notice_tests {
         fs::remove_dir_all(dir).ok();
     }
 
-    /// When the run-start system prompt already carries the notice, mid-run
+    /// When the run-start guidance already carries the notice, mid-run
     /// text does not repeat it.
     #[test]
     fn a_limit_reached_at_run_start_is_not_repeated_mid_run() {
@@ -416,7 +440,10 @@ mod notice_tests {
         }
         let mut guidance = Instructions::new(Some(&root), None);
         guidance.load_initial(&dir.join("state"), &patterns);
-        assert!(guidance.text().contains(TOTAL_NOTICE));
+        assert!(guidance
+            .render_repo()
+            .unwrap_or_default()
+            .contains(TOTAL_NOTICE));
         guidance.take_new_paths();
         let (_, text) = guidance.take_new();
         assert!(!text.contains(TOTAL_NOTICE));
