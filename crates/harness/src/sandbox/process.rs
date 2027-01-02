@@ -46,6 +46,35 @@ pub(super) fn inherit_fds(fds: &[std::os::fd::RawFd]) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+const STARTUP_STDERR_LIMIT: usize = 4 * 1024;
+
+#[cfg(target_os = "linux")]
+fn read_startup_stderr(stderr: Option<std::process::ChildStderr>) -> String {
+    let Some(mut stderr) = stderr else {
+        return String::new();
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stderr
+            .by_ref()
+            .take(STARTUP_STDERR_LIMIT as u64)
+            .read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let raw = rx
+        .recv_timeout(std::time::Duration::from_millis(100))
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&raw).trim().to_string();
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!("; stderr: {}", crate::traces::TraceStore::redact(&text))
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Invocation {
     fn prepare(&mut self) {
         use std::os::fd::AsRawFd;
@@ -88,7 +117,10 @@ impl Invocation {
         }
         let _ = child.kill();
         let _ = child.wait();
-        Err("bwrap could not start the language server".into())
+        let stderr = capture_stderr
+            .then(|| read_startup_stderr(child.stderr.take()))
+            .unwrap_or_default();
+        Err(format!("bwrap could not start the process{stderr}"))
     }
 
     pub(super) fn output(
@@ -749,4 +781,51 @@ pub(crate) fn signal_command(child: &Child, force: bool) {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = (child, force);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn failing_invocation(script: &str) -> Invocation {
+        let (status_read, status_write) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut command = Command::new("python3");
+        command.args(["-c", script]);
+        Invocation {
+            command,
+            status_read,
+            status_write,
+            secret_fd: None,
+            inherited_fds: Vec::new(),
+            network_notice: "",
+        }
+    }
+
+    #[test]
+    fn spawn_with_stderr_appends_bounded_redacted_stderr_on_startup_failure() {
+        let script = "import sys\nsys.stderr.write('bwrap fail: token sk-1234567890abcdef\\n' + ('E' * 6000))\nsys.stderr.flush()\nsys.exit(1)\n";
+        let err = failing_invocation(script)
+            .spawn_with_stderr(true)
+            .unwrap_err();
+        assert!(
+            err.contains("bwrap could not start the process"),
+            "unexpected error prefix: {err}"
+        );
+        assert!(err.contains("stderr:"), "missing stderr detail: {err}");
+        assert!(err.contains("bwrap fail:"), "missing stderr body: {err}");
+        assert!(
+            !err.contains("sk-1234567890abcdef"),
+            "secret leaked in startup stderr: {err}"
+        );
+        assert!(
+            err.len() < 4_600,
+            "startup stderr was not bounded: {} bytes",
+            err.len()
+        );
+
+        let err_no_stderr = failing_invocation(script)
+            .spawn_with_stderr(false)
+            .unwrap_err();
+        assert_eq!(err_no_stderr, "bwrap could not start the process");
+    }
 }
