@@ -249,6 +249,8 @@ pub trait ModelAdapter: Send {
     fn take_reply(&self) -> Option<Reply> {
         None
     }
+    /// Record that the loop compacted the prompt before the next request.
+    fn note_compaction(&self) {}
     /// The last message of the next request is a note for that request only.
     fn request_note(&self, _present: bool) {}
     /// Output tokens of the next request. The prompt budget reserves them.

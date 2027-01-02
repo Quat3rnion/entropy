@@ -517,7 +517,8 @@ pub(super) fn append_tool_images(
     messages: &mut Vec<ModelMessage>,
     positions: &mut VecDeque<usize>,
     feedback: Vec<Option<(String, ImageInput)>>,
-) {
+) -> Option<usize> {
+    let mut evicted = None::<usize>;
     // Protocols require all results for a multi-tool call before user content.
     for item in feedback {
         let Some((name, image)) = item else {
@@ -527,11 +528,49 @@ pub(super) fn append_tool_images(
         if positions.len() == 2 {
             let index = positions.pop_front().unwrap();
             messages[index] = ModelMessage::User("[earlier image omitted]".into());
+            evicted = Some(evicted.map_or(index, |cur| cur.min(index)));
         }
         positions.push_back(messages.len());
         messages.push(ModelMessage::UserImages {
             text: format!("[image from {name}]"),
             images: vec![image],
         });
+    }
+    evicted
+}
+
+pub(super) fn strip_replies_after(
+    messages: &mut Vec<ModelMessage>,
+    after: usize,
+    positions: &mut VecDeque<usize>,
+    replayed: &mut std::collections::BTreeSet<usize>,
+    replayed_tools: &mut std::collections::BTreeSet<usize>,
+    initial_user_pos: &mut Option<usize>,
+    latest_user_pos: &mut Option<usize>,
+) {
+    let mut removed = Vec::new();
+    let mut idx = 0;
+    messages.retain(|msg| {
+        let drop = idx > after && matches!(msg, ModelMessage::Reply(_));
+        if drop {
+            removed.push(idx);
+        }
+        idx += 1;
+        !drop
+    });
+    if removed.is_empty() {
+        return;
+    }
+    let shift = |i: usize| i - removed.partition_point(|&r| r < i);
+    for pos in positions.iter_mut() {
+        *pos = shift(*pos);
+    }
+    *replayed = replayed.iter().copied().map(shift).collect();
+    *replayed_tools = replayed_tools.iter().copied().map(shift).collect();
+    if let Some(pos) = initial_user_pos.as_mut() {
+        *pos = shift(*pos);
+    }
+    if let Some(pos) = latest_user_pos.as_mut() {
+        *pos = shift(*pos);
     }
 }

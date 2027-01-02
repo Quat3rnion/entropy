@@ -65,8 +65,8 @@ use self::helpers::{
     is_parallel_read_only_tool, load_touched_guidance, looks_like_written_tool_call,
     missing_tool_feedback, notify, parallel_path_conflict, provider_context_refusal,
     record_guidance_audit, record_skill_view_use, record_tool, refresh_instructions,
-    release_provider_for_approval, tool_feedback, trace_event, PreparedExact, EMPTY_REPLY,
-    FOLLOW_UP_LIMIT, LIMIT_ROW, NO_ANSWER_ROW, NO_REPLY, NUDGE, REPLAYED_TOOL_PREFIX,
+    release_provider_for_approval, strip_replies_after, tool_feedback, trace_event, PreparedExact,
+    EMPTY_REPLY, FOLLOW_UP_LIMIT, LIMIT_ROW, NO_ANSWER_ROW, NO_REPLY, NUDGE, REPLAYED_TOOL_PREFIX,
     WRITTEN_TOOL_CALL_NUDGE,
 };
 pub(crate) use self::types::reply_budget;
@@ -894,35 +894,10 @@ impl AgentLoop {
                 if let Some(history) = options.history {
                     messages.extend(history.iter().cloned());
                 }
-                // Repo text is context data, not part of the system prompt.
-                let initial_user = messages.len();
-                let mut working = context.self_managed_context().then(|| {
-                    crate::working_context::WorkingContext::new(
-                        initial_user,
-                        options.subagent.is_some()
-                            || matches!(context.kind(), crate::run_context::RunKind::DelegatedCard),
-                    )
-                });
-                let mut goal_text = goal.to_owned();
-                let mut mapped_goal = repo_map.map(|map| {
-                    goal_text.push_str(&map);
-                    messages.len()
-                });
-                if let Some(notice) = repo_map_notice {
-                    goal_text.push_str("\n\n");
-                    goal_text.push_str(&notice);
-                }
-                messages.push(if options.user_images.is_empty() {
-                    ModelMessage::User(goal_text)
-                } else {
-                    ModelMessage::UserImages {
-                        text: goal_text,
-                        images: options.user_images.to_vec(),
-                    }
-                });
-                // Per-turn context blocks and the terminal brief follow
-                // history and the new user goal so prior turns stay immutable
-                // and nothing untrusted or dynamic enters ModelMessage::System.
+                // Per-turn context blocks, terminal brief, and repository map
+                // follow history and precede the new user goal so prior turns
+                // stay immutable, nothing dynamic enters ModelMessage::System,
+                // and messages.last() remains the operator's prompt.
                 for block in options.context_blocks {
                     if !block.text.is_empty() {
                         if block.durable {
@@ -944,6 +919,41 @@ impl AgentLoop {
                         durable: false,
                     });
                 }
+                let mut repo_map_pos = repo_map.and_then(|map| {
+                    let text = map.trim();
+                    (!text.is_empty()).then(|| {
+                        let pos = messages.len();
+                        messages.push(ModelMessage::Context {
+                            text: text.to_owned(),
+                            durable: false,
+                        });
+                        pos
+                    })
+                });
+                // Repo text is context data, not part of the system prompt.
+                let initial_user = messages.len();
+                let mut initial_user_pos = Some(initial_user);
+                let mut latest_user_pos = Some(initial_user);
+                let mut working = context.self_managed_context().then(|| {
+                    crate::working_context::WorkingContext::new(
+                        initial_user,
+                        options.subagent.is_some()
+                            || matches!(context.kind(), crate::run_context::RunKind::DelegatedCard),
+                    )
+                });
+                let mut goal_text = goal.to_owned();
+                if let Some(notice) = repo_map_notice {
+                    goal_text.push_str("\n\n");
+                    goal_text.push_str(&notice);
+                }
+                messages.push(if options.user_images.is_empty() {
+                    ModelMessage::User(goal_text)
+                } else {
+                    ModelMessage::UserImages {
+                        text: goal_text,
+                        images: options.user_images.to_vec(),
+                    }
+                });
                 if let Some(working) = &mut working {
                     for index in initial_guidance {
                         working.guidance_appended(index);
@@ -1082,6 +1092,7 @@ impl AgentLoop {
                             }
                             // Queued forge quotes reach the model as data. Do
                             // not route them through the chat intent parsers.
+                            latest_user_pos = Some(messages.len());
                             if let Some(working) = &mut working {
                                 working.user_added(messages.len());
                             }
@@ -1145,8 +1156,15 @@ impl AgentLoop {
                                     .unwrap_or_else(|| reply_budget(Some(window)));
                                 window.saturating_sub(reply) as usize
                             });
-                    let adapter_budget = adapter.context_budget().or(options.context_budget);
+                    let adapter_budget = match (adapter.context_budget(), options.context_budget) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
                     let page_budget = hard_budget.or(adapter_budget);
+                    let compact_budget = match (hard_budget, adapter_budget) {
+                        (Some(hard), Some(adapter)) => Some(hard.min(adapter)),
+                        (hard, adapter) => hard.or(adapter),
+                    };
                     let result_limit = page_budget
                         .map_or(48 * 1024, |budget| (budget / 8).min(48 * 1024))
                         .max(result_floor);
@@ -1190,18 +1208,20 @@ impl AgentLoop {
                     }
                     .filter(|block| !block.is_empty());
                     let mut facts = fact_block;
-                    let (skills, skill_versions) =
-                        upkeep_scope.map_or_else(Default::default, |(scope, profile)| {
-                            crate::skills_hub::context(&crate::skills_hub::requested_skills(
+                    let mut requested_skills =
+                        upkeep_scope.map_or_else(Vec::new, |(scope, profile)| {
+                            crate::skills_hub::requested_skills(
                                 scope.controller,
                                 profile,
                                 options.audit_goal.unwrap_or(goal),
-                            ))
+                            )
                         });
+                    let (mut skills, mut skill_versions) =
+                        crate::skills_hub::context(&requested_skills);
                     let text_tokens = |text: &str| {
                         crate::chat_tools::message_tokens(&ModelMessage::User(text.to_owned()))
                     };
-                    let skill_tokens = (!skills.is_empty())
+                    let mut skill_tokens = (!skills.is_empty())
                         .then(|| text_tokens(&skills))
                         .unwrap_or(0);
                     let mut new_facts = facts.clone().filter(|_| facts != sent_facts);
@@ -1209,6 +1229,22 @@ impl AgentLoop {
                         (!skills.is_empty() && skills != sent_skills).then(|| skills.clone());
                     let tool_tokens = model.as_ref().map_or(0, |(_, _, size)| *size);
                     let framing = if model.is_some() { 8 } else { 0 };
+                    let shed_skills =
+                        |base_tokens: usize,
+                         limit: usize,
+                         requested: &mut Vec<crate::extension_catalog::ExtensionRecord>,
+                         skills: &mut String,
+                         versions: &mut Vec<(String, String)>| {
+                            while !requested.is_empty()
+                                && base_tokens + text_tokens(skills) + framing > limit
+                            {
+                                requested.pop();
+                                let (next_skills, next_versions) =
+                                    crate::skills_hub::context(requested);
+                                *skills = next_skills;
+                                *versions = next_versions;
+                            }
+                        };
                     let message_tokens = |messages: &[ModelMessage]| -> usize {
                         messages
                             .iter()
@@ -1234,31 +1270,60 @@ impl AgentLoop {
                         .map_or(0, |line| crate::compaction::estimate_tokens(line) + 12);
                     if let Some(working) = &mut working {
                         working.sync(&messages, messages.len());
-                        working.injected(
-                            facts.as_deref().map(|text| text_tokens(text)),
-                            (!skills.is_empty()).then(|| text_tokens(&skills)),
-                        );
-                        if let Some(budget) = if retry_context { Some(0) } else { page_budget } {
-                            let size = |text: &Option<String>| {
-                                text.as_deref().map_or(0, |text| text_tokens(text) + 8)
-                            };
-                            let fixed = tool_tokens + footer_tokens;
-                            let kept = fixed + size(&new_facts) + size(&new_skills);
+                        let mut did_compact = false;
+                        let fixed = tool_tokens + footer_tokens;
+                        let size = |text: &Option<String>| {
+                            text.as_deref().map_or(0, |text| text_tokens(text) + 8)
+                        };
+                        if let Some(target_budget) = if retry_context {
+                            Some(0)
+                        } else {
+                            compact_budget
+                        } {
+                            let active = working.active_tokens(&messages);
+                            let mut kept_data = size(&new_facts) + size(&new_skills);
+                            if active + fixed + kept_data > target_budget {
+                                // Shed lowest-priority facts first when over budget.
+                                new_facts = None;
+                                facts = None;
+                                kept_data = size(&new_skills);
+                            }
+                            if let Some(limit) = hard_budget {
+                                let base = working.non_context_tokens(&messages) + fixed;
+                                shed_skills(
+                                    base,
+                                    limit,
+                                    &mut requested_skills,
+                                    &mut skills,
+                                    &mut skill_versions,
+                                );
+                                skill_tokens = (!skills.is_empty())
+                                    .then(|| text_tokens(&skills))
+                                    .unwrap_or(0);
+                                new_skills = (!skills.is_empty() && skills != sent_skills)
+                                    .then(|| skills.clone());
+                                kept_data = size(&new_skills);
+                            }
+                            let resent_data =
+                                size(&facts) + size(&(!skills.is_empty()).then(|| skills.clone()));
+                            let kept = fixed + kept_data;
                             // A compaction removes the sent copies, so all of
                             // the current data goes again.
-                            let resent = fixed
-                                + size(&facts)
-                                + size(&(!skills.is_empty()).then(|| skills.clone()));
+                            let resent = fixed + resent_data;
                             if let Some((before, after)) = working.compact_to(
                                 &messages,
-                                budget.saturating_sub(kept),
-                                budget.saturating_sub(resent),
+                                target_budget.saturating_sub(kept),
+                                target_budget.saturating_sub(resent),
+                                kept_data,
+                                resent_data,
                             ) {
+                                did_compact = true;
                                 sent_facts = None;
                                 sent_skills.clear();
                                 sent_meter = None;
                                 new_facts = facts.clone();
                                 new_skills = (!skills.is_empty()).then(|| skills.clone());
+                                adapter.note_compaction();
                                 emit_trace(
                                     wiring.traces,
                                     &trace_id,
@@ -1273,11 +1338,126 @@ impl AgentLoop {
                                     after_tokens: after,
                                 });
                             }
+                            if retry_context {
+                                const EMERGENCY_TOOL_BYTES: usize = 4 * 1024;
+                                let mut earliest_edit: Option<usize> = None;
+                                for (index, message) in messages.iter_mut().enumerate() {
+                                    match message {
+                                        ModelMessage::ToolResult { output, .. }
+                                            if output.len() > EMERGENCY_TOOL_BYTES =>
+                                        {
+                                            *output = crate::compaction::bound_tool_text(
+                                                output.as_str(),
+                                                EMERGENCY_TOOL_BYTES,
+                                            );
+                                            earliest_edit = Some(
+                                                earliest_edit.map_or(index, |cur| cur.min(index)),
+                                            );
+                                        }
+                                        ModelMessage::User(text)
+                                            if replayed_tools.contains(&index) =>
+                                        {
+                                            if let Some(body) =
+                                                text.strip_prefix(REPLAYED_TOOL_PREFIX)
+                                            {
+                                                if body.len() > EMERGENCY_TOOL_BYTES {
+                                                    *text = format!(
+                                                        "{REPLAYED_TOOL_PREFIX}{}",
+                                                        crate::compaction::bound_tool_text(
+                                                            body,
+                                                            EMERGENCY_TOOL_BYTES,
+                                                        )
+                                                    );
+                                                    earliest_edit = Some(
+                                                        earliest_edit
+                                                            .map_or(index, |cur| cur.min(index)),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if let Some(earliest) = earliest_edit {
+                                    working.mark_bare_from(earliest);
+                                }
+                                let active_after = working.active_tokens(&messages);
+                                if active_after > compact_budget.unwrap_or(active_after)
+                                    || active_after > active.saturating_mul(3) / 4
+                                {
+                                    let mut earliest_img: Option<usize> = None;
+                                    for (index, message) in messages.iter_mut().enumerate() {
+                                        if Some(index) != initial_user_pos
+                                            && Some(index) != latest_user_pos
+                                        {
+                                            if let ModelMessage::UserImages { text, .. } = message {
+                                                *message = ModelMessage::User(format!(
+                                                    "{text}\n[image omitted to free context space]"
+                                                ));
+                                                tool_image_positions.retain(|&p| p != index);
+                                                earliest_img = Some(
+                                                    earliest_img
+                                                        .map_or(index, |cur| cur.min(index)),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if let Some(earliest) = earliest_img {
+                                        working.mark_bare_from(earliest);
+                                    }
+                                }
+                                let active_after = working.active_tokens(&messages);
+                                if !did_compact && active_after < active {
+                                    adapter.note_compaction();
+                                    emit_trace(
+                                        wiring.traces,
+                                        &trace_id,
+                                        &attempt_id,
+                                        &agent_name,
+                                        "context.compacted",
+                                        &format!("{active} -> {active_after} tokens"),
+                                        None,
+                                    );
+                                    notice(HarnessNoticeKind::Compaction {
+                                        before_tokens: active,
+                                        after_tokens: active_after,
+                                    });
+                                }
+                            }
                         }
-                    } else if let Some(budget) = if retry_context { Some(0) } else { page_budget } {
-                        let budget = budget
-                            .min(adapter_budget.unwrap_or(budget))
-                            .saturating_sub(tool_tokens + footer_tokens);
+                        if let Some(limit) = hard_budget {
+                            if new_skills.is_some() {
+                                let base =
+                                    working.active_tokens(&messages) + fixed + size(&new_facts);
+                                if base + skill_tokens + framing > limit {
+                                    new_facts = None;
+                                    facts = None;
+                                    let base = working.active_tokens(&messages) + fixed;
+                                    shed_skills(
+                                        base,
+                                        limit,
+                                        &mut requested_skills,
+                                        &mut skills,
+                                        &mut skill_versions,
+                                    );
+                                    skill_tokens = (!skills.is_empty())
+                                        .then(|| text_tokens(&skills))
+                                        .unwrap_or(0);
+                                    new_skills = (!skills.is_empty() && skills != sent_skills)
+                                        .then(|| skills.clone());
+                                }
+                            }
+                        }
+                        working.injected(
+                            facts.as_deref().map(|text| text_tokens(text)),
+                            (!skills.is_empty()).then(|| text_tokens(&skills)),
+                        );
+                    } else if let Some(budget) = if retry_context {
+                        Some(0)
+                    } else {
+                        compact_budget
+                    } {
+                        let budget = budget.saturating_sub(tool_tokens + footer_tokens);
                         let pending_skills = new_skills
                             .as_deref()
                             .map_or(0, |text| text_tokens(text) + framing);
@@ -1290,23 +1470,40 @@ impl AgentLoop {
                             facts = None;
                         }
                         if tokens > budget {
-                            if let Some(index) = mapped_goal.take() {
-                                let message = &mut messages[index];
-                                tokens -= crate::chat_tools::message_tokens(message);
-                                match message {
-                                    ModelMessage::User(text)
-                                    | ModelMessage::UserImages { text, .. } => {
-                                        text.truncate(goal.len())
+                            if let Some(index) = repo_map_pos.take() {
+                                if index < messages.len() {
+                                    let removed = messages.remove(index);
+                                    tokens -= crate::chat_tools::message_tokens(&removed) + framing;
+                                    if let Some(pos) = initial_user_pos.as_mut() {
+                                        if *pos > index {
+                                            *pos -= 1;
+                                        }
                                     }
-                                    _ => unreachable!("mapped card goal is a user message"),
-                                }
-                                tokens += crate::chat_tools::message_tokens(message);
-                                if let Some((sessions, id)) = session_scope {
-                                    let _ = sessions.append(
-                                        id,
-                                        "system",
-                                        "Repository map removed to free context space.",
-                                    );
+                                    if let Some(pos) = latest_user_pos.as_mut() {
+                                        if *pos > index {
+                                            *pos -= 1;
+                                        }
+                                    }
+                                    replayed = replayed
+                                        .into_iter()
+                                        .map(|i| if i > index { i - 1 } else { i })
+                                        .collect();
+                                    replayed_tools = replayed_tools
+                                        .into_iter()
+                                        .map(|i| if i > index { i - 1 } else { i })
+                                        .collect();
+                                    for pos in tool_image_positions.iter_mut() {
+                                        if *pos > index {
+                                            *pos -= 1;
+                                        }
+                                    }
+                                    if let Some((sessions, id)) = session_scope {
+                                        let _ = sessions.append(
+                                            id,
+                                            "system",
+                                            "Repository map removed to free context space.",
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1335,22 +1532,27 @@ impl AgentLoop {
                                 .map(|(index, message)| crate::compaction::CompactMessage {
                                     id: index.to_string(),
                                     role: match message {
+                                        // Keep the reused context summary as user so
+                                        // compaction #2+ keeps it byte-identical.
+                                        ModelMessage::User(_) if Some(index) == prior_summary => {
+                                            "user"
+                                        }
                                         ModelMessage::User(_) if replayed.contains(&index) => {
                                             if replayed_tools.contains(&index) {
                                                 "tool"
                                             } else {
                                                 "assistant"
                                             }
-                                            .to_string()
                                         }
                                         ModelMessage::User(_)
                                         | ModelMessage::UserImages { .. }
-                                        | ModelMessage::Context { .. } => "user".to_string(),
-                                        ModelMessage::ToolResult { .. } => "tool".to_string(),
-                                        ModelMessage::System(_) => "system".to_string(),
-                                        ModelMessage::Assistant { .. } => "assistant".to_string(),
+                                        | ModelMessage::Context { .. } => "user",
+                                        ModelMessage::ToolResult { .. } => "tool",
+                                        ModelMessage::System(_) => "system",
+                                        ModelMessage::Assistant { .. } => "assistant",
                                         ModelMessage::Reply(_) => unreachable!("filtered"),
-                                    },
+                                    }
+                                    .to_string(),
                                     text: match message {
                                         ModelMessage::System(text)
                                         | ModelMessage::UserImages { text, .. } => text.clone(),
@@ -1389,15 +1591,71 @@ impl AgentLoop {
                                     },
                                     thinking: None,
                                     protected: Some(index) == prior_summary
+                                        || Some(index) == initial_user_pos
+                                        || Some(index) == latest_user_pos
                                         || (!replayed.contains(&index)
                                             && matches!(
                                                 message,
-                                                ModelMessage::User(_)
-                                                    | ModelMessage::UserImages { .. }
-                                                    | ModelMessage::Context { .. }
+                                                ModelMessage::Context { durable: true, .. }
                                             )),
                                 })
                                 .collect();
+                            let rebuild_compacted =
+                                |kept_list: &[crate::compaction::CompactMessage]| {
+                                    let mut out = vec![messages[0].clone()];
+                                    let mut r = BTreeSet::new();
+                                    let mut rt = BTreeSet::new();
+                                    let mut imgs = VecDeque::new();
+                                    let mut init = None;
+                                    let mut latest = None;
+                                    for kept in kept_list {
+                                        let orig = kept.id.parse::<usize>().ok();
+                                        let pos = out.len();
+                                        if orig.is_some() && orig == initial_user_pos {
+                                            init = Some(pos);
+                                        }
+                                        if orig.is_some() && orig == latest_user_pos {
+                                            latest = Some(pos);
+                                        }
+                                        if !kept.protected {
+                                            r.insert(pos);
+                                        }
+                                        if kept.role == "tool" {
+                                            // Tool results lose their call ids in the
+                                            // summary model; a compacted tool result is
+                                            // delivered as user text so the next
+                                            // inference sees the content.
+                                            rt.insert(pos);
+                                            out.push(ModelMessage::User(format!(
+                                                "{REPLAYED_TOOL_PREFIX}{}",
+                                                kept.text
+                                            )));
+                                        } else if let Some(context) = orig
+                                            .and_then(|index| messages.get(index))
+                                            .filter(|message| {
+                                                matches!(message, ModelMessage::Context { .. })
+                                            })
+                                        {
+                                            r.remove(&pos);
+                                            out.push(context.clone());
+                                        } else if kept.images > 0 {
+                                            let index =
+                                                orig.expect("compaction kept original index");
+                                            if tool_image_positions.contains(&index) {
+                                                imgs.push_back(pos);
+                                            }
+                                            out.push(messages[index].clone());
+                                        } else if kept.role == "assistant" {
+                                            out.push(ModelMessage::Assistant {
+                                                text: kept.text.clone(),
+                                                tool_calls: Vec::new(),
+                                            });
+                                        } else {
+                                            out.push(ModelMessage::User(kept.text.clone()));
+                                        }
+                                    }
+                                    (out, r, rt, imgs, init, latest)
+                                };
                             let mut result = crate::compaction::compact(
                                 &compact_messages,
                                 crate::compaction::Method::Soft,
@@ -1408,52 +1666,27 @@ impl AgentLoop {
                                 // never replaces it with a fresh recap.
                                 result.summary = None;
                             }
-                            let mut compacted = vec![messages[0].clone()];
-                            let mut next_replayed = BTreeSet::new();
-                            let mut next_replayed_tools = BTreeSet::new();
-                            let mut remapped_positions = VecDeque::new();
-                            for kept in &result.kept {
-                                if !kept.protected {
-                                    next_replayed.insert(compacted.len());
-                                }
-                                if kept.role == "tool" {
-                                    // Tool results lose their call ids in the
-                                    // summary model; a compacted tool result is
-                                    // delivered as user text so the next
-                                    // inference sees the content.
-                                    next_replayed_tools.insert(compacted.len());
-                                    compacted.push(ModelMessage::User(format!(
-                                        "{REPLAYED_TOOL_PREFIX}{}",
-                                        kept.text
-                                    )));
-                                } else if let Some(context) = kept
-                                    .id
-                                    .parse::<usize>()
-                                    .ok()
-                                    .and_then(|index| messages.get(index))
-                                    .filter(|message| {
-                                        matches!(message, ModelMessage::Context { .. })
-                                    })
-                                {
-                                    next_replayed.remove(&compacted.len());
-                                    compacted.push(context.clone());
-                                } else if kept.images > 0 {
-                                    let index: usize =
-                                        kept.id.parse().expect("compaction kept original index");
-                                    if tool_image_positions.contains(&index) {
-                                        remapped_positions.push_back(compacted.len());
-                                    }
-                                    compacted.push(messages[index].clone());
-                                } else {
-                                    compacted.push(ModelMessage::User(kept.text.clone()));
-                                }
-                            }
+                            let (
+                                mut compacted,
+                                mut next_replayed,
+                                mut next_replayed_tools,
+                                mut remapped_positions,
+                                mut next_initial_user,
+                                mut next_latest_user,
+                            ) = rebuild_compacted(&result.kept);
+                            let mut next_compaction_summary: Option<String> = None;
+                            let mut after = message_tokens(&compacted);
                             // During an emergency context-refusal retry, if
-                            // soft compaction could not drop older turns (for
-                            // example only the recent window remains), shrink
-                            // replayed tool results further so the retry can
-                            // actually fit the provider's window.
-                            if retry_context && message_tokens(&compacted) >= tokens {
+                            // soft drop failed to bring context below budget
+                            // or reduce it by at least 25%, shrink replayed
+                            // tool results, shake unprotected images, and fall
+                            // back to Method::Handoff.
+                            let need_emergency = |size: usize| {
+                                retry_context
+                                    && (size > compact_budget.unwrap_or(tokens)
+                                        || size > tokens.saturating_mul(3) / 4)
+                            };
+                            if need_emergency(after) {
                                 const EMERGENCY_TOOL_BYTES: usize = 4 * 1024;
                                 for &index in &next_replayed_tools {
                                     if let Some(ModelMessage::User(text)) = compacted.get_mut(index)
@@ -1472,8 +1705,86 @@ impl AgentLoop {
                                         }
                                     }
                                 }
+                                after = message_tokens(&compacted);
                             }
-                            let mut after = message_tokens(&compacted);
+                            if need_emergency(after) {
+                                for (idx, msg) in compacted.iter_mut().enumerate() {
+                                    if Some(idx) != next_initial_user
+                                        && Some(idx) != next_latest_user
+                                    {
+                                        if let ModelMessage::UserImages { text, .. } = msg {
+                                            *msg = ModelMessage::User(format!(
+                                                "{text}\n[image omitted to free context space]"
+                                            ));
+                                            remapped_positions.retain(|&p| p != idx);
+                                        }
+                                    }
+                                }
+                                after = message_tokens(&compacted);
+                            }
+                            if need_emergency(after) {
+                                let handoff = crate::compaction::compact(
+                                    &compact_messages,
+                                    crate::compaction::Method::Handoff,
+                                    None,
+                                );
+                                let (
+                                    mut hc,
+                                    mut h_replayed,
+                                    mut h_tools,
+                                    mut h_imgs,
+                                    mut h_init,
+                                    mut h_latest,
+                                ) = rebuild_compacted(&handoff.kept);
+                                let mut h_after = message_tokens(&hc);
+                                let mut h_summary = None;
+                                if prior_summary.is_none() {
+                                    if let Some(summary) = &handoff.summary {
+                                        let text = format!("[context summary] {summary}");
+                                        let summary_msg = ModelMessage::User(text.clone());
+                                        let with_summary = h_after
+                                            + message_tokens(std::slice::from_ref(&summary_msg));
+                                        if with_summary < tokens
+                                            && with_summary
+                                                + tool_tokens
+                                                + skill_tokens
+                                                + framing * usize::from(!skills.is_empty())
+                                                + footer_tokens
+                                                <= hard_budget.unwrap_or(usize::MAX)
+                                        {
+                                            hc.insert(1, summary_msg);
+                                            h_replayed = h_replayed
+                                                .into_iter()
+                                                .map(|index| index + 1)
+                                                .collect();
+                                            h_replayed.insert(1);
+                                            h_tools = h_tools
+                                                .into_iter()
+                                                .map(|index| index + 1)
+                                                .collect();
+                                            h_imgs.iter_mut().for_each(|index| *index += 1);
+                                            if let Some(pos) = h_init.as_mut() {
+                                                *pos += 1;
+                                            }
+                                            if let Some(pos) = h_latest.as_mut() {
+                                                *pos += 1;
+                                            }
+                                            h_after = with_summary;
+                                            h_summary = Some(text);
+                                        }
+                                    }
+                                }
+                                if h_after < after {
+                                    compacted = hc;
+                                    next_replayed = h_replayed;
+                                    next_replayed_tools = h_tools;
+                                    remapped_positions = h_imgs;
+                                    next_initial_user = h_init;
+                                    next_latest_user = h_latest;
+                                    next_compaction_summary = h_summary;
+                                    after = h_after;
+                                }
+                            }
                             if let Some(summary) = &result.summary {
                                 let text = format!("[context summary] {summary}");
                                 let summary = ModelMessage::User(text.clone());
@@ -1497,10 +1808,16 @@ impl AgentLoop {
                                         .map(|index| index + 1)
                                         .collect();
                                     remapped_positions.iter_mut().for_each(|index| *index += 1);
+                                    if let Some(pos) = next_initial_user.as_mut() {
+                                        *pos += 1;
+                                    }
+                                    if let Some(pos) = next_latest_user.as_mut() {
+                                        *pos += 1;
+                                    }
                                     after = with_summary;
                                     // Later compactions reuse this summary
                                     // instead of generating a new one.
-                                    compaction_summary = Some(text);
+                                    next_compaction_summary = Some(text);
                                 }
                             }
                             if after < tokens {
@@ -1512,6 +1829,7 @@ impl AgentLoop {
                                     after + skill_tokens + text_tokens(block) + 2 * framing
                                         <= budget
                                 });
+                                adapter.note_compaction();
                                 emit_trace(
                                     wiring.traces,
                                     &trace_id,
@@ -1529,6 +1847,39 @@ impl AgentLoop {
                                 replayed = next_replayed;
                                 replayed_tools = next_replayed_tools;
                                 tool_image_positions = remapped_positions;
+                                initial_user_pos = next_initial_user;
+                                latest_user_pos = next_latest_user;
+                                repo_map_pos = None;
+                                if let Some(summary) = next_compaction_summary {
+                                    compaction_summary = Some(summary);
+                                }
+                            }
+                        }
+                        if let Some(limit) = hard_budget {
+                            if new_skills.is_some() {
+                                let base = message_tokens(&messages)
+                                    + tool_tokens
+                                    + footer_tokens
+                                    + new_facts
+                                        .as_deref()
+                                        .map_or(0, |text| text_tokens(text) + framing);
+                                if base + skill_tokens + framing > limit {
+                                    new_facts = None;
+                                    let base =
+                                        message_tokens(&messages) + tool_tokens + footer_tokens;
+                                    shed_skills(
+                                        base,
+                                        limit,
+                                        &mut requested_skills,
+                                        &mut skills,
+                                        &mut skill_versions,
+                                    );
+                                    skill_tokens = (!skills.is_empty())
+                                        .then(|| text_tokens(&skills))
+                                        .unwrap_or(0);
+                                    new_skills = (!skills.is_empty() && skills != sent_skills)
+                                        .then(|| skills.clone());
+                                }
                             }
                         }
                     }
@@ -2509,13 +2860,26 @@ impl AgentLoop {
                                 if let Some(error) = terminal_error {
                                     return Err(error);
                                 }
-                                append_tool_images(
+                                let evicted_image = append_tool_images(
                                     &mut messages,
                                     &mut tool_image_positions,
                                     feedback,
                                 );
                                 if let Some(working) = &mut working {
                                     working.complete_tools(messages.len());
+                                    if let Some(evicted) = evicted_image {
+                                        working.mark_bare_from(evicted);
+                                    }
+                                } else if let Some(evicted) = evicted_image {
+                                    strip_replies_after(
+                                        &mut messages,
+                                        evicted,
+                                        &mut tool_image_positions,
+                                        &mut replayed,
+                                        &mut replayed_tools,
+                                        &mut initial_user_pos,
+                                        &mut latest_user_pos,
+                                    );
                                 }
                                 if !direct && !plan_read_only {
                                     if let Some(note) = completion.as_mut().and_then(|gate| {
@@ -3497,9 +3861,26 @@ impl AgentLoop {
                             if direct {
                                 turn_complete = interrupt().is_none();
                             }
-                            append_tool_images(&mut messages, &mut tool_image_positions, feedback);
+                            let evicted_image = append_tool_images(
+                                &mut messages,
+                                &mut tool_image_positions,
+                                feedback,
+                            );
                             if let Some(working) = &mut working {
                                 working.complete_tools(messages.len());
+                                if let Some(evicted) = evicted_image {
+                                    working.mark_bare_from(evicted);
+                                }
+                            } else if let Some(evicted) = evicted_image {
+                                strip_replies_after(
+                                    &mut messages,
+                                    evicted,
+                                    &mut tool_image_positions,
+                                    &mut replayed,
+                                    &mut replayed_tools,
+                                    &mut initial_user_pos,
+                                    &mut latest_user_pos,
+                                );
                             }
                             if !direct
                                 && !plan_read_only

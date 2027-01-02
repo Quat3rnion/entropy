@@ -395,21 +395,35 @@ fn anthropic_and_gemini_encode_user_images() {
         let wire = requests.recv_timeout(TEST_WAIT).unwrap();
         match protocol {
             ProviderProtocol::Anthropic => {
-                assert_eq!(wire["messages"][0]["content"][0]["type"], "text");
+                let content = wire["messages"][0]["content"].as_array().unwrap();
+                let see = content
+                    .iter()
+                    .position(|part| {
+                        part["type"] == "text"
+                            && part["text"]
+                                .as_str()
+                                .is_some_and(|text| text.starts_with("See this"))
+                    })
+                    .unwrap();
                 assert_eq!(
-                    wire["messages"][0]["content"][1],
+                    content[see + 1],
                     json!({"type":"image","source":{
                         "type":"base64","media_type":"image/png","data":IMAGE
                     },"cache_control":{"type":"ephemeral"}})
                 );
             }
             ProviderProtocol::Gemini => {
-                assert!(wire["contents"][0]["parts"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("See this"));
+                let parts = wire["contents"][0]["parts"].as_array().unwrap();
+                let see = parts
+                    .iter()
+                    .position(|part| {
+                        part["text"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with("See this"))
+                    })
+                    .unwrap();
                 assert_eq!(
-                    wire["contents"][0]["parts"][1],
+                    parts[see + 1],
                     json!({"inlineData":{"mimeType":"image/png","data":IMAGE}})
                 );
             }
@@ -516,16 +530,21 @@ fn generated_and_edited_images_are_saved_and_only_latest_two_feed_back() {
         .is_some());
     let requests: Vec<_> = requests.try_iter().collect();
     let middle = requests[3]["messages"].as_array().unwrap();
+    let offset = usize::from(middle.get(1).is_some_and(|msg| {
+        msg["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("[terminal brief]"))
+    }));
     assert_eq!(
         middle.len(),
-        7,
+        7 + offset,
         "unexpected tool feedback: {:?}",
         &middle[1..]
     );
-    assert_eq!(middle[3]["role"], "tool");
-    assert_eq!(middle[4]["role"], "tool");
+    assert_eq!(middle[3 + offset]["role"], "tool");
+    assert_eq!(middle[4 + offset]["role"], "tool");
     assert_eq!(
-        middle[5]["content"][0]["text"],
+        middle[5 + offset]["content"][0]["text"],
         "[image from provider_image_generate]"
     );
     let final_turn = requests[5]["messages"].as_array().unwrap();
@@ -694,8 +713,9 @@ fn card_run_images_use_the_card_run_session() {
     assert_eq!(records.len(), 1, "{result:?}");
     let reqs: Vec<_> = requests.try_iter().collect();
     assert_eq!(reqs.len(), 3);
+    let messages = reqs[2]["messages"].as_array().unwrap();
     assert_eq!(
-        reqs[2]["messages"][4]["content"][0]["text"],
+        messages.last().unwrap()["content"][0]["text"],
         "[image from provider_image_generate]"
     );
     no_payload_in_databases(&controller, IMAGE);

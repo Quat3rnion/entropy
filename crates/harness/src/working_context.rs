@@ -132,6 +132,9 @@ pub(crate) struct WorkingContext {
     /// drop it, matching the managed path, where soft compaction never drops
     /// user input.
     guidance: Vec<usize>,
+    /// A `context_edit` altered an earlier entry while the current tool turn
+    /// was still open; mark that turn bare when `complete_tools` closes it.
+    pending_bare: bool,
 }
 
 fn tokens(messages: &[ModelMessage]) -> usize {
@@ -151,6 +154,7 @@ impl WorkingContext {
             next: 0,
             injected: [None; 2],
             guidance: Vec::new(),
+            pending_bare: false,
         }
     }
 
@@ -197,7 +201,7 @@ impl WorkingContext {
             range: self.next..end,
             role: "tool_turn",
             state: State::Original,
-            bare: false,
+            bare: std::mem::take(&mut self.pending_bare),
         });
         self.next = end;
     }
@@ -227,21 +231,46 @@ impl WorkingContext {
             .collect()
     }
 
+    pub(crate) fn active_tokens(&self, raw: &[ModelMessage]) -> usize {
+        self.entries
+            .iter()
+            .map(|entry| request_tokens(entry.active(raw)))
+            .sum()
+    }
+
+    pub(crate) fn non_context_tokens(&self, raw: &[ModelMessage]) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.role != CONTEXT)
+            .map(|entry| request_tokens(entry.active(raw)))
+            .sum()
+    }
+
+    /// Mark every entry ending after `msg_index` as bare so providers do not
+    /// receive replayed reasoning items after an earlier message changed.
+    pub(crate) fn mark_bare_from(&mut self, msg_index: usize) {
+        for entry in &mut self.entries {
+            if entry.range.end > msg_index {
+                entry.bare = true;
+            }
+        }
+    }
+
     /// Drop the oldest complete unprotected entries toward the target. Keep
     /// protected input and the latest tool exchange even above the target.
     /// Context copies go first: then the data goes again, so the target after
-    /// a compaction is `resent`.
+    /// a compaction is `resent`. If no non-context entry can be dropped and
+    /// re-sending `resent_data` would not reduce the net size compared with
+    /// `before + kept_data`, return `None` without marking entries bare.
     pub(crate) fn compact_to(
         &mut self,
         raw: &[ModelMessage],
         budget: usize,
         resent: usize,
+        kept_data: usize,
+        resent_data: usize,
     ) -> Option<(usize, usize)> {
-        let before: usize = self
-            .entries
-            .iter()
-            .map(|entry| request_tokens(entry.active(raw)))
-            .sum();
+        let before = self.active_tokens(raw);
         if before <= budget {
             return None;
         }
@@ -250,35 +279,62 @@ impl WorkingContext {
             .iter()
             .rposition(|entry| entry.role == "tool_turn");
         let mut after = before;
-        for entry in self.entries.iter_mut().filter(|e| e.role == CONTEXT) {
-            after -= request_tokens(entry.active(raw));
-            entry.state = State::Dropped;
+        let mut drop_indices = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.role == CONTEXT && !matches!(entry.state, State::Dropped) {
+                after -= request_tokens(entry.active(raw));
+                drop_indices.push(index);
+            }
         }
-        for (index, entry) in self.entries.iter_mut().enumerate() {
+        let mut dropped_non_context = false;
+        for (index, entry) in self.entries.iter().enumerate() {
             if after <= resent {
                 break;
             }
             if Some(index) != latest_batch
                 && entry.role != CONTEXT
+                && !matches!(entry.state, State::Dropped)
                 && !Self::protected(self.inherited_end, self.latest_user, &self.guidance, entry)
             {
                 after -= request_tokens(entry.active(raw));
-                entry.state = State::Dropped;
+                drop_indices.push(index);
+                dropped_non_context = true;
                 if after <= resent {
                     break;
                 }
             }
         }
-        if let Some(first) = self
-            .entries
-            .iter()
-            .position(|entry| matches!(entry.state, State::Dropped))
+        if !dropped_non_context
+            && after.saturating_add(resent_data) >= before.saturating_add(kept_data)
         {
+            return None;
+        }
+        let net_before = before.saturating_add(kept_data);
+        let net_after = after.saturating_add(resent_data);
+        if net_after >= net_before {
+            return None;
+        }
+        // When compaction cannot reach `resent` (protected input plus re-sent
+        // context data already exceeds the soft budget), avoid busting the
+        // prompt cache and stripping replay items every turn for tiny savings.
+        if budget > 0 && after > resent {
+            let savings = net_before - net_after;
+            let min_savings = 256usize.max(resent_data / 4);
+            if savings < min_savings {
+                return None;
+            }
+        }
+        let mut first: Option<usize> = None;
+        for index in drop_indices {
+            self.entries[index].state = State::Dropped;
+            first = Some(first.map_or(index, |cur| cur.min(index)));
+        }
+        if let Some(first) = first {
             for entry in &mut self.entries[first..] {
                 entry.bare = true;
             }
         }
-        (after < before).then_some((before, after))
+        Some((before, after))
     }
 
     fn view(&self, raw: &[ModelMessage]) -> Value {
@@ -398,13 +454,15 @@ impl WorkingContext {
                 after_tokens,
             })?;
             self.entries[entry_pos].state = next;
-            // Dropping or condensing an earlier entry alters the prefix seen by
-            // providers; strip replayed thinking/reasoning items on all later
-            // entries so providers like Anthropic do not reject the next request.
-            if matches!(action, Action::Drop | Action::Condense) {
+            // Dropping, condensing, or restoring an earlier entry alters the
+            // prefix seen by providers; strip replayed thinking/reasoning
+            // items on all later entries so providers like Anthropic do not
+            // reject the next request.
+            if matches!(action, Action::Drop | Action::Condense | Action::Restore) {
                 for later in &mut self.entries[entry_pos..] {
                     later.bare = true;
                 }
+                self.pending_bare = true;
             }
             json!({"action": action, "id": id, "before_tokens": before_tokens, "after_tokens": after_tokens})
         };
@@ -450,7 +508,7 @@ mod replay_tests {
         context.sync(&raw, raw.len());
         raw.extend(turn("t1"));
         context.complete_tools(raw.len());
-        assert!(context.compact_to(&raw, 200, 200).is_some());
+        assert!(context.compact_to(&raw, 200, 200, 0, 0).is_some());
         let sent = context.project(&raw);
         assert_eq!(sent.len(), 3, "{sent:?}");
         assert!(!sent

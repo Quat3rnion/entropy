@@ -104,6 +104,42 @@ pub struct RunMeter {
     turns: Arc<AtomicUsize>,
 }
 
+/// An atomic turn reservation held for one in-flight model call. Uncommitted
+/// guards release their slot on drop or explicit `.release()`.
+pub(crate) struct TurnGuard {
+    turns: Arc<AtomicUsize>,
+    committed: bool,
+}
+
+impl TurnGuard {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+
+    pub(crate) fn release(mut self) {
+        if !self.committed {
+            self.committed = true;
+            let _ = self
+                .turns
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                    current.checked_sub(1)
+                });
+        }
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self
+                .turns
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                    current.checked_sub(1)
+                });
+        }
+    }
+}
+
 impl RunMeter {
     pub(crate) fn new(budget: RunBudget) -> Self {
         Self {
@@ -119,6 +155,21 @@ impl RunMeter {
         Ok(())
     }
 
+    /// Atomically reserve one turn against `max_turns`. Call `.commit()` when
+    /// the turn completes (or `.release()` / drop on pre-send rejection).
+    pub(crate) fn try_reserve_turn(&self) -> Result<TurnGuard, String> {
+        self.turns
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current < self.budget.max_turns).then_some(current + 1)
+            })
+            .map(|_| TurnGuard {
+                turns: Arc::clone(&self.turns),
+                committed: false,
+            })
+            .map_err(|_| self.budget.turn_reason())
+    }
+
+    #[cfg(test)]
     pub(crate) fn count_turn(&self) {
         self.turns.fetch_add(1, Ordering::SeqCst);
     }
@@ -241,5 +292,37 @@ mod tests {
             token.with_deadline(Some(passed)).reason(),
             Some("stopped after 30 minutes (project time limit)")
         );
+    }
+
+    #[test]
+    fn parallel_subagents_cannot_overshoot_max_turns_via_toctou() {
+        let meter = RunMeter::new(RunBudget {
+            max_turns: 2,
+            max_minutes: None,
+            max_cost_usd: None,
+            card_turn_limit: false,
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let meter = meter.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    match meter.try_reserve_turn() {
+                        Ok(guard) => {
+                            guard.commit();
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                })
+            })
+            .collect();
+        let successes = handles
+            .into_iter()
+            .filter_map(|handle| handle.join().unwrap().then_some(()))
+            .count();
+        assert_eq!(successes, 2, "exactly max_turns reservations must succeed");
     }
 }

@@ -526,18 +526,29 @@ pub fn message_tokens(message: &ModelMessage) -> usize {
         ModelMessage::Reply(reply) => reply
             .items
             .iter()
-            .flat_map(|item| {
-                [
-                    "encrypted_content",
-                    "signature",
-                    "data",
-                    "thoughtSignature",
-                    "reasoning_content",
-                ]
-                .map(|key| &item[key])
+            .map(|item| {
+                let opaque: usize = ["encrypted_content", "signature", "data", "thoughtSignature"]
+                    .into_iter()
+                    .filter_map(|key| item[key].as_str())
+                    .map(|opaque| opaque.len().div_ceil(4))
+                    .sum();
+                let reasoning_text: usize = ["thinking", "reasoning_content"]
+                    .into_iter()
+                    .filter_map(|key| item[key].as_str())
+                    .map(crate::compaction::estimate_tokens)
+                    .sum();
+                let gemini_thought = (item["thought"].as_bool() == Some(true))
+                    .then(|| item["text"].as_str())
+                    .flatten()
+                    .map_or(0, crate::compaction::estimate_tokens);
+                let reasoning_details = (!item["reasoning_details"].is_null())
+                    .then(|| serde_json::to_string(&item["reasoning_details"]).ok())
+                    .flatten()
+                    .map_or(0, |serialized| {
+                        crate::compaction::estimate_tokens(&serialized)
+                    });
+                opaque + reasoning_text + gemini_thought + reasoning_details
             })
-            .filter_map(Value::as_str)
-            .map(|opaque| opaque.len().div_ceil(4))
             .sum(),
         ModelMessage::Assistant { text, tool_calls } => {
             crate::compaction::estimate_tokens(text)

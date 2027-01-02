@@ -483,8 +483,9 @@ fn automatic_map_is_dropped_before_tool_history_under_pressure() {
         fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
             if self.0.load(Ordering::Relaxed) == 0 {
                 assert!(
-                    matches!(&messages[1], ModelMessage::User(text) if text.contains("[Repository map:"))
+                    matches!(&messages[1], ModelMessage::Context { text, durable: false } if text.contains("[Repository map:"))
                 );
+                assert!(matches!(&messages[2], ModelMessage::User(text) if text == GOAL));
                 let call = ToolCall {
                     id: "read1".into(),
                     name: "read".into(),
@@ -571,8 +572,11 @@ fn managed_read_rules_filter_the_prompt_prefill() {
         }
         fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
             let text = match &messages[1] {
-                ModelMessage::User(text) => text,
-                other => panic!("expected a user message: {other:?}"),
+                ModelMessage::Context {
+                    text,
+                    durable: false,
+                } => text,
+                other => panic!("expected a non-durable context message: {other:?}"),
             };
             assert!(text.contains("[Repository map:"), "{text}");
             assert!(text.contains("app.rs:"), "{text}");

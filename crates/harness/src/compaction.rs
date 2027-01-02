@@ -44,9 +44,16 @@ pub struct CompactionResult {
 /// Estimate prose by words and bytes. For long, dense lines (such as minified
 /// code), use one token per byte instead of assuming prose-like compression.
 pub fn estimate_tokens(text: &str) -> usize {
-    let words = text.split_whitespace().count();
-    let bytes = text.trim().len();
-    let dense = text
+    let trimmed = text.trim();
+    let words = trimmed.split_whitespace().count();
+    let bytes = trimmed.len();
+    let (non_ascii, non_ascii_bytes) = trimmed
+        .chars()
+        .filter(|ch| !ch.is_ascii())
+        .fold((0usize, 0usize), |(chars, b), ch| {
+            (chars + 1, b + ch.len_utf8())
+        });
+    let dense = trimmed
         .lines()
         .filter(|line| {
             line.len() >= 256
@@ -54,7 +61,9 @@ pub fn estimate_tokens(text: &str) -> usize {
         })
         .map(str::len)
         .sum::<usize>();
-    words.max(dense + bytes.saturating_sub(dense).div_ceil(4))
+    words
+        .max(non_ascii + bytes.saturating_sub(non_ascii_bytes).div_ceil(4))
+        .max(dense + bytes.saturating_sub(dense).div_ceil(4))
 }
 
 const ELIDE_THRESHOLD: usize = 240;

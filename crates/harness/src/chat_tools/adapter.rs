@@ -19,9 +19,6 @@ pub struct AdapterRecord {
     pub context_estimated: bool,
     /// Times the loop compacted the history during this run.
     pub compactions: u64,
-    /// Messages sent with the previous request; a shorter history means the
-    /// loop compacted it.
-    last_len: usize,
     meter: crate::turn_meter::Reading,
 }
 
@@ -465,6 +462,12 @@ impl ModelAdapter for ProviderAdapter {
         ))
     }
 
+    fn note_compaction(&self) {
+        if let Ok(mut record) = self.record.lock() {
+            record.compactions += 1;
+        }
+    }
+
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
         self.infer_with_spending(messages, None)
     }
@@ -486,12 +489,18 @@ impl ModelAdapter for ProviderAdapter {
         // subagents started from chat have no limit of their own; the
         // operator stops them with Stop, and the project spending limits
         // apply as before.
-        if let Some(meter) = &self.run_meter {
-            meter.check_turns().map_err(AgentError::Tool)?;
+        let mut turn_guard = if let Some(meter) = &self.run_meter {
+            let guard = meter.try_reserve_turn().map_err(AgentError::Tool)?;
             if let Some((limit, spending)) = meter.budget.max_cost_usd.zip(spending) {
-                crate::spending::check_run_cost(spending, limit).map_err(AgentError::Tool)?;
+                if let Err(err) = crate::spending::check_run_cost(spending, limit) {
+                    guard.release();
+                    return Err(AgentError::Tool(err));
+                }
             }
-        }
+            Some(guard)
+        } else {
+            None
+        };
         let events = self
             .events
             .as_ref()
@@ -734,6 +743,9 @@ impl ModelAdapter for ProviderAdapter {
                         accumulate(&mut record.sample, &partial, protocol, first_request);
                         record.turns += 1;
                     }
+                    if let Some(guard) = turn_guard.take() {
+                        guard.commit();
+                    }
                     drop(active.permit.take());
                     return Err(AgentError::Tool(
                         self.cancellation
@@ -874,7 +886,15 @@ impl ModelAdapter for ProviderAdapter {
                             if let Ok(mut record) = self.record.lock() {
                                 record.model = to.clone();
                             }
+                            if let Some(guard) = turn_guard.take() {
+                                guard.release();
+                            }
                             return Ok(ModelResponse::ModelSwitched { from, to, reason });
+                        }
+                    }
+                    if error.rejected_before_inference() {
+                        if let Some(guard) = turn_guard.take() {
+                            guard.release();
                         }
                     }
                     let provider = &active.provider;
@@ -944,10 +964,6 @@ impl ModelAdapter for ProviderAdapter {
                 .record
                 .lock()
                 .map_err(|err| AgentError::Tool(err.to_string()))?;
-            if record.last_len > 0 && messages.len() < record.last_len {
-                record.compactions += 1;
-            }
-            record.last_len = messages.len();
             record.context_tokens = context_tokens;
             record.context_estimated = estimated;
             compactions = record.compactions;
@@ -1028,8 +1044,8 @@ impl ModelAdapter for ProviderAdapter {
                 cost: record.sample.cost,
             };
             record.turns += 1;
-            if let Some(meter) = &self.run_meter {
-                meter.count_turn();
+            if let Some(guard) = turn_guard.take() {
+                guard.commit();
             }
         }
         if let Ok(mut reply) = self.reply.lock() {

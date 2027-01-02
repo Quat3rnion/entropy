@@ -736,10 +736,17 @@ fn multi_turn_chat_keeps_system_prompt_identical_across_memory_skill_and_termina
     assert_eq!(&r1[..r0.len()], r0);
 
     // Turn 2 carries repo guidance, beta memory (not alpha), no skill body,
-    // and terminal brief; and preserves [system, repo_guidance, user_1] at the
-    // front (per-turn context blocks sit after history and the new user goal).
+    // and terminal brief; preserves [system, repo_guidance] byte-identical at
+    // the front, places Turn 2's context blocks after Turn 1 history and
+    // before Turn 2's user goal, and keeps messages.last() as the user prompt.
     let r2 = requests[2]["messages"].as_array().unwrap();
-    assert_eq!(&r2[..3], &r0[..3], "Turn 1 prefix drifted on Turn 2");
+    assert_eq!(
+        &r2[..2],
+        &r0[..2],
+        "Turn 1 system/guidance prefix drifted on Turn 2"
+    );
+    assert_eq!(r2[2]["role"], "user");
+    assert_eq!(r2[2]["content"], "alphatoken run $deploycheck");
     assert!(has_user_block(
         &requests[2],
         "[repository guidance]\n",
@@ -762,6 +769,10 @@ fn multi_turn_chat_keeps_system_prompt_identical_across_memory_skill_and_termina
             "\n[/terminal brief]"
         ));
     }
+    let turn1_final_pos = r2
+        .iter()
+        .position(|msg| msg["role"] == "assistant" && msg["content"] == "turn 1 done")
+        .expect("turn 1 final assistant reply");
     let turn2_user_pos = r2
         .iter()
         .position(|msg| msg["role"] == "user" && msg["content"] == "betatoken next step")
@@ -776,7 +787,12 @@ fn multi_turn_chat_keeps_system_prompt_identical_across_memory_skill_and_termina
         })
         .expect("turn 2 recalled memory");
     assert!(
-        turn2_mem_pos > turn2_user_pos,
-        "per-turn context blocks must follow history and the new user turn"
+        turn2_mem_pos > turn1_final_pos && turn2_mem_pos < turn2_user_pos,
+        "per-turn context blocks must sit after history and before the new user turn"
+    );
+    assert_eq!(
+        turn2_user_pos,
+        r2.len() - 1,
+        "messages.last() must be the user prompt"
     );
 }

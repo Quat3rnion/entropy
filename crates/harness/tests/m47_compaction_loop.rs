@@ -644,10 +644,24 @@ fn unknown_window_retries_a_provider_context_refusal_once_after_compaction() {
         }
         fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
             let attempt = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let old = messages.iter().any(|message| {
-                matches!(message, ModelMessage::Assistant { text, .. } if text.starts_with("old"))
-            });
-            assert_eq!(old, attempt == 0, "retry must compact the old replies");
+            let old_assistant = messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, ModelMessage::Assistant { text, .. } if text.starts_with("old"))
+                })
+                .count();
+            let old_as_user = messages.iter().any(
+                |message| matches!(message, ModelMessage::User(text) if text.starts_with("old")),
+            );
+            assert!(!old_as_user, "soft compaction must preserve assistant role");
+            if attempt == 0 {
+                assert_eq!(old_assistant, 6);
+            } else {
+                assert!(
+                    old_assistant < 6,
+                    "retry must compact the old replies, saw {old_assistant}"
+                );
+            }
             assert!(
                 matches!(messages.last(), Some(ModelMessage::User(goal)) if goal == "keep this goal")
             );
@@ -929,5 +943,637 @@ fn self_managed_compaction_keeps_appended_guidance() {
     assert!(
         saw.load(Ordering::Relaxed),
         "compaction dropped the appended guidance"
+    );
+}
+
+fn install_hub_skill(
+    api: &harness::server::Api,
+    project: &str,
+    root: &std::path::Path,
+    name: &str,
+    body: &str,
+) {
+    let dir = root.join(format!("skill-{name}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: Fixture skill {name}\n---\n{body}\n"),
+    )
+    .unwrap();
+    let hub = format!("/api/projects/{project}/skills-hub");
+    let (st, text) = api.handle(
+        "POST",
+        &format!("{hub}/sources"),
+        &json!({"kind": "local", "location": dir}).to_string(),
+    );
+    assert_eq!(st, 201, "{text}");
+    let source: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let (st, text) = api.handle(
+        "POST",
+        &format!("{hub}/sources/{}/refresh", source["id"].as_str().unwrap()),
+        "{}",
+    );
+    assert_eq!(st, 200, "{text}");
+    let (st, text) = api.handle("GET", &hub, "");
+    assert_eq!(st, 200, "{text}");
+    let list: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let entry = list["catalogue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == name)
+        .unwrap();
+    let cat = format!("{hub}/catalogue/{}", entry["id"].as_str().unwrap());
+    let (st, text) = api.handle(
+        "POST",
+        &format!("{cat}/preview"),
+        &json!({"profile_id": "general"}).to_string(),
+    );
+    assert_eq!(st, 200, "{text}");
+    let preview: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let (st, text) = api.handle(
+        "POST",
+        &format!("{cat}/install"),
+        &json!({
+            "profile_id": "general",
+            "review": preview["review"],
+            "approve_warnings": true
+        })
+        .to_string(),
+    );
+    assert_eq!(st, 201, "{text}");
+}
+
+#[test]
+fn working_context_near_budget_does_not_thrash_compaction_every_turn() {
+    use harness::controller::Controller;
+    use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    use harness::server::Api;
+    use std::sync::Mutex;
+
+    let repo = DisposableRepo::new("m47-wc-no-thrash");
+    repo.write("data.txt", "ok\n");
+    let dir = Controller::scratch("m47-wc-no-thrash");
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap().id;
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+
+    let api = Api::new(controller.clone());
+    // Install one managed skill (which is not shed at soft adapter_budget).
+    let skill_body = format!("Keep this workflow.\n{}", "k".repeat(3_500));
+    install_hub_skill(&api, &project, &controller.dir, "nearbudget", &skill_body);
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let mut provider = controller
+        .providers
+        .create_with_protocol(
+            "mock-claude",
+            ProviderKind::Local,
+            "claude-sonnet-4-6",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::Anthropic,
+        )
+        .unwrap();
+    // adapter_budget = 28_000 * 3 / 4 = 21_000; hard_budget = 28_000 - 4_096 = 23_904.
+    provider
+        .context_windows
+        .insert("claude-sonnet-4-6".into(), 28_000);
+    controller.providers.upsert(&provider).unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let sink = seen.clone();
+    let replies = vec![
+        json!({
+            "content": [
+                {"type": "thinking", "thinking": "turn 1 thought", "signature": "sig-wc-1"},
+                {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "data.txt"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }),
+        json!({
+            "content": [
+                {"type": "thinking", "thinking": "turn 2 thought", "signature": "sig-wc-2"},
+                {"type": "tool_use", "id": "t2", "name": "read", "input": {"path": "data.txt"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }),
+        json!({
+            "content": [
+                {"type": "thinking", "thinking": "turn 3 thought", "signature": "sig-wc-3"},
+                {"type": "tool_use", "id": "t3", "name": "read", "input": {"path": "data.txt"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }),
+        json!({
+            "content": [{"type": "text", "text": "done"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }),
+    ];
+    std::thread::spawn(move || {
+        for reply in replies {
+            let Some(mut req) = server
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap()
+            else {
+                return;
+            };
+            let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
+            sink.lock().unwrap().push(body);
+            req.respond(tiny_http::Response::from_string(reply.to_string()))
+                .unwrap();
+        }
+    });
+
+    let (status, body) = api.handle(
+        "PUT",
+        &format!("/api/projects/{project}/profiles/general/harness"),
+        r#"{"context_mode":"self_managed","turn_meter":false}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let session = controller
+        .sessions
+        .create("orchestrator", &project, "near budget")
+        .unwrap();
+    // Push non-CONTEXT protected content + skill above adapter_budget (21_000)
+    // while keeping non-CONTEXT + skill below hard_budget (23_904).
+    let goal = format!("Use $nearbudget and read data.txt\n{}", "g".repeat(2_000));
+    let reply = controller
+        .chat(&project, Some(&session.id), &goal, None, None)
+        .unwrap();
+    assert_eq!(reply.text, "done", "{:?}", reply.error);
+
+    let transcript = controller.sessions.transcript(&session.id).unwrap();
+    let compactions = transcript
+        .iter()
+        .filter(|row| row.role == "harness_notice" && row.text.contains("\"compaction\""))
+        .count();
+    assert!(
+        compactions <= 1,
+        "working context must not thrash compaction every turn (saw {compactions} compactions)"
+    );
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    // On the final turn, sig-wc-3 (and sig-wc-2) must survive when compact_to
+    // returned None instead of needlessly marking entries bare.
+    let final_msgs = requests[3]["messages"].to_string();
+    assert!(
+        final_msgs.contains("sig-wc-2") && final_msgs.contains("sig-wc-3"),
+        "no-op compaction must not strip thinking signatures: {final_msgs}"
+    );
+}
+
+#[test]
+fn working_context_restore_marks_later_entries_bare() {
+    use harness::controller::Controller;
+    use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    use harness::server::Api;
+    use std::sync::Mutex;
+
+    let repo = DisposableRepo::new("m47-wc-restore-bare");
+    repo.write("a.txt", &"hello world ".repeat(80));
+    repo.write("b.txt", "second file\n");
+    let dir = Controller::scratch("m47-wc-restore-bare");
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap().id;
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let sink = seen.clone();
+    // Sequence:
+    // 0: call read a.txt (entry 3 -> will be dropped then restored)
+    // 1: drop entry 3
+    // 2: call read b.txt (entry 5 -> freshly appended AFTER drop, so bare == false)
+    // 3: restore entry 3 (must mark later entry 5 bare == true!)
+    // 4: final answer (must NOT replay sig-after-drop!)
+    let replies = vec![
+        json!({
+            "content": [
+                {"type": "thinking", "thinking": "t1", "signature": "sig-t1"},
+                {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "a.txt"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }),
+        json!({
+            "content": [
+                {"type": "thinking", "thinking": "drop", "signature": "sig-drop"},
+                {"type": "tool_use", "id": "t2", "name": "context_edit", "input": {"id": 3, "action": "drop"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }),
+        json!({
+            "content": [
+                {"type": "thinking", "thinking": "after drop", "signature": "sig-after-drop"},
+                {"type": "tool_use", "id": "t3", "name": "read", "input": {"path": "b.txt"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }),
+        json!({
+            "content": [
+                {"type": "thinking", "thinking": "restore", "signature": "sig-restore"},
+                {"type": "tool_use", "id": "t4", "name": "context_edit", "input": {"id": 3, "action": "restore"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }),
+        json!({
+            "content": [{"type": "text", "text": "done"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }),
+    ];
+    std::thread::spawn(move || {
+        for reply in replies {
+            let Some(mut req) = server
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap()
+            else {
+                return;
+            };
+            let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
+            sink.lock().unwrap().push(body);
+            req.respond(tiny_http::Response::from_string(reply.to_string()))
+                .unwrap();
+        }
+    });
+
+    controller
+        .providers
+        .create_with_protocol(
+            "mock-claude",
+            ProviderKind::Local,
+            "claude-sonnet-4-6",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::Anthropic,
+        )
+        .unwrap();
+    let api = Api::new(controller.clone());
+    let (status, body) = api.handle(
+        "PUT",
+        &format!("/api/projects/{project}/profiles/general/harness"),
+        r#"{"context_mode":"self_managed","turn_meter":false}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let reply = controller
+        .chat(&project, None, "Read a.txt and b.txt", None, None)
+        .unwrap();
+    assert_eq!(reply.text, "done", "{:?}", reply.error);
+
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(
+        requests[3]["messages"]
+            .to_string()
+            .contains("sig-after-drop"),
+        "sig-after-drop should replay before restore: {}",
+        requests[3]["messages"]
+    );
+    let final_msgs = requests[4]["messages"].to_string();
+    assert!(
+        !final_msgs.contains("sig-after-drop") && !final_msgs.contains("sig-restore"),
+        "restoring an earlier entry must mark later entries bare: {final_msgs}"
+    );
+}
+
+#[test]
+fn soft_compaction_preserves_assistant_role_and_evicts_internal_nudges() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct Model {
+        turn: AtomicUsize,
+        seen: Arc<Mutex<Vec<Vec<ModelMessage>>>>,
+        budget: AtomicUsize,
+    }
+    impl ModelAdapter for Model {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn context_budget(&self) -> Option<usize> {
+            Some(self.budget.load(Ordering::Relaxed))
+        }
+        fn take_reply(&self) -> Option<harness::agent::Reply> {
+            Some(harness::agent::Reply {
+                stop: if self.turn.load(Ordering::Relaxed) == 1 {
+                    harness::agent::StopKind::Empty
+                } else {
+                    harness::agent::StopKind::Final
+                },
+                ..Default::default()
+            })
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+            match turn {
+                0 => Ok(ModelResponse::Text(String::new())), // triggers internal NUDGE
+                1 => {
+                    // Now tighten the budget so soft compaction runs after we
+                    // advance past the nudge with tool turns.
+                    Ok(ModelResponse::ToolCalls(vec![ToolCall {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "small.txt"}),
+                    }]))
+                }
+                2 => Ok(ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "c2".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "small.txt"}),
+                }])),
+                3 => {
+                    self.budget.store(2_000, Ordering::Relaxed);
+                    Ok(ModelResponse::ToolCalls(vec![ToolCall {
+                        id: "c3".into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "small.txt"}),
+                    }]))
+                }
+                _ => Ok(ModelResponse::Text("done".into())),
+            }
+        }
+    }
+
+    let repo = DisposableRepo::new("m47-preserve-role-evict-nudge");
+    repo.write("small.txt", "ok");
+    let history = vec![
+        ModelMessage::User("old chat question from earlier turn".into()),
+        ModelMessage::Assistant {
+            text: format!("early assistant {}", "a".repeat(3_000)),
+            tool_calls: Vec::new(),
+        },
+        ModelMessage::Assistant {
+            text: "kept assistant one".into(),
+            tool_calls: Vec::new(),
+        },
+        ModelMessage::Assistant {
+            text: "kept assistant two".into(),
+            tool_calls: Vec::new(),
+        },
+        ModelMessage::Assistant {
+            text: "kept assistant three".into(),
+            tool_calls: Vec::new(),
+        },
+    ];
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let model = Model {
+        turn: AtomicUsize::new(0),
+        seen: seen.clone(),
+        budget: AtomicUsize::new(50_000),
+    };
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(model)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "current operator goal",
+        ProjectPolicy::scripted(),
+        &basic_context(&repo),
+        RunOptions {
+            history: Some(&history),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let after = &requests[4];
+    assert!(
+        !after.iter().any(|m| matches!(
+            m,
+            ModelMessage::User(t) if t == "old chat question from earlier turn"
+        )),
+        "old chat user turn must not stay protected forever: {after:?}"
+    );
+    assert!(
+        !after.iter().any(|m| matches!(
+            m,
+            ModelMessage::User(t) if t.contains("Your reply had no tool call")
+        )),
+        "internal harness nudge must not stay protected forever: {after:?}"
+    );
+    assert!(
+        after.iter().any(|m| matches!(
+            m,
+            ModelMessage::Assistant { text, .. } if text.starts_with("[tool call] read")
+        )),
+        "kept assistant message must preserve Assistant role: {after:?}"
+    );
+    assert!(
+        !after.iter().any(|m| matches!(
+            m,
+            ModelMessage::User(t) if t.starts_with("[tool call] read")
+        )),
+        "kept assistant message must not be converted to User: {after:?}"
+    );
+}
+
+#[test]
+fn retry_context_shrinks_tools_even_after_tiny_soft_drop_and_bounds_skills_hub() {
+    use harness::controller::Controller;
+    use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    // Part A: tiny soft drop during retry_context must still trigger EMERGENCY_TOOL_BYTES shrink.
+    struct TinyDropRetry {
+        attempt: AtomicUsize,
+        seen: Arc<Mutex<Vec<Vec<ModelMessage>>>>,
+    }
+    impl ModelAdapter for TinyDropRetry {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+            Some(("unknown".into(), None, 0))
+        }
+        fn context_budget(&self) -> Option<usize> {
+            Some(96_000)
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            let attempt = self.attempt.fetch_add(1, Ordering::Relaxed);
+            if attempt == 0 {
+                return Err(AgentError::Tool(
+                    "model request failed: HTTP 400: context_length_exceeded".into(),
+                ));
+            }
+            Ok(ModelResponse::Text("recovered".into()))
+        }
+    }
+
+    let repo = DisposableRepo::new("m47-retry-tiny-drop");
+    let mut history = vec![ModelMessage::Assistant {
+        text: "tiny".into(),
+        tool_calls: Vec::new(),
+    }];
+    for i in 0..4 {
+        history.push(ModelMessage::ToolResult {
+            id: format!("t-{i}"),
+            output: format!("tool-{i}\n{}", "x".repeat(12_000)),
+        });
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(TinyDropRetry {
+            attempt: AtomicUsize::new(0),
+            seen: seen.clone(),
+        })]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "keep goal",
+        ProjectPolicy::scripted(),
+        &basic_context(&repo),
+        RunOptions {
+            history: Some(&history),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for msg in &requests[1] {
+        if let ModelMessage::User(text) = msg {
+            if let Some(body) = text.strip_prefix("[tool result] ") {
+                assert!(
+                    body.len() <= 4 * 1024,
+                    "expected EMERGENCY_TOOL_BYTES shrink after tiny soft drop, got {} bytes",
+                    body.len()
+                );
+            }
+        }
+    }
+
+    // Part B: skills_hub skills are shed when they would exceed hard_budget.
+    let dir = Controller::scratch("m47-skills-budget");
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap().id;
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+    let api = harness::server::Api::new(controller.clone());
+    for (name, ch) in [("skillone", "a"), ("skilltwo", "b")] {
+        install_hub_skill(&api, &project, &controller.dir, name, &ch.repeat(8_000));
+    }
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let mut provider = controller
+        .providers
+        .create_with_protocol(
+            "mock-small",
+            ProviderKind::Local,
+            "small-model",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    // hard_budget = 28_000 - 4_096 = 23_904 (fits one 8k dense skill + base, not two).
+    provider
+        .context_windows
+        .insert("small-model".into(), 28_000);
+    controller.providers.upsert(&provider).unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let sink = captured.clone();
+    std::thread::spawn(move || {
+        if let Ok(Some(mut req)) = server.recv_timeout(std::time::Duration::from_secs(60)) {
+            let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
+            sink.lock().unwrap().push(body);
+            let _ = req.respond(tiny_http::Response::from_string(
+                json!({"choices":[{"message":{"content":"ok"}}]}).to_string(),
+            ));
+        }
+    });
+    let reply = controller
+        .chat(&project, None, "Run $skillone and $skilltwo", None, None)
+        .unwrap();
+    assert_eq!(reply.text, "ok", "{:?}", reply.error);
+    let body = captured.lock().unwrap();
+    assert_eq!(body.len(), 1);
+    let sent = body[0]["messages"].to_string();
+    assert!(
+        !(sent.contains(&"a".repeat(100)) && sent.contains(&"b".repeat(100))),
+        "skills_hub skills exceeding hard_budget must be shed"
+    );
+}
+
+#[test]
+fn message_tokens_counts_anthropic_thinking_gemini_thought_and_reasoning_details() {
+    use harness::agent::Reply;
+    use harness::chat_tools::message_tokens;
+    use harness::compaction::estimate_tokens;
+
+    let empty = message_tokens(&ModelMessage::Reply(Box::new(Reply::default())));
+    assert_eq!(empty, 0);
+
+    let anthropic = message_tokens(&ModelMessage::Reply(Box::new(Reply {
+        items: vec![json!({
+            "type": "thinking",
+            "thinking": "deep reasoning step ".repeat(20),
+            "signature": "sig"
+        })],
+        ..Default::default()
+    })));
+    assert!(
+        anthropic > 50,
+        "expected Anthropic thinking tokens, got {anthropic}"
+    );
+
+    let gemini_thought = message_tokens(&ModelMessage::Reply(Box::new(Reply {
+        items: vec![json!({
+            "text": "gemini secret thought ".repeat(20),
+            "thought": true,
+            "thoughtSignature": "s"
+        })],
+        ..Default::default()
+    })));
+    assert!(
+        gemini_thought > 50,
+        "expected Gemini thought text tokens, got {gemini_thought}"
+    );
+
+    let gemini_plain = message_tokens(&ModelMessage::Reply(Box::new(Reply {
+        items: vec![json!({
+            "text": "normal assistant output ".repeat(20)
+        })],
+        ..Default::default()
+    })));
+    assert_eq!(
+        gemini_plain, 0,
+        "non-thought Gemini text must not be double-counted"
+    );
+
+    let reasoning_details = message_tokens(&ModelMessage::Reply(Box::new(Reply {
+        items: vec![json!({
+            "reasoning_details": [{"type": "reasoning.text", "text": "detailed chain ".repeat(20)}]
+        })],
+        ..Default::default()
+    })));
+    assert!(
+        reasoning_details > 50,
+        "expected reasoning_details tokens, got {reasoning_details}"
+    );
+
+    let cjk = "你好世界测试文本";
+    assert!(
+        estimate_tokens(cjk) >= cjk.chars().count(),
+        "non-ASCII estimate_tokens must account for char count: {}",
+        estimate_tokens(cjk)
     );
 }
