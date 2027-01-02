@@ -143,7 +143,10 @@ fn recorded_chat_lists_saved_inventory_in_plan_mode_but_honors_denial() {
             .unwrap()
             .iter()
             .find(|tool| tool["function"]["name"] == TOOL);
-        assert_eq!(schema.is_some(), !denied);
+        assert!(
+            schema.is_none(),
+            "legacy alias {TOOL} must stay hidden from advertised schemas"
+        );
         if denied {
             assert_eq!(
                 response.error.as_deref(),
@@ -153,7 +156,7 @@ fn recorded_chat_lists_saved_inventory_in_plan_mode_but_honors_denial() {
         }
         assert_eq!(response.text, "Done", "{:?}", response.error);
         assert_eq!(
-            schema.unwrap()["function"]["parameters"],
+            harness::tools::schema(TOOL).unwrap()["input_schema"],
             json!({"type":"object","properties":{},"required":[],"additionalProperties":false})
         );
         let followup = requests.recv_timeout(TEST_WAIT).unwrap();

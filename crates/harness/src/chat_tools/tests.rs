@@ -1679,4 +1679,147 @@ mod task6_provider_replay_and_wire_tests {
             "already-cancelled run_send must not send an outbound HTTP request"
         );
     }
+
+    #[test]
+    fn sanitize_plain_schema_flattens_one_of_and_any_of_objects_preserving_properties() {
+        let schedule = crate::tools::schema("schedule").unwrap();
+        let target = sanitize_plain_schema(&schedule["input_schema"]["properties"]["target"]);
+        assert_eq!(target["type"], "object", "{target}");
+        assert!(target.get("oneOf").is_none(), "{target}");
+        assert_eq!(
+            target["properties"]["type"]["enum"],
+            json!(["card", "prompt"])
+        );
+        assert!(target["properties"]["id"].is_object(), "{target}");
+        assert!(target["properties"]["text"].is_object(), "{target}");
+        assert!(
+            target["description"].as_str().unwrap_or("").contains("id")
+                && target["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("text"),
+            "{target}"
+        );
+
+        let kind = sanitize_plain_schema(&schedule["input_schema"]["properties"]["kind"]);
+        assert_eq!(kind["type"], "object", "{kind}");
+        assert!(kind.get("oneOf").is_none(), "{kind}");
+        assert_eq!(
+            kind["properties"]["type"]["enum"],
+            json!(["interval", "daily"])
+        );
+        assert_eq!(kind["properties"]["seconds"]["type"], "integer", "{kind}");
+        assert_eq!(kind["properties"]["time"]["type"], "string", "{kind}");
+        assert!(
+            kind["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("seconds")
+                && kind["description"].as_str().unwrap_or("").contains("time"),
+            "{kind}"
+        );
+
+        let agent_message = crate::tools::schema("agent_message").unwrap();
+        let msg_props = &agent_message["input_schema"]["properties"]["tool"]["properties"];
+        let channel = sanitize_plain_schema(&msg_props["channel"]);
+        assert_eq!(channel["type"], "object", "{channel}");
+        assert!(channel.get("oneOf").is_none(), "{channel}");
+        assert_eq!(
+            channel["properties"]["feature"]["type"], "string",
+            "{channel}"
+        );
+        assert!(
+            channel["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("project")
+                && channel["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("feature"),
+            "{channel}"
+        );
+
+        let delivery = sanitize_plain_schema(&msg_props["delivery"]);
+        assert_eq!(delivery["type"], "object", "{delivery}");
+        assert!(delivery.get("oneOf").is_none(), "{delivery}");
+        assert_eq!(
+            delivery["properties"]["reply"]["type"], "string",
+            "{delivery}"
+        );
+        assert!(
+            delivery["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ack")
+                && delivery["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("reply"),
+            "{delivery}"
+        );
+
+        let agent_edit = crate::agent_change_tool::schema("agent_edit");
+        let permissions =
+            sanitize_plain_schema(&agent_edit["input_schema"]["properties"]["permissions"]);
+        assert_eq!(permissions["type"], "object", "{permissions}");
+        let rule = &permissions["properties"]["rules"]["items"];
+        assert_eq!(rule["type"], "object", "{permissions}");
+        assert!(rule.get("anyOf").is_none(), "{permissions}");
+        for key in [
+            "pattern",
+            "permission",
+            "tool",
+            "literal",
+            "project",
+            "path",
+            "command",
+            "host",
+            "server",
+            "name",
+            "skill",
+            "agent",
+        ] {
+            assert!(rule["properties"][key].is_object(), "missing {key}: {rule}");
+        }
+        assert!(
+            rule["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("pattern")
+                && rule["description"].as_str().unwrap_or("").contains("tool"),
+            "{rule}"
+        );
+
+        let skill_import = crate::extension_change_tool::schema("skill_import");
+        let source = sanitize_plain_schema(&skill_import["input_schema"]["properties"]["source"]);
+        assert_eq!(source["type"], "object", "{source}");
+        assert!(source.get("oneOf").is_none(), "{source}");
+        assert_eq!(
+            source["properties"]["kind"]["enum"],
+            json!(["git", "archive"])
+        );
+        for key in ["url", "revision", "sha256"] {
+            assert!(
+                source["properties"][key].is_object(),
+                "missing {key}: {source}"
+            );
+        }
+
+        let mcp_add = crate::extension_change_tool::schema("mcp_add");
+        let registration =
+            sanitize_plain_schema(&mcp_add["input_schema"]["properties"]["registration"]);
+        assert_eq!(registration["type"], "object", "{registration}");
+        assert!(registration.get("oneOf").is_none(), "{registration}");
+        assert_eq!(
+            registration["properties"]["kind"]["enum"],
+            json!(["http", "stdio"])
+        );
+        for key in ["url", "command", "args", "env_names"] {
+            assert!(
+                registration["properties"][key].is_object(),
+                "missing {key}: {registration}"
+            );
+        }
+    }
 }

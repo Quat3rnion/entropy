@@ -153,3 +153,48 @@ fn catalogue_lists_project_plugin_and_marked_capability_with_sources() {
         ["read"]
     );
 }
+
+#[test]
+fn tool_schemas_have_explicit_enums_and_valid_ast_metavar() {
+    let grep = harness::tools::schema("grep").unwrap();
+    assert_eq!(
+        grep["input_schema"]["properties"]["mode"]["enum"],
+        json!(["content", "files_with_matches", "count"])
+    );
+    let mcp = harness::tools::schema("mcp").unwrap();
+    assert_eq!(
+        mcp["input_schema"]["properties"]["action"]["enum"],
+        json!(["list", "describe", "call"])
+    );
+    let ast = harness::tools::schema("ast").unwrap();
+    assert_eq!(
+        ast["input_schema"]["properties"]["action"]["enum"],
+        json!(["search", "rewrite"])
+    );
+    let ast_pattern_desc = ast["input_schema"]["properties"]["pattern"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        ast_pattern_desc.contains("$METAVAR") && !ast_pattern_desc.contains("$METAvar"),
+        "{ast_pattern_desc}"
+    );
+    let web_search = harness::tools::schema("web_search").unwrap();
+    assert_eq!(
+        web_search["input_schema"]["properties"]["freshness"]["enum"],
+        json!(["day", "week", "month", "year"])
+    );
+    assert_eq!(
+        web_search["input_schema"]["properties"]["depth"]["enum"],
+        json!(["basic", "advanced"])
+    );
+    let agent_message = harness::tools::schema("agent_message").unwrap();
+    let msg_props = &agent_message["input_schema"]["properties"]["tool"]["properties"];
+    assert!(
+        msg_props["channel"]["oneOf"].is_array(),
+        "channel must declare explicit oneOf: {msg_props}"
+    );
+    assert!(
+        msg_props["delivery"]["oneOf"].is_array(),
+        "delivery must declare explicit oneOf: {msg_props}"
+    );
+}

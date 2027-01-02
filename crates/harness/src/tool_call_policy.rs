@@ -313,6 +313,10 @@ pub(crate) fn offers_root_request(run: &RunContext<'_>) -> bool {
     !schema.is_empty()
 }
 
+/// Legacy aliases retained for dispatch compatibility but omitted from
+/// advertised schemas so models see one canonical tool per operation.
+const LEGACY_ALIAS_TOOLS: &[&str] = &["ask_operator", "web_lookup", "provider_models_list"];
+
 pub(crate) fn visible_tools(
     run: &RunContext<'_>,
     schemas: Vec<Value>,
@@ -327,12 +331,32 @@ pub(crate) fn visible_tools(
             sets.push(store.get(ancestor)?);
         }
     }
+    let providers = run.wiring().providers.or_else(|| {
+        run.wiring()
+            .interactions
+            .map(|ctx| ctx.controller.providers.as_ref())
+    });
     let mut visible = Vec::new();
     for mut schema in schemas {
         let Some(name) = schema["name"].as_str() else {
             continue;
         };
         let project = run.project().unwrap_or_default();
+        if LEGACY_ALIAS_TOOLS.contains(&name) {
+            continue;
+        }
+        if let Some(capability) = crate::provider_capabilities::Capability::ALL
+            .into_iter()
+            .find(|cap| cap.tool_name() == name)
+        {
+            let available = providers.is_some_and(|store| {
+                crate::provider_capabilities::capable_providers(store, capability)
+                    .is_ok_and(|list| !list.is_empty())
+            });
+            if !available {
+                continue;
+            }
+        }
         if name == "handbook_search"
             && !run.wiring().interactions.is_some_and(|ctx| {
                 crate::experiments::handbook::enabled(ctx.controller, project).unwrap_or(false)
@@ -2183,6 +2207,121 @@ mod tests {
         assert_eq!(
             check_plan(true, "card_transcript_read", &json!({"card_id": "c1"})),
             Err("plan mode: read only (card_transcript_read)".into())
+        );
+    }
+
+    #[test]
+    fn visible_tools_hides_redundant_aliases_and_unconfigured_capability_tools() {
+        let (ctx, store) = setup();
+        store
+            .set("worker", &PermissionSet::new(ToolPermission::Allow))
+            .unwrap();
+        let candidates = [
+            "ask_operator",
+            "question",
+            "web_lookup",
+            "web_search",
+            "provider_models_list",
+            "providers_list",
+            "provider_web_search",
+            "provider_image_generate",
+            "provider_image_edit",
+        ];
+        let schemas = || {
+            candidates
+                .iter()
+                .map(|name| crate::tools::schema(name).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let providers = crate::provider_config::ProviderStore::open_in_memory().unwrap();
+        let make_run = || {
+            RunContext::chat(
+                RunIdentity {
+                    platform: PlatformCapabilities::linux_for_test(),
+                    ..RunIdentity::of(&ctx, "worker", Some("chat-session"))
+                },
+                Some(&store),
+                false,
+                &[],
+                &[],
+            )
+            .with_wiring(crate::run_wiring::RunWiring {
+                providers: Some(&providers),
+                ..Default::default()
+            })
+        };
+        let names = |run: &RunContext<'_>| {
+            visible_tools(run, schemas(), None, true, true)
+                .unwrap()
+                .into_iter()
+                .map(|schema| schema["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // Without any capable providers, aliases and capability tools stay hidden.
+        let without = make_run();
+        assert_eq!(
+            names(&without),
+            vec!["providers_list", "question", "web_search"]
+        );
+
+        // Dispatch compatibility remains intact for legacy aliases.
+        let egress = ToolEgress {
+            policy: NetworkPolicy::Online,
+        };
+        let dispatch = Dispatch::Agent {
+            editor: None,
+            plugins: None,
+            notice: None,
+            egress: &egress,
+            cancellation: None,
+            agent_proposal: None,
+        };
+        for (tool, args) in [
+            ("ask_operator", json!({"prompt": "ok?"})),
+            ("web_lookup", json!({"query": "docs"})),
+            ("provider_models_list", json!({})),
+        ] {
+            let call = Call {
+                id: "alias",
+                tool,
+                args: &args,
+            };
+            assert!(
+                matches!(
+                    decide(&without, &ctx, call, &dispatch, None),
+                    Decision::Allow(_)
+                ),
+                "{tool} must still dispatch for backwards compatibility"
+            );
+        }
+
+        // Configuring capable providers surfaces only those capability tools.
+        let mut provider = providers
+            .create_with_protocol(
+                "Gemini",
+                crate::provider_config::ProviderKind::Local,
+                "gemini-2.5-flash",
+                Some("http://127.0.0.1:1"),
+                crate::provider_config::AuthSource::None,
+                crate::provider_config::ProviderProtocol::Gemini,
+            )
+            .unwrap();
+        provider.models.extend([
+            "capability:web_search".into(),
+            "capability:image_generate".into(),
+        ]);
+        providers.upsert(&provider).unwrap();
+        let with = make_run();
+        assert_eq!(
+            names(&with),
+            vec![
+                "provider_image_generate",
+                "provider_web_search",
+                "providers_list",
+                "question",
+                "web_search",
+            ]
         );
     }
 }

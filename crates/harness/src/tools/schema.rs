@@ -82,7 +82,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({
                 "pattern": {"type": "string", "description": "Regex to match"},
                 "glob": {"type": "string", "description": "Only files matching this pattern, e.g. *.rs, or one saved grep artifact path"},
-                "mode": {"type": "string", "description": "content (default) | files_with_matches | count"},
+                "mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "description": "content (default) | files_with_matches | count"},
                 "context": {"type": "integer", "description": "Context lines around each match (0-10)"},
                 "case_sensitive": {"type": "boolean", "description": "Default true"},
                 "head_limit": {"type": "integer", "description": "Max preview matches (files in count mode, default 200); does not limit the search or saved result"}
@@ -283,9 +283,21 @@ pub fn schema(name: &str) -> Option<Value> {
                         "files": {"type": "array", "items": {"type": "string"}, "description": "send: worktree paths or paths starting with ~/"},
                         "id": {"type": "integer", "description": "read: one message id to re-read; process: the message to commit"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                        "channel": {"description": "join/post: \"project\" or {\"feature\": \"<card id>\"}"},
+                        "channel": {
+                            "description": "join/post: \"project\" or {\"feature\": \"<card id>\"}",
+                            "oneOf": [
+                                {"type": "string", "enum": ["project"]},
+                                {"type": "object", "required": ["feature"], "properties": {"feature": {"type": "string", "description": "Card id"}}}
+                            ]
+                        },
                         "mentions": {"type": "array", "items": {"type": "string"}},
-                        "delivery": {"description": "process: \"ack\" or {\"reply\": \"<text>\"}"}
+                        "delivery": {
+                            "description": "process: \"ack\" or {\"reply\": \"<text>\"}",
+                            "oneOf": [
+                                {"type": "string", "enum": ["ack"]},
+                                {"type": "object", "required": ["reply"], "properties": {"reply": {"type": "string", "description": "Reply text"}}}
+                            ]
+                        }
                     }
                 }
             }),
@@ -394,8 +406,8 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({
                 "query": {"type": "string"},
                 "count": {"type": "integer", "minimum": 1, "maximum": 10},
-                "freshness": {"type": "string", "description": "day|week|month|year (Brave only)"},
-                "depth": {"type": "string", "description": "basic|advanced (Tavily only)"}
+                "freshness": {"type": "string", "enum": ["day", "week", "month", "year"], "description": "day|week|month|year (Brave only)"},
+                "depth": {"type": "string", "enum": ["basic", "advanced"], "description": "basic|advanced (Tavily only)"}
             }),
             json!(["query"]),
         ),
@@ -432,8 +444,8 @@ pub fn schema(name: &str) -> Option<Value> {
         "ast" => (
             "Structural code search and rewrite by AST pattern (ast-grep). Matches code by shape, not text: a pattern like $FN($$$ARGS) finds every call regardless of names or whitespace. search is read-only; rewrite previews a diff first and applies only with apply: true, refused if files changed since the preview.",
             json!({
-                "action": {"type": "string", "description": "search | rewrite"},
-                "pattern": {"type": "string", "description": "AST pattern; $METAvar matches one node, $$$VAR matches many"},
+                "action": {"type": "string", "enum": ["search", "rewrite"], "description": "search | rewrite"},
+                "pattern": {"type": "string", "description": "AST pattern; $METAVAR matches one node, $$$VAR matches many"},
                 "rewrite": {"type": "string", "description": "Replacement pattern (rewrite action)"},
                 "lang": {"type": "string", "description": "Language: rs, ts, py, go, ..."},
                 "glob": {"type": "string", "description": "File filter, e.g. *.rs"},

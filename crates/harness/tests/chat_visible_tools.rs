@@ -241,8 +241,11 @@ fn handbook_search_is_advertised_only_after_experiment_opt_in() {
 /// audit, the 13 controller-state read tools of t_ae5abd2c, the 5 local
 /// documentation cache tools of t_133241ca, the 4 skill lifecycle
 /// proposal tools of t_e937ee6a, and the 5 MCP/plugin registration
-/// proposal tools of t_e937ee6a. Extend only with an explicit decision
-/// recorded on the card.
+/// proposal tools of t_e937ee6a, minus the 3 legacy aliases
+/// (`ask_operator`, `provider_models_list`, `web_lookup`) and the 3
+/// unconfigured provider capability tools (`provider_image_edit`,
+/// `provider_image_generate`, `provider_web_search`). Extend only with
+/// an explicit decision recorded on the card.
 const GOLDEN: &[&str] = &[
     "agent_create",
     "agent_delete",
@@ -250,7 +253,6 @@ const GOLDEN: &[&str] = &[
     "agent_message",
     "agent_show",
     "agents_list",
-    "ask_operator",
     "ast",
     "attributed_edit",
     "board_archive_card",
@@ -291,11 +293,7 @@ const GOLDEN: &[&str] = &[
     "plugin_settings",
     "profile_show",
     "profiles_list",
-    "provider_image_edit",
-    "provider_image_generate",
-    "provider_models_list",
     "provider_test",
-    "provider_web_search",
     "providers_list",
     "question",
     "read",
@@ -326,7 +324,6 @@ const GOLDEN: &[&str] = &[
     "tool_catalog",
     "usage_show",
     "web_fetch",
-    "web_lookup",
     "web_search",
 ];
 
