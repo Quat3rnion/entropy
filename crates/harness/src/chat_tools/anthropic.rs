@@ -13,7 +13,7 @@ pub(super) fn push_turn(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
         if let Some(result) = out
             .last_mut()
             .and_then(|message| message["content"].as_array_mut()?.last_mut())
-            .filter(|block| block["type"] == "tool_result")
+            .filter(|block| block["type"] == "tool_result" && block["is_error"] != true)
         {
             if result["content"].is_string() {
                 let output = result["content"].take();
@@ -137,6 +137,7 @@ pub(super) fn anthropic(
     messages: &[ModelMessage],
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
+    provider_output: &std::cell::Cell<bool>,
 ) -> Result<Turn, ChatModelError> {
     let key = replay_key(provider);
     let level = effort(io, provider);
@@ -227,6 +228,7 @@ pub(super) fn anthropic(
                     blocks.insert(index, block.clone());
                     io.reject_output_if(anthropic_non_text(block));
                     if block["type"] == "tool_use" {
+                        provider_output.set(true);
                         first.mark();
                         calls.insert(
                             index,
@@ -237,10 +239,17 @@ pub(super) fn anthropic(
                             ),
                         );
                     } else if block["type"] == "thinking" {
-                        acc.reasoning(block["thinking"].as_str().unwrap_or(""));
+                        let text = block["thinking"].as_str().unwrap_or("");
+                        if !text.is_empty() {
+                            provider_output.set(true);
+                        }
+                        acc.reasoning(text);
+                    } else if block["type"] == "redacted_thinking" {
+                        provider_output.set(true);
                     } else if let Some(text) =
                         block["text"].as_str().filter(|text| !text.is_empty())
                     {
+                        provider_output.set(true);
                         first.mark();
                         acc.content(text);
                     }
@@ -250,28 +259,41 @@ pub(super) fn anthropic(
                     if let Some(block) = blocks.get_mut(&index) {
                         for field in ["text", "thinking", "signature"] {
                             if let Some(part) = delta[field].as_str() {
-                                let text = block[field].as_str().unwrap_or("").to_owned() + part;
-                                block[field] = json!(text);
+                                if !part.is_empty() {
+                                    provider_output.set(true);
+                                }
+                                if let Some(Value::String(s)) = block.get_mut(field) {
+                                    s.push_str(part);
+                                } else {
+                                    block[field] = json!(part);
+                                }
                             }
                         }
                     }
                     match delta["type"].as_str() {
                         Some("thinking_delta") => {
-                            acc.reasoning(delta["thinking"].as_str().unwrap_or(""))
+                            let text = delta["thinking"].as_str().unwrap_or("");
+                            if !text.is_empty() {
+                                provider_output.set(true);
+                            }
+                            acc.reasoning(text)
                         }
                         Some("text_delta") => {
                             if let Some(text) =
                                 delta["text"].as_str().filter(|text| !text.is_empty())
                             {
+                                provider_output.set(true);
                                 first.mark();
                                 acc.content(text);
                             }
                         }
                         Some("input_json_delta") => {
                             if let Some(entry) = calls.get_mut(&index) {
-                                entry
-                                    .2
-                                    .push_str(delta["partial_json"].as_str().unwrap_or(""));
+                                let part = delta["partial_json"].as_str().unwrap_or("");
+                                if !part.is_empty() {
+                                    provider_output.set(true);
+                                }
+                                entry.2.push_str(part);
                             }
                         }
                         _ => {}
@@ -308,6 +330,7 @@ pub(super) fn anthropic(
             .flatten()
             .enumerate()
         {
+            provider_output.set(true);
             io.reject_output_if(anthropic_non_text(block));
             blocks.insert(index as u64, block.clone());
             match block["type"].as_str() {
@@ -344,7 +367,7 @@ pub(super) fn anthropic(
     }
     for (index, (_, _, arguments)) in &calls {
         if let Some(block) = blocks.get_mut(index) {
-            block["input"] = parse_arguments(arguments);
+            block["input"] = wire::object_arguments(&parse_arguments(arguments));
         }
     }
     let mut reply = anthropic_reply(replay_key(provider), blocks.into_values().collect());
@@ -384,10 +407,11 @@ pub(super) fn anthropic(
 /// The blocks to send back, when they hold signed or redacted thinking.
 pub(super) fn anthropic_reply(key: String, mut items: Vec<Value>) -> Reply {
     let filled = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
-    // The provider refuses unsigned thinking and empty text.
+    // The provider refuses unsigned thinking, empty text, and empty-name tool_use.
     items.retain(|block| match block["type"].as_str() {
         Some("thinking") => filled(&block["signature"]),
         Some("text") => filled(&block["text"]),
+        Some("tool_use") => filled(&block["name"]),
         _ => true,
     });
     if !items.iter().any(|block| {

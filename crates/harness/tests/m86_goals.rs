@@ -431,3 +431,74 @@ fn heartbeat_fails_closed_on_non_final_anthropic_stop_reasons() {
         );
     }
 }
+
+#[test]
+fn heartbeat_preserves_reply_items_and_partial_text_and_enables_cache_marks() {
+    let f = Fixture::new();
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let endpoint = format!("http://{}", server.server_addr());
+    f.api
+        .controller
+        .providers
+        .create_with_protocol(
+            "Mock",
+            ProviderKind::Hosted,
+            "claude-test",
+            Some(&endpoint),
+            AuthSource::None,
+            ProviderProtocol::Anthropic,
+        )
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = seen.clone();
+    let srv = server.clone();
+    let worker = std::thread::spawn(move || {
+        let replies = [
+            json!({
+                "content": [
+                    {"type": "thinking", "thinking": "check goal", "signature": "sig-hb"},
+                    {"type": "text", "text": "Recording note."},
+                    {"type": "tool_use", "id": "tu-hb", "name": "goal_update", "input": {"action": "note", "text": "progress"}}
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "Ship next."}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 12, "output_tokens": 3}
+            }),
+        ];
+        for reply in replies {
+            let Ok(Some(mut req)) = srv.recv_timeout(TEST_WAIT) else {
+                break;
+            };
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            captured.lock().unwrap().push(body);
+            let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+        }
+    });
+    let goal = f.create(100.0);
+    let path = format!("/api/goals/{}/run", goal["id"].as_str().unwrap());
+    let run = f.request("POST", &path, json!({}), 200);
+    server.unblock();
+    worker.join().unwrap();
+    assert_eq!(run["ok"], true, "{run}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(
+        seen[0].to_string().contains("cache_control"),
+        "multi-turn heartbeat must not set one_shot: {}",
+        seen[0]
+    );
+    let assistant = seen[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("assistant message in turn 2");
+    assert_eq!(assistant["content"][0]["type"], "thinking");
+    assert_eq!(assistant["content"][0]["signature"], "sig-hb");
+    assert_eq!(assistant["content"][1]["type"], "text");
+    assert_eq!(assistant["content"][1]["text"], "Recording note.");
+}

@@ -52,6 +52,7 @@ pub(super) fn refused_field(refusal: &str) -> Option<String> {
     .iter()
     .find(|name| refusal.contains(*name))
     .map(|name| name.trim_matches(['\'', '.']).to_owned())
+    .or_else(|| names_stream_options(refusal).then(|| "stream_options".to_owned()))
 }
 
 pub(super) fn without_budget(body: &Value) -> Value {
@@ -153,26 +154,63 @@ pub(super) fn apply_provider_headers(
         })
 }
 
-/// Merge consecutive plain-text `user` messages for local OpenAI-compatible
-/// servers whose Jinja chat template strictly requires alternating roles.
-pub(super) fn coalesce_openai_user_roles(messages: Vec<Value>) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+/// Merge consecutive `user` messages (plain text or multimodal content arrays)
+/// for local OpenAI-compatible servers whose Jinja chat template strictly
+/// requires alternating roles. When `note` is true, keep a trailing ephemeral
+/// `user` note unmerged so the durable prefix stays intact.
+pub(super) fn coalesce_openai_user_roles(mut messages: Vec<Value>, note: bool) -> Vec<Value> {
+    let trailing_note = note
+        .then(|| {
+            messages
+                .last()
+                .is_some_and(|m| m["role"] == "user")
+                .then(|| messages.pop())
+                .flatten()
+        })
+        .flatten();
+    let mut out: Vec<Value> =
+        Vec::with_capacity(messages.len() + usize::from(trailing_note.is_some()));
     for message in messages {
-        if message["role"] == "user" && message["content"].is_string() {
-            if let Some(last) = out
-                .last_mut()
-                .filter(|prev| prev["role"] == "user" && prev["content"].is_string())
-            {
-                let mut combined = last["content"].as_str().unwrap_or_default().to_owned();
-                if !combined.is_empty() {
-                    combined.push_str("\n\n");
+        if message["role"] == "user"
+            && (message["content"].is_string() || message["content"].is_array())
+        {
+            if let Some(last) = out.last_mut().filter(|prev| {
+                prev["role"] == "user"
+                    && (prev["content"].is_string() || prev["content"].is_array())
+            }) {
+                match (&mut last["content"], &message["content"]) {
+                    (Value::String(prev), Value::String(next)) => {
+                        if !prev.is_empty() && !next.is_empty() {
+                            prev.push_str("\n\n");
+                        }
+                        prev.push_str(next);
+                    }
+                    (Value::Array(prev), Value::Array(next)) => {
+                        prev.extend(next.iter().cloned());
+                    }
+                    (Value::Array(prev), Value::String(next)) => {
+                        if !next.is_empty() {
+                            prev.push(json!({"type": "text", "text": next}));
+                        }
+                    }
+                    (Value::String(_), Value::Array(next)) => {
+                        let prev_text = last["content"].as_str().unwrap_or_default().to_owned();
+                        let mut parts = Vec::with_capacity(next.len() + 1);
+                        if !prev_text.is_empty() {
+                            parts.push(json!({"type": "text", "text": prev_text}));
+                        }
+                        parts.extend(next.iter().cloned());
+                        last["content"] = Value::Array(parts);
+                    }
+                    _ => unreachable!("checked string or array"),
                 }
-                combined.push_str(message["content"].as_str().unwrap_or_default());
-                last["content"] = json!(combined);
                 continue;
             }
         }
         out.push(message);
+    }
+    if let Some(note_msg) = trailing_note {
+        out.push(note_msg);
     }
     out
 }
@@ -185,6 +223,7 @@ pub(super) fn openai(
     messages: &[ModelMessage],
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
+    provider_output: &std::cell::Cell<bool>,
 ) -> Result<Turn, ChatModelError> {
     let key = replay_key(provider);
     let level = effort(io, provider);
@@ -196,7 +235,7 @@ pub(super) fn openai(
             .then_some(key.as_str());
         let mut converted = openai_messages(messages, key).0;
         if state.merge_roles {
-            converted = coalesce_openai_user_roles(converted);
+            converted = coalesce_openai_user_roles(converted, state.note);
         }
         if !state.plain
             && !state.one_shot
@@ -270,7 +309,7 @@ pub(super) fn openai(
     let mut keep = |message: &Value| {
         if let Some(text) = ["reasoning_content", "reasoning"]
             .iter()
-            .find_map(|name| message[*name].as_str())
+            .find_map(|name| message[*name].as_str().filter(|text| !text.is_empty()))
         {
             reasoning.push_str(text);
         }
@@ -341,29 +380,34 @@ pub(super) fn openai(
             let delta = &choice["delta"];
             keep(delta);
             io.reject_output_if(openai_non_text(delta));
-            for key in ["reasoning_content", "reasoning"] {
-                if let Some(text) = delta[key].as_str() {
-                    acc.reasoning(text);
-                }
+            if let Some(text) = ["reasoning_content", "reasoning"]
+                .iter()
+                .find_map(|key| delta[*key].as_str().filter(|text| !text.is_empty()))
+            {
+                provider_output.set(true);
+                acc.reasoning(text);
             }
             let (thinking, text) = wire::content_parts(&delta["content"]);
             if !thinking.is_empty() {
+                provider_output.set(true);
                 first.mark();
                 acc.reasoning(&thinking);
             }
             if delta["content"].is_string() || !text.is_empty() {
                 if !text.is_empty() {
+                    provider_output.set(true);
                     first.mark();
                 }
                 acc.content(&text);
             }
             for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                provider_output.set(true);
                 first.mark();
                 let index = call["index"]
                     .as_u64()
                     .unwrap_or_else(|| unindexed_call(&calls, call));
                 let entry = calls.entry(index).or_default();
-                if let Some(id) = call["id"].as_str() {
+                if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
                     entry.0 = id.to_string();
                 }
                 if let Some(name) = call["function"]["name"].as_str() {
@@ -405,14 +449,20 @@ pub(super) fn openai(
             .unwrap_or_default()
             .to_owned();
         keep(message);
-        for key in ["reasoning_content", "reasoning"] {
-            if let Some(text) = message[key].as_str() {
-                acc.reasoning(text);
-            }
+        if let Some(text) = ["reasoning_content", "reasoning"]
+            .iter()
+            .find_map(|key| message[*key].as_str().filter(|text| !text.is_empty()))
+        {
+            provider_output.set(true);
+            acc.reasoning(text);
         }
         let (thinking, text) = wire::content_parts(&message["content"]);
         if !thinking.is_empty() {
+            provider_output.set(true);
             acc.reasoning(&thinking);
+        }
+        if !text.is_empty() {
+            provider_output.set(true);
         }
         acc.content(&text);
         for (index, call) in message["tool_calls"]
@@ -421,6 +471,7 @@ pub(super) fn openai(
             .flatten()
             .enumerate()
         {
+            provider_output.set(true);
             calls.insert(
                 index as u64,
                 (
@@ -619,6 +670,17 @@ pub(super) fn codex_input(
     (input, replayed)
 }
 
+fn responses_terminal_400(status: u16, snippet: &[u8], secret: Option<&str>) -> bool {
+    context_length_refusal(status, snippet).is_some()
+        || matches!(
+            classify_failure(Some(status), &redact_error(snippet, secret)),
+            FailureKind::Quota
+                | FailureKind::QuotaRejected
+                | FailureKind::Policy
+                | FailureKind::Auth
+        )
+}
+
 /// The Responses API: Codex sign-in, and OpenAI and Azure API keys.
 pub(super) fn responses(
     io: &RequestIo<'_>,
@@ -721,25 +783,47 @@ pub(super) fn responses(
         send_with_fallback(io, &[400], build)?
     } else {
         let (request, body) = build();
-        let mut response = io.run(|| request.json(&body).send())?;
-        // A stale replayed item: send once without.
+        let mut response = io.run_send(|| request.json(&body).send())?;
         let no_replay = io.no_replay.get();
-        if response.status().as_u16() == 400 && codex_input(provider, messages, !no_replay).1 {
+        let mut status = response.status().as_u16();
+        let mut snippet = Vec::new();
+        let mut terminal = false;
+        if status == 400 {
+            read_snippet(io, &mut response, &mut snippet);
+            terminal = responses_terminal_400(status, &snippet, secret);
+        }
+        // A stale replayed item: send once without.
+        if status == 400 && !terminal && codex_input(provider, messages, !no_replay).1 {
             io.no_replay.set(true);
             let (request, body) = build();
             response = io
-                .run(|| request.json(&body).send())
+                .run_send(|| request.json(&body).send())
                 .inspect_err(|_| io.no_replay.set(no_replay))?;
+            status = response.status().as_u16();
+            snippet.clear();
+            if status == 400 {
+                read_snippet(io, &mut response, &mut snippet);
+                terminal = responses_terminal_400(status, &snippet, secret);
+            }
         }
         // A host or model without this API: use chat completions. When that
         // is refused too, the first answer stands, so that a context overflow
         // stays recognisable.
-        let status = response.status().as_u16();
-        if matches!(status, 400 | 404) {
-            let mut snippet = Vec::new();
-            read_snippet(io, &mut response, &mut snippet);
+        if status == 404 || (status == 400 && !terminal) {
+            if status == 404 && snippet.is_empty() {
+                read_snippet(io, &mut response, &mut snippet);
+            }
             io.wire.borrow_mut().plain = true;
-            let turn = openai(io, provider, endpoint, secret, messages, tools, sink);
+            let turn = openai(
+                io,
+                provider,
+                endpoint,
+                secret,
+                messages,
+                tools,
+                sink,
+                provider_output,
+            );
             match turn {
                 Ok(turn) => {
                     io.wire.borrow_mut().refused = if status == 404 {
@@ -758,6 +842,8 @@ pub(super) fn responses(
                     io.peeked.replace(snippet);
                 }
             }
+        } else if !snippet.is_empty() {
+            io.peeked.replace(snippet);
         }
         response
     };

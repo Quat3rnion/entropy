@@ -42,10 +42,10 @@ use self::openai::{
 };
 use self::schema::{normalized, sanitize_plain_schema, system_text};
 use self::transport::{
-    check_stream, effort, is_event_stream, parse_arguments, provider_client, read_snippet,
-    reconnect_delay, replay_key, request_status_error, stream_client, stream_failure,
-    transient_delay, wait_for_retry, wait_provider_slot, RequestIo, RetryPolicy, ONE_SHOT_TOTAL,
-    STREAM_IDLE,
+    check_stream, context_length_refusal, effort, is_event_stream, parse_arguments,
+    provider_client, read_snippet, reconnect_delay, redact_error, replay_key, request_status_error,
+    stream_client, stream_failure, transient_delay, wait_for_retry, wait_provider_slot, RequestIo,
+    RetryPolicy, ONE_SHOT_TOTAL, STREAM_IDLE,
 };
 pub(crate) use self::transport::{local_recovery_pinned, transport_error};
 use crate::agent::{
@@ -140,6 +140,19 @@ pub fn converse(
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
     let io = RequestIo::build(None, RequestIo::provider_client_for(Some(provider)), None)?;
+    converse_with_provider_retry(&io, provider, secret, messages, tools, sink)
+}
+
+/// Send one stateless completion turn without prompt-cache marks.
+pub(crate) fn converse_one_shot(
+    provider: &ProviderConfig,
+    secret: Option<&str>,
+    messages: &[ModelMessage],
+    tools: &[Value],
+    sink: &mut dyn FnMut(ChatEvent),
+) -> Result<Turn, ChatModelError> {
+    let io = RequestIo::build(None, RequestIo::provider_client_for(Some(provider)), None)?;
+    io.wire.borrow_mut().one_shot = true;
     converse_with_provider_retry(&io, provider, secret, messages, tools, sink)
 }
 
@@ -302,15 +315,36 @@ fn converse_with(
             );
         }
         match provider.protocol {
-            ProviderProtocol::OpenAI => {
-                openai(io, provider, endpoint, secret, messages, &tools, sink)
-            }
-            ProviderProtocol::Anthropic => {
-                anthropic(io, provider, endpoint, secret, messages, &tools, sink)
-            }
-            ProviderProtocol::Gemini => {
-                gemini(io, provider, endpoint, secret, messages, &tools, sink)
-            }
+            ProviderProtocol::OpenAI => openai(
+                io,
+                provider,
+                endpoint,
+                secret,
+                messages,
+                &tools,
+                sink,
+                provider_output,
+            ),
+            ProviderProtocol::Anthropic => anthropic(
+                io,
+                provider,
+                endpoint,
+                secret,
+                messages,
+                &tools,
+                sink,
+                provider_output,
+            ),
+            ProviderProtocol::Gemini => gemini(
+                io,
+                provider,
+                endpoint,
+                secret,
+                messages,
+                &tools,
+                sink,
+                provider_output,
+            ),
         }
     };
     // One progress signal for the whole attempt: the OAuth hold records the
@@ -399,7 +433,7 @@ fn send_with_fallback(
 ) -> Result<reqwest::Response, ChatModelError> {
     let (request, body) = build();
     io.peeked.take();
-    let mut response = io.run(|| request.json(&body).send())?;
+    let mut response = io.run_send(|| request.json(&body).send())?;
     if !refusals.contains(&response.status().as_u16()) {
         return Ok(response);
     }
@@ -418,18 +452,22 @@ fn send_with_fallback(
         io.no_replay.set(no_replay);
     };
     let resend = |request: reqwest::RequestBuilder, body: &Value| {
-        io.run(|| request.json(body).send())
+        io.run_send(|| request.json(body).send())
             .inspect_err(|_| restore())
     };
     let mut answer = None;
+    let stream_options = names_stream_options(&text);
+    let role_alternation = names_role_alternation(&text);
     {
         let mut wire = io.wire.borrow_mut();
-        wire.plain = true;
-        if names_stream_options(&text) {
+        if stream_options {
             wire.no_stream_options = true;
         }
-        if names_role_alternation(&text) {
+        if role_alternation {
             wire.merge_roles = true;
+        }
+        if !stream_options && !role_alternation {
+            wire.plain = true;
         }
     }
     let (request, earlier) = build();

@@ -1756,3 +1756,72 @@ fn a_channel_reply_stays_in_the_channel_and_wakes_no_one() {
     let again = f.controller().sweep_wakes().unwrap();
     assert_eq!(again.dispatched, 0, "{again:?}");
 }
+
+#[test]
+fn wake_preserves_reply_items_and_partial_text_and_enables_cache_marks() {
+    let f = Fixture::named("wake-replay-items");
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let endpoint = format!("http://{}", server.server_addr());
+    f.controller()
+        .providers
+        .create_with_protocol(
+            "Mock",
+            ProviderKind::Hosted,
+            "claude-test",
+            Some(&endpoint),
+            AuthSource::None,
+            ProviderProtocol::Anthropic,
+        )
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = seen.clone();
+    let srv = server.clone();
+    std::thread::spawn(move || {
+        let replies = [
+            json!({
+                "content": [
+                    {"type": "thinking", "thinking": "plan reply", "signature": "sig-wake"},
+                    {"type": "text", "text": "Sending reply now."},
+                    {"type": "tool_use", "id": "tu-1", "name": "conversation_update", "input": {"action": "reply", "text": "hi back"}}
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "Done."}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 12, "output_tokens": 3}
+            }),
+        ];
+        for reply in replies {
+            let Ok(Some(mut req)) = srv.recv_timeout(TEST_WAIT) else {
+                break;
+            };
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            captured.lock().unwrap().push(body);
+            let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+        }
+    });
+    let id = f.seeded_dm("operator", "scout", "hello", None);
+    f.outbox(id, "scout", "operator", 0, true);
+    let report = f.controller().sweep_wakes().unwrap();
+    assert_eq!(report.dispatched, 1, "{report:?}");
+    f.wait_for_requests(&seen, 2);
+    server.unblock();
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen[0].to_string().contains("cache_control"),
+        "multi-turn wake must not set one_shot: {}",
+        seen[0]
+    );
+    let assistant = seen[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("assistant message in turn 2");
+    assert_eq!(assistant["content"][0]["type"], "thinking");
+    assert_eq!(assistant["content"][0]["signature"], "sig-wake");
+    assert_eq!(assistant["content"][1]["type"], "text");
+    assert_eq!(assistant["content"][1]["text"], "Sending reply now.");
+}

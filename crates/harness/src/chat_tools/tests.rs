@@ -812,3 +812,839 @@ mod think_splitter_and_completion_tests {
         assert_eq!(completion.thinking, "");
     }
 }
+
+#[cfg(test)]
+mod task6_provider_replay_and_wire_tests {
+    use super::*;
+    use crate::agent::{ImageInput, ModelMessage, ModelResponse, Reply, ToolCall};
+    use crate::provider_config::{AuthSource, ProviderProtocol};
+
+    const TEST_WAIT: Duration = Duration::from_secs(60);
+
+    fn serve_seq(replies: Vec<(u16, bool, String)>) -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        std::thread::spawn(move || {
+            for (status, sse, body) in replies {
+                let Ok(Some(mut req)) = server.recv_timeout(TEST_WAIT) else {
+                    break;
+                };
+                let url = req.url().to_owned();
+                let mut raw = String::new();
+                let _ = req.as_reader().read_to_string(&mut raw);
+                let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                captured.lock().unwrap().push((url, parsed));
+                let mut resp = tiny_http::Response::from_string(body)
+                    .with_status_code(tiny_http::StatusCode(status));
+                if sse {
+                    resp = resp.with_header(
+                        tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+                    );
+                }
+                let _ = req.respond(resp);
+            }
+        });
+        (base, seen)
+    }
+
+    fn make_provider(
+        store: &ProviderStore,
+        name: &str,
+        kind: ProviderKind,
+        protocol: ProviderProtocol,
+        model: &str,
+        endpoint: &str,
+    ) -> ProviderConfig {
+        store
+            .create_with_protocol(
+                name,
+                kind,
+                model,
+                Some(endpoint),
+                AuthSource::None,
+                protocol,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn gemini_no_replay_fallback_rebuilds_contents_without_reply_items() {
+        let (base, seen) = serve_seq(vec![
+            (
+                400,
+                false,
+                json!({"error":{"message":"invalid thought signature"}}).to_string(),
+            ),
+            (
+                200,
+                false,
+                json!({
+                    "candidates":[{"content":{"parts":[{"text":"recovered"}]},"finishReason":"STOP"}],
+                    "usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3}
+                })
+                .to_string(),
+            ),
+        ]);
+        let store = ProviderStore::open_in_memory().unwrap();
+        let provider = make_provider(
+            &store,
+            "gem",
+            ProviderKind::Hosted,
+            ProviderProtocol::Gemini,
+            "gemini-2.5-pro",
+            &base,
+        );
+        let key = replay_key(&provider);
+        let messages = vec![
+            ModelMessage::User("hi".into()),
+            ModelMessage::Reply(Box::new(Reply {
+                key,
+                items: vec![
+                    json!({"text":"secret","thought":true,"thoughtSignature":"sig-123"}),
+                    json!({"functionCall":{"id":"fc-1","name":"read","args":{"path":"a.txt"}}}),
+                ],
+                ..Default::default()
+            })),
+            ModelMessage::Assistant {
+                text: "checking".into(),
+                tool_calls: vec![ToolCall {
+                    id: "fc-1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path":"a.txt"}),
+                }],
+            },
+            ModelMessage::ToolResult {
+                id: "fc-1".into(),
+                output: "contents".into(),
+            },
+        ];
+        let io =
+            RequestIo::build(None, RequestIo::provider_client_for(Some(&provider)), None).unwrap();
+        let turn = gemini::gemini(
+            &io,
+            &provider,
+            &base,
+            None,
+            &messages,
+            &[],
+            &mut |_| {},
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(turn.text, "recovered");
+        assert!(io.no_replay.get());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].1["contents"]
+            .to_string()
+            .contains("thoughtSignature"));
+        assert!(
+            !seen[1].1["contents"]
+                .to_string()
+                .contains("thoughtSignature"),
+            "fallback must rebuild contents without reply items: {}",
+            seen[1].1["contents"]
+        );
+        assert!(
+            seen[1].1["contents"][2]["parts"][0]["functionResponse"]
+                .get("id")
+                .is_none(),
+            "stripped replay must omit provider functionResponse.id: {}",
+            seen[1].1["contents"][2]
+        );
+    }
+
+    #[test]
+    fn openrouter_anthropic_enables_keeps_meter() {
+        let store = ProviderStore::open_in_memory().unwrap();
+        let openrouter_claude = make_provider(
+            &store,
+            "or-claude",
+            ProviderKind::Hosted,
+            ProviderProtocol::OpenAI,
+            "anthropic/claude-sonnet-4",
+            "https://openrouter.ai/api/v1",
+        );
+        let openrouter_claude_tilde = make_provider(
+            &store,
+            "or-claude-tilde",
+            ProviderKind::Hosted,
+            ProviderProtocol::OpenAI,
+            "~anthropic/claude-sonnet-4",
+            "https://openrouter.ai/api/v1",
+        );
+        let openrouter_openai = make_provider(
+            &store,
+            "or-openai",
+            ProviderKind::Hosted,
+            ProviderProtocol::OpenAI,
+            "openai/gpt-5",
+            "https://openrouter.ai/api/v1",
+        );
+        assert!(ProviderAdapter::new(openrouter_claude, None, vec![], None).keeps_meter());
+        assert!(ProviderAdapter::new(openrouter_claude_tilde, None, vec![], None).keeps_meter());
+        assert!(!ProviderAdapter::new(openrouter_openai, None, vec![], None).keeps_meter());
+    }
+
+    #[test]
+    fn anthropic_does_not_embed_context_in_is_error_tool_result() {
+        let messages = vec![
+            ModelMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call-err".into(),
+                    name: "read".into(),
+                    arguments: json!({"path":"missing"}),
+                }],
+            },
+            ModelMessage::ToolResult {
+                id: "call-err".into(),
+                output: "error: file not found".into(),
+            },
+            ModelMessage::Context {
+                text: "runtime hint".into(),
+                durable: false,
+            },
+        ];
+        let out = anthropic_messages(&messages, None);
+        let user_blocks = out[1]["content"].as_array().unwrap();
+        assert_eq!(
+            user_blocks.len(),
+            2,
+            "context must be a sibling block after is_error tool_result: {user_blocks:#?}"
+        );
+        assert_eq!(user_blocks[0]["type"], "tool_result");
+        assert_eq!(user_blocks[0]["is_error"], true);
+        assert_eq!(user_blocks[0]["content"], "error: file not found");
+        assert_eq!(user_blocks[1]["type"], "text");
+        assert_eq!(user_blocks[1]["text"], "runtime hint");
+
+        let reply = anthropic::anthropic_reply(
+            "k".into(),
+            vec![
+                json!({"type":"thinking","thinking":"t","signature":"sig"}),
+                json!({"type":"tool_use","id":"empty","name":"","input":{}}),
+                json!({"type":"tool_use","id":"ok","name":"read","input":{}}),
+            ],
+        );
+        assert_eq!(reply.items.len(), 2, "{:#?}", reply.items);
+        assert_eq!(reply.items[1]["id"], "ok");
+
+        let (base, _) = serve_seq(vec![(
+            200,
+            false,
+            json!({
+                "content": [
+                    {"type":"thinking","thinking":"t","signature":"sig"},
+                    {"type":"tool_use","id":"t1","name":"read","input":"not-an-object"}
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 5, "output_tokens": 3}
+            })
+            .to_string(),
+        )]);
+        let store = ProviderStore::open_in_memory().unwrap();
+        let provider = make_provider(
+            &store,
+            "ant",
+            ProviderKind::Hosted,
+            ProviderProtocol::Anthropic,
+            "claude-sonnet-4",
+            &base,
+        );
+        let turn = converse(
+            &provider,
+            None,
+            &[ModelMessage::User("go".into())],
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(
+            turn.reply.items[1]["input"].is_object(),
+            "replayed tool_use.input must be wrapped as object: {}",
+            turn.reply.items[1]
+        );
+        assert_eq!(
+            turn.reply.items[1]["input"],
+            json!({"_raw": "\"not-an-object\""})
+        );
+    }
+
+    #[test]
+    fn openai_does_not_duplicate_reasoning_and_preserves_nonempty_tool_id() {
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\",\"reasoning\":\"think\",\"tool_calls\":[{\"index\":0,\"id\":\"call-42\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"arguments\":\"\\\"a\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base, _) = serve_seq(vec![
+            (200, true, sse_body.to_string()),
+            (
+                200,
+                false,
+                json!({
+                    "choices":[{"message":{"reasoning_content":"think","reasoning":"think","content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":3,"completion_tokens":2}
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                false,
+                json!({
+                    "choices":[{"message":{"reasoning_content":"think","reasoning":"think","content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":3,"completion_tokens":2}
+                })
+                .to_string(),
+            ),
+        ]);
+        let store = ProviderStore::open_in_memory().unwrap();
+        let provider = make_provider(
+            &store,
+            "oai",
+            ProviderKind::Hosted,
+            ProviderProtocol::OpenAI,
+            "gpt-test",
+            &base,
+        );
+        let streamed = converse(
+            &provider,
+            None,
+            &[ModelMessage::User("hi".into())],
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(streamed.thinking, "think");
+        assert_eq!(streamed.tool_calls[0].id, "call-42");
+        assert_eq!(streamed.tool_calls[0].arguments, json!({"p": "a"}));
+
+        let non_stream = converse(
+            &provider,
+            None,
+            &[ModelMessage::User("hi".into())],
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(non_stream.thinking, "think");
+
+        let complete = crate::chat_model::complete(
+            &provider,
+            None,
+            "sys",
+            &[crate::chat_model::ChatMessage::user("hi")],
+        )
+        .unwrap();
+        assert_eq!(complete.thinking, "think");
+    }
+
+    #[test]
+    fn coalesce_openai_user_roles_merges_user_images_and_preserves_durable_prefix() {
+        let messages = vec![
+            json!({"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}),
+            json!({"role":"user","content":"follow up"}),
+            json!({"role":"user","content":"ephemeral meter"}),
+        ];
+        let coalesced = openai::coalesce_openai_user_roles(messages, true);
+        assert_eq!(coalesced.len(), 2, "{coalesced:#?}");
+        assert_eq!(coalesced[0]["content"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            coalesced[0]["content"][2],
+            json!({"type":"text","text":"follow up"})
+        );
+        assert_eq!(coalesced[1]["content"], "ephemeral meter");
+
+        let str_then_img = vec![
+            json!({"role":"user","content":"intro"}),
+            json!({"role":"user","content":[{"type":"text","text":"img"},{"type":"image_url","image_url":{"url":"data:image/png;base64,BB=="}}]}),
+        ];
+        let coalesced = openai::coalesce_openai_user_roles(str_then_img, false);
+        assert_eq!(coalesced.len(), 1, "{coalesced:#?}");
+        assert_eq!(coalesced[0]["content"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            coalesced[0]["content"][0],
+            json!({"type":"text","text":"intro"})
+        );
+
+        let mut empty = Vec::new();
+        wire::mark_chat(&mut empty, true);
+        assert!(empty.is_empty());
+
+        let _ = ImageInput {
+            mime: "image/png".into(),
+            data_base64: "AA==".into(),
+        };
+    }
+
+    #[test]
+    fn send_with_fallback_role_alternation_does_not_force_wire_plain() {
+        let (base, seen) = serve_seq(vec![
+            (
+                400,
+                false,
+                json!({"error":{"message":"roles must alternate"}}).to_string(),
+            ),
+            (
+                200,
+                false,
+                json!({
+                    "choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":4,"completion_tokens":2}
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                false,
+                json!({
+                    "choices":[{"message":{"content":"ok2"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":4,"completion_tokens":2}
+                })
+                .to_string(),
+            ),
+        ]);
+        let store = Arc::new(ProviderStore::open_in_memory().unwrap());
+        let mut provider = make_provider(
+            &store,
+            "local-strict",
+            ProviderKind::Local,
+            ProviderProtocol::OpenAI,
+            "local-m",
+            &base,
+        );
+        provider.context_windows.insert("local-m".into(), 200_000);
+        let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
+        let queue = Arc::new(crate::provider_queue::ProviderQueue::open_in_memory().unwrap());
+        let permit = gate.try_acquire_owned(&provider.id).unwrap();
+        let adapter = ProviderAdapter::new(provider.clone(), None, vec![], None).with_failover(
+            permit,
+            Failover {
+                providers: store.clone(),
+                gate,
+                queue,
+                local_only: false,
+            },
+            vec![],
+        );
+        let history = vec![
+            ModelMessage::User("first".into()),
+            ModelMessage::User("second".into()),
+        ];
+        assert!(matches!(adapter.infer(&history), Ok(ModelResponse::Text(t)) if t == "ok"));
+        let flags = store.wire_flags(&provider);
+        assert!(
+            flags.merge_roles,
+            "expected merge_roles persisted: {flags:?}"
+        );
+        assert!(
+            !flags.plain,
+            "role_alternation must not set plain: {flags:?}"
+        );
+        assert!(!flags.no_stream_options, "{flags:?}");
+        assert!(adapter.keeps_meter());
+
+        assert!(matches!(adapter.infer(&history), Ok(ModelResponse::Text(t)) if t == "ok2"));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[2].1["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(seen[2].1["max_tokens"], 50_000);
+    }
+
+    #[test]
+    fn converse_one_shot_sets_one_shot_and_omits_cache_marks() {
+        let (base, seen) = serve_seq(vec![(
+            200,
+            false,
+            json!({
+                "content":[{"type":"text","text":"done"}],
+                "stop_reason":"end_turn",
+                "usage":{"input_tokens":4,"output_tokens":2}
+            })
+            .to_string(),
+        )]);
+        let store = ProviderStore::open_in_memory().unwrap();
+        let provider = make_provider(
+            &store,
+            "ant",
+            ProviderKind::Hosted,
+            ProviderProtocol::Anthropic,
+            "claude-sonnet-4",
+            &base,
+        );
+        let turn = converse_one_shot(
+            &provider,
+            None,
+            &[
+                ModelMessage::System("sys".into()),
+                ModelMessage::User("hi".into()),
+            ],
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(turn.text, "done");
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen[0].1.to_string().contains("cache_control"),
+            "{}",
+            seen[0].1
+        );
+    }
+
+    #[test]
+    fn replay_refused_is_scoped_per_replay_key_across_failover() {
+        let (primary_base, primary_seen) = serve_seq(vec![
+            (
+                400,
+                false,
+                json!({"error":{"message":"stale reasoning item"}}).to_string(),
+            ),
+            (
+                503,
+                false,
+                json!({"error":{"message":"overloaded"}}).to_string(),
+            ),
+        ]);
+        let (fallback_base, fallback_seen) = serve_seq(vec![(
+            200,
+            false,
+            json!({
+                "content":[{"type":"text","text":"from fallback"}],
+                "stop_reason":"end_turn",
+                "usage":{"input_tokens":4,"output_tokens":2}
+            })
+            .to_string(),
+        )]);
+        let store = Arc::new(ProviderStore::open_in_memory().unwrap());
+        let primary = make_provider(
+            &store,
+            "primary",
+            ProviderKind::Hosted,
+            ProviderProtocol::Anthropic,
+            "claude-a",
+            &primary_base,
+        );
+        let fallback = make_provider(
+            &store,
+            "fallback",
+            ProviderKind::Hosted,
+            ProviderProtocol::Anthropic,
+            "claude-b",
+            &fallback_base,
+        );
+        let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
+        let queue = Arc::new(crate::provider_queue::ProviderQueue::open_in_memory().unwrap());
+        let permit = gate.try_acquire_owned(&primary.id).unwrap();
+        let adapter = ProviderAdapter::new(primary.clone(), None, vec![], None).with_failover(
+            permit,
+            Failover {
+                providers: store,
+                gate,
+                queue,
+                local_only: false,
+            },
+            vec![ModelTarget {
+                provider_id: fallback.id.clone(),
+                model: "claude-b".into(),
+            }],
+        );
+        let mut wire = adapter.wire.lock().unwrap();
+        wire.0 = replay_key(&primary);
+        wire.1.replay_refused = true;
+        drop(wire);
+
+        assert!(!adapter.wire_for(&fallback).replay_refused);
+
+        let fallback_key = replay_key(&fallback);
+        let history = vec![
+            ModelMessage::User("hi".into()),
+            ModelMessage::Reply(Box::new(Reply {
+                key: fallback_key,
+                items: vec![
+                    json!({"type":"thinking","thinking":"fb","signature":"sig-fb"}),
+                    json!({"type":"text","text":"prev"}),
+                ],
+                ..Default::default()
+            })),
+            ModelMessage::Assistant {
+                text: "prev".into(),
+                tool_calls: vec![],
+            },
+            ModelMessage::User("next".into()),
+        ];
+        // Directly verify primary holds replay_refused independently from fallback.
+        let mut wire = adapter.wire.lock().unwrap();
+        wire.0 = replay_key(&primary);
+        wire.1.replay_refused = true;
+        drop(wire);
+        assert!(adapter.wire_for(&primary).replay_refused);
+        assert!(!adapter.wire_for(&fallback).replay_refused);
+
+        // Verify fallback actually receives its own replay items after switching.
+        let primary_key = replay_key(&primary);
+        drop(primary_seen);
+        let adapter_fb = ProviderAdapter::new(fallback.clone(), None, vec![], None);
+        {
+            let mut wire = adapter_fb.wire.lock().unwrap();
+            wire.0 = primary_key;
+            wire.1.replay_refused = true;
+        }
+        assert!(matches!(
+            adapter_fb.infer(&history),
+            Ok(ModelResponse::Text(ref t)) if t == "from fallback"
+        ));
+        let fb_seen = fallback_seen.lock().unwrap();
+        assert!(
+            fb_seen[0].1["messages"].to_string().contains("sig-fb"),
+            "fallback must not inherit primary replay_refused: {}",
+            fb_seen[0].1
+        );
+    }
+
+    #[test]
+    fn adapter_cancelled_arm_updates_usage_errors_and_record() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let sessions = crate::sessions::SessionRegistry::open_in_memory().unwrap();
+        let session = sessions.create("test", "project", "cancel-err").unwrap();
+        let token = crate::subagents::Cancellation::new(&sessions, &session.id);
+        let store = ProviderStore::open_in_memory().unwrap();
+        let provider = make_provider(
+            &store,
+            "local-c",
+            ProviderKind::Local,
+            ProviderProtocol::OpenAI,
+            "m",
+            &endpoint,
+        );
+        let adapter = ProviderAdapter::new(provider, None, vec![], None).with_cancellation(token);
+        let record = adapter.record();
+        let res = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                if let Ok(Some(mut req)) = server.recv_timeout(TEST_WAIT) {
+                    let mut sink = String::new();
+                    let _ = req.as_reader().read_to_string(&mut sink);
+                    sessions.stop(&session.id, None).unwrap();
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(r#"{"error":{"message":"boom"}}"#)
+                            .with_status_code(tiny_http::StatusCode(500)),
+                    );
+                }
+            });
+            adapter.infer(&[ModelMessage::User("hello world".into())])
+        });
+        assert!(res.is_err());
+        let usage = adapter.model_usage().unwrap();
+        assert_eq!(usage[0].metrics.requests, 1);
+        assert_eq!(usage[0].metrics.errors, 1);
+        let rec = record.lock().unwrap();
+        assert_eq!(rec.requests, 1);
+        assert_eq!(rec.errors, 1);
+        assert!(rec.sample.input_tokens > 0);
+    }
+
+    #[test]
+    fn adapter_retries_transient_error_without_validate_send() {
+        let (base, seen) = serve_seq(vec![
+            (
+                503,
+                false,
+                json!({"error":{"message":"temporarily unavailable"}}).to_string(),
+            ),
+            (
+                200,
+                false,
+                json!({
+                    "choices":[{"message":{"content":"retried ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":3,"completion_tokens":2}
+                })
+                .to_string(),
+            ),
+        ]);
+        let store = ProviderStore::open_in_memory().unwrap();
+        let mut provider = make_provider(
+            &store,
+            "retry-no-val",
+            ProviderKind::Local,
+            ProviderProtocol::OpenAI,
+            "m",
+            &base,
+        );
+        provider.max_retries = Some(1);
+        provider.retry_base_delay_ms = Some(5);
+        let adapter = ProviderAdapter::new(provider, None, vec![], None);
+        assert!(matches!(
+            adapter.infer(&[ModelMessage::User("hi".into())]),
+            Ok(ModelResponse::Text(ref t)) if t == "retried ok"
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn non_codex_responses_skips_fallback_on_terminal_400() {
+        let (base, seen) = serve_seq(vec![
+            (
+                400,
+                false,
+                json!({"error":{"message":"maximum context length exceeded"}}).to_string(),
+            ),
+            (
+                200,
+                false,
+                json!({"choices":[{"message":{"content":"should not run"}}]}).to_string(),
+            ),
+        ]);
+        let store = ProviderStore::open_in_memory().unwrap();
+        let provider = make_provider(
+            &store,
+            "openai-api",
+            ProviderKind::Hosted,
+            ProviderProtocol::OpenAI,
+            "gpt-test",
+            &base,
+        );
+        let io =
+            RequestIo::build(None, RequestIo::provider_client_for(Some(&provider)), None).unwrap();
+        let messages = [
+            ModelMessage::User("hi".into()),
+            ModelMessage::Reply(Box::new(Reply {
+                key: replay_key(&provider),
+                items: vec![json!({"type":"reasoning","encrypted_content":"enc"})],
+                ..Default::default()
+            })),
+            ModelMessage::Assistant {
+                text: "ok".into(),
+                tool_calls: vec![],
+            },
+        ];
+        let err = openai::responses(
+            &io,
+            &provider,
+            &base,
+            None,
+            &messages,
+            &[],
+            &mut |_| {},
+            &Default::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("context_length_exceeded"), "{err}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "terminal 400 must not retry without replay or fall back to chat/completions"
+        );
+    }
+
+    #[test]
+    fn send_with_fallback_stream_options_does_not_force_wire_plain() {
+        let (base, seen) = serve_seq(vec![
+            (
+                400,
+                false,
+                json!({"error":{"message":"unknown parameter stream_options"}}).to_string(),
+            ),
+            (
+                200,
+                false,
+                json!({
+                    "choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":4,"completion_tokens":2}
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                false,
+                json!({
+                    "choices":[{"message":{"content":"ok2"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":4,"completion_tokens":2}
+                })
+                .to_string(),
+            ),
+        ]);
+        let store = Arc::new(ProviderStore::open_in_memory().unwrap());
+        let mut provider = make_provider(
+            &store,
+            "local-so",
+            ProviderKind::Local,
+            ProviderProtocol::OpenAI,
+            "local-m",
+            &base,
+        );
+        provider.context_windows.insert("local-m".into(), 200_000);
+        let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
+        let queue = Arc::new(crate::provider_queue::ProviderQueue::open_in_memory().unwrap());
+        let permit = gate.try_acquire_owned(&provider.id).unwrap();
+        let adapter = ProviderAdapter::new(provider.clone(), None, vec![], None).with_failover(
+            permit,
+            Failover {
+                providers: store.clone(),
+                gate,
+                queue,
+                local_only: false,
+            },
+            vec![],
+        );
+        assert!(matches!(
+            adapter.infer(&[ModelMessage::User("hi".into())]),
+            Ok(ModelResponse::Text(ref t)) if t == "ok"
+        ));
+        let flags = store.wire_flags(&provider);
+        assert!(flags.no_stream_options, "{flags:?}");
+        assert!(!flags.plain, "stream_options must not set plain: {flags:?}");
+        assert!(!flags.merge_roles, "{flags:?}");
+
+        assert!(matches!(
+            adapter.infer(&[ModelMessage::User("hi again".into())]),
+            Ok(ModelResponse::Text(ref t)) if t == "ok2"
+        ));
+        let seen = seen.lock().unwrap();
+        assert!(seen[2].1.get("stream_options").is_none(), "{}", seen[2].1);
+        assert_eq!(seen[2].1["max_tokens"], 50_000);
+    }
+
+    #[test]
+    fn anthropic_streaming_deltas_accumulate_text_thinking_and_signature() {
+        let sse_body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"ab\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"cd\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"s1\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"s2\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"he\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"llo\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let (base, _) = serve_seq(vec![(200, true, sse_body.to_string())]);
+        let store = ProviderStore::open_in_memory().unwrap();
+        let provider = make_provider(
+            &store,
+            "ant-s",
+            ProviderKind::Hosted,
+            ProviderProtocol::Anthropic,
+            "claude-sonnet-4",
+            &base,
+        );
+        let turn = converse(
+            &provider,
+            None,
+            &[ModelMessage::User("hi".into())],
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(turn.thinking, "abcd");
+        assert_eq!(turn.text, "hello");
+        assert_eq!(turn.reply.items[0]["thinking"], "abcd");
+        assert_eq!(turn.reply.items[0]["signature"], "s1s2");
+        assert_eq!(turn.reply.items[1]["text"], "hello");
+    }
+}

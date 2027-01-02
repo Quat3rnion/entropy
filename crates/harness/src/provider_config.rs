@@ -396,14 +396,22 @@ fn provider_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderConfig> {
     })
 }
 
+/// Wire-level compatibility flags remembered per provider target after a refusal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WireFlags {
+    pub(crate) plain: bool,
+    pub(crate) no_stream_options: bool,
+    pub(crate) merge_roles: bool,
+}
+
 pub struct ProviderStore {
     pub(crate) codex_version: std::sync::RwLock<String>,
     conn: Mutex<Connection>,
     secrets: Option<Arc<SecretStore>>,
     pub(crate) oauth_transport: Transport,
     oauth_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
-    /// Targets that refused the current request form, for later turns.
-    plain: Mutex<std::collections::HashSet<String>>,
+    /// Targets that refused newer request fields or strict role forms, for later turns.
+    wire_flags: Mutex<HashMap<String, WireFlags>>,
     fallback_report: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
     /// The model catalog, when the controller has one.
     catalog: std::sync::OnceLock<Arc<crate::pricing::Pricing>>,
@@ -441,24 +449,49 @@ impl ProviderStore {
         )
     }
 
-    pub(crate) fn is_plain(&self, provider: &ProviderConfig) -> bool {
-        self.plain
+    pub(crate) fn wire_flags(&self, provider: &ProviderConfig) -> WireFlags {
+        self.wire_flags
             .lock()
-            .is_ok_and(|plain| plain.contains(&Self::target(provider)))
+            .ok()
+            .and_then(|flags| flags.get(&Self::target(provider)).copied())
+            .unwrap_or_default()
     }
 
-    /// Remember that the target takes the earlier request form. The first
-    /// time only, report it and return the text of the report.
-    pub(crate) fn learn_plain(&self, provider: &ProviderConfig, field: &str) -> Option<String> {
-        if !self.plain.lock().ok()?.insert(Self::target(provider)) {
+    /// Remember compatibility flags learned from a refused request. Reports
+    /// once when a new flag is learned for the target and returns the notice.
+    pub(crate) fn learn_wire_flags(
+        &self,
+        provider: &ProviderConfig,
+        field: &str,
+        plain: bool,
+        no_stream_options: bool,
+        merge_roles: bool,
+    ) -> Option<String> {
+        let mut flags = self.wire_flags.lock().ok()?;
+        let entry = flags.entry(Self::target(provider)).or_default();
+        let before = *entry;
+        entry.plain |= plain;
+        entry.no_stream_options |= no_stream_options;
+        entry.merge_roles |= merge_roles;
+        if *entry == before {
             return None;
         }
-        let notice = format!(
-            "Provider {} model {} refused {}. Entropy now sends it the earlier request form, without the newer fields.",
-            provider.name,
-            provider.model,
-            field,
-        );
+        let notice = if plain {
+            format!(
+                "Provider {} model {} refused {}. Entropy now sends it the earlier request form, without the newer fields.",
+                provider.name,
+                provider.model,
+                field,
+            )
+        } else {
+            format!(
+                "Provider {} model {} refused {}. Entropy adjusted future requests for this target.",
+                provider.name,
+                provider.model,
+                field,
+            )
+        };
+        drop(flags);
         if let Some(report) = self.fallback_report.get() {
             report(&notice);
         }
@@ -553,7 +586,7 @@ impl ProviderStore {
             )),
             secrets: None,
             oauth_transport: Transport::default(),
-            plain: Default::default(),
+            wire_flags: Default::default(),
             fallback_report: Default::default(),
             catalog: Default::default(),
             oauth_locks: Mutex::default(),

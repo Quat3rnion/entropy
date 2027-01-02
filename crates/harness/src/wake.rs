@@ -888,7 +888,6 @@ impl Controller {
         let local_only = settings.local_only || settings.offline;
         let adapter =
             ProviderAdapter::new_admitted(provider, credential, vec![tool_schema()], None)
-                .single_request()
                 .with_failover(
                     permit,
                     Failover {
@@ -994,8 +993,13 @@ impl Controller {
                             message: "coordination turn action limit reached".into(),
                         });
                     }
+                    let reply = adapter.take_reply().unwrap_or_default();
+                    let text = adapter.take_partial().trim().to_owned();
+                    if reply.phase.is_some() || !reply.items.is_empty() {
+                        messages.push(ModelMessage::Reply(Box::new(reply)));
+                    }
                     messages.push(ModelMessage::Assistant {
-                        text: String::new(),
+                        text,
                         tool_calls: calls.clone(),
                     });
                     for call in calls {

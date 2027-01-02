@@ -1152,7 +1152,7 @@ fn stream_completion(
             ModelMessage::User(message.content.clone())
         }
     }));
-    let turn = crate::chat_tools::converse(provider, secret, &history, &[], sink)?;
+    let turn = crate::chat_tools::converse_one_shot(provider, secret, &history, &[], sink)?;
     Ok(Completion {
         text: turn.text,
         thinking: turn.thinking,
@@ -1724,10 +1724,11 @@ fn complete_openai(
     let mut ignore = |_event: ChatEvent| {};
     let mut acc =
         Accumulator::new_for_inline_think(&mut ignore, provider.kind == ProviderKind::Local);
-    for key in ["reasoning_content", "reasoning"] {
-        if let Some(text) = message[key].as_str() {
-            acc.reasoning(text);
-        }
+    if let Some(text) = ["reasoning_content", "reasoning"]
+        .iter()
+        .find_map(|key| message[*key].as_str().filter(|text| !text.is_empty()))
+    {
+        acc.reasoning(text);
     }
     acc.content(message["content"].as_str().unwrap_or(""));
     let split = acc.finish(UsageSample::default());

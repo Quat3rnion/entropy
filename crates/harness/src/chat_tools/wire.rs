@@ -32,6 +32,8 @@ pub(crate) struct Wire {
     pub no_stream_options: bool,
     /// Coalesce adjacent same-role text messages for strict local Jinja templates.
     pub merge_roles: bool,
+    /// The provider refused replayed items for this target.
+    pub replay_refused: bool,
 }
 
 impl Wire {
@@ -213,7 +215,7 @@ pub(crate) fn takes_cache_marks(endpoint: &str, model: &str) -> bool {
 
 /// Mark the system message and the latest two stable user or tool messages.
 pub(crate) fn mark_chat(messages: &mut [Value], note: bool) {
-    let stable = messages.len() - usize::from(note);
+    let stable = messages.len().saturating_sub(usize::from(note));
     let (history, _) = messages.split_at_mut(stable);
     let mark = |message: &mut Value| {
         let text = message["content"].take();

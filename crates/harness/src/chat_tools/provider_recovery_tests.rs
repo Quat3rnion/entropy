@@ -1000,11 +1000,29 @@ fn http_429_sets_rejected_before_inference_true_and_allows_failover() {
 
     // 3. Cancellation observing HTTP 429 does not record phantom prompt tokens.
     {
+        struct CancelOnRead {
+            sessions: Arc<crate::sessions::SessionRegistry>,
+            session_id: String,
+            body: Cursor<Vec<u8>>,
+            cancelled: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Read for CancelOnRead {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self
+                    .cancelled
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = self.sessions.stop(&self.session_id, None);
+                }
+                self.body.read(buf)
+            }
+        }
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", server.server_addr());
-        let sessions = crate::sessions::SessionRegistry::open_in_memory().unwrap();
+        let sessions = Arc::new(crate::sessions::SessionRegistry::open_in_memory().unwrap());
         let session = sessions.create("test", "project", "429-cancel").unwrap();
         let token = crate::subagents::Cancellation::new(&sessions, &session.id);
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let provider = ProviderStore::open_in_memory()
             .unwrap()
             .create(
@@ -1018,23 +1036,39 @@ fn http_429_sets_rejected_before_inference_true_and_allows_failover() {
         let adapter = ProviderAdapter::new(provider, None, vec![], None).with_cancellation(token);
         let record = adapter.record();
         let res = std::thread::scope(|scope| {
-            scope.spawn(|| {
+            let stop_sessions = sessions.clone();
+            let stop_id = session.id.clone();
+            let stop_flag = cancelled.clone();
+            scope.spawn(move || {
                 if let Ok(Some(mut req)) = server.recv_timeout(TEST_WAIT) {
                     let mut sink = String::new();
                     let _ = req.as_reader().read_to_string(&mut sink);
-                    sessions.stop(&session.id, None).unwrap();
-                    let _ = req.respond(
-                        tiny_http::Response::from_string(r#"{"error":{"message":"slow down"}}"#)
-                            .with_status_code(tiny_http::StatusCode(429))
-                            .with_header(
-                                tiny_http::Header::from_bytes("x-should-retry", "false").unwrap(),
-                            ),
-                    );
+                    let body = br#"{"error":{"message":"slow down"}}"#.to_vec();
+                    let len = body.len();
+                    let reader = CancelOnRead {
+                        sessions: stop_sessions,
+                        session_id: stop_id,
+                        body: Cursor::new(body),
+                        cancelled: stop_flag,
+                    };
+                    let headers = vec![
+                        tiny_http::Header::from_bytes("x-should-retry", "false").unwrap(),
+                        tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    ];
+                    let _ = req.respond(tiny_http::Response::new(
+                        tiny_http::StatusCode(429),
+                        headers,
+                        reader,
+                        Some(len),
+                        None,
+                    ));
                 }
             });
             adapter.infer(&[ModelMessage::User("long prompt ".repeat(100))])
         });
         assert!(res.is_err());
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(adapter.model_usage().unwrap()[0].sample.input_tokens, 0);
         let rec = record.lock().unwrap();
         assert_eq!(
             rec.sample.input_tokens, 0,

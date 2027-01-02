@@ -45,80 +45,82 @@ pub(super) fn gemini(
     messages: &[ModelMessage],
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
+    provider_output: &std::cell::Cell<bool>,
 ) -> Result<Turn, ChatModelError> {
     if provider.model.trim().is_empty() {
         return Err(ChatModelError::MissingModel);
     }
     let model = &provider.model;
-    // Gemini answers function calls by name, not id: map ids from the calls
-    // that precede each result.
-    let mut names: BTreeMap<String, String> = BTreeMap::new();
-    let mut contents: Vec<Value> = Vec::new();
-    // Parts and call ids that go back as the provider sent them: a signature
-    // belongs to its exact part.
     let key = replay_key(provider);
-    let mut replay: Option<&Reply> = None;
-    let mut provider_ids: HashSet<&str> = HashSet::new();
-    for message in messages {
-        match message {
-            ModelMessage::System(_) => {}
-            ModelMessage::Reply(reply) => {
-                replay = Some(reply.as_ref())
-                    .filter(|reply| reply.key == key && !reply.items.is_empty());
-            }
-            ModelMessage::User(text) | ModelMessage::Context { text, .. } => {
-                push_gemini_turn(&mut contents, "user", vec![json!({"text": text})]);
-            }
-            ModelMessage::UserImages { text, images } => {
-                let mut parts = vec![json!({"text":text})];
-                parts.extend(images.iter().map(|image| {
-                    json!({
-                        "inlineData":{"mimeType":image.mime,"data":image.data_base64}
-                    })
-                }));
-                push_gemini_turn(&mut contents, "user", parts);
-            }
-            ModelMessage::Assistant { text, tool_calls } => {
-                if let Some(reply) = replay.take() {
-                    for call in tool_calls {
-                        names.insert(call.id.clone(), call.name.clone());
-                    }
-                    provider_ids.extend(
-                        reply
-                            .items
-                            .iter()
-                            .filter_map(|part| part["functionCall"]["id"].as_str()),
-                    );
-                    push_gemini_turn(&mut contents, "model", reply.items.clone());
-                    continue;
-                }
-                let mut parts = Vec::new();
-                if !text.is_empty() {
-                    parts.push(json!({"text": text}));
-                }
-                for call in tool_calls {
-                    names.insert(call.id.clone(), call.name.clone());
-                    let args = wire::object_arguments(&call.arguments);
-                    parts.push(json!({"functionCall": {"name": call.name, "args": args}}));
-                }
-                push_gemini_turn(&mut contents, "model", parts);
-            }
-            ModelMessage::ToolResult { id, output } => {
-                let mut response = json!({
-                    "name": names.get(id).cloned().unwrap_or_default(),
-                    "response": {"content": output},
-                });
-                if provider_ids.contains(id.as_str()) {
-                    response["id"] = json!(id);
-                }
-                let part = json!({"functionResponse": response});
-                push_gemini_turn(&mut contents, "user", vec![part]);
-            }
-        }
-    }
     let level = effort(io, provider);
     let build = || {
         let state = io.wire.borrow().clone();
+        // Gemini answers function calls by name, not id: map ids from the calls
+        // that precede each result.
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        let mut contents: Vec<Value> = Vec::new();
+        // Parts and call ids that go back as the provider sent them: a signature
+        // belongs to its exact part.
+        let mut replay: Option<&Reply> = None;
+        let mut provider_ids: HashSet<&str> = HashSet::new();
+        for message in messages {
+            match message {
+                ModelMessage::System(_) => {}
+                ModelMessage::Reply(reply) => {
+                    replay = (!io.no_replay.get())
+                        .then_some(reply.as_ref())
+                        .filter(|reply| reply.key == key && !reply.items.is_empty());
+                }
+                ModelMessage::User(text) | ModelMessage::Context { text, .. } => {
+                    push_gemini_turn(&mut contents, "user", vec![json!({"text": text})]);
+                }
+                ModelMessage::UserImages { text, images } => {
+                    let mut parts = vec![json!({"text":text})];
+                    parts.extend(images.iter().map(|image| {
+                        json!({
+                            "inlineData":{"mimeType":image.mime,"data":image.data_base64}
+                        })
+                    }));
+                    push_gemini_turn(&mut contents, "user", parts);
+                }
+                ModelMessage::Assistant { text, tool_calls } => {
+                    if let Some(reply) = replay.take() {
+                        for call in tool_calls {
+                            names.insert(call.id.clone(), call.name.clone());
+                        }
+                        provider_ids.extend(
+                            reply
+                                .items
+                                .iter()
+                                .filter_map(|part| part["functionCall"]["id"].as_str()),
+                        );
+                        push_gemini_turn(&mut contents, "model", reply.items.clone());
+                        continue;
+                    }
+                    let mut parts = Vec::new();
+                    if !text.is_empty() {
+                        parts.push(json!({"text": text}));
+                    }
+                    for call in tool_calls {
+                        names.insert(call.id.clone(), call.name.clone());
+                        let args = wire::object_arguments(&call.arguments);
+                        parts.push(json!({"functionCall": {"name": call.name, "args": args}}));
+                    }
+                    push_gemini_turn(&mut contents, "model", parts);
+                }
+                ModelMessage::ToolResult { id, output } => {
+                    let mut response = json!({
+                        "name": names.get(id).cloned().unwrap_or_default(),
+                        "response": {"content": output},
+                    });
+                    if provider_ids.contains(id.as_str()) {
+                        response["id"] = json!(id);
+                    }
+                    let part = json!({"functionResponse": response});
+                    push_gemini_turn(&mut contents, "user", vec![part]);
+                }
+            }
+        }
         let mut body = json!({
             "contents": contents,
             "systemInstruction": {"parts": [{"text": system_text(messages)}]},
@@ -180,6 +182,7 @@ pub(super) fn gemini(
         .into_iter()
         .flatten()
     {
+        provider_output.set(true);
         io.reject_output_if(!part["text"].is_string() || part.get("functionCall").is_some());
         if let Some(call) = part.get("functionCall") {
             tool_calls.push(ToolCall {

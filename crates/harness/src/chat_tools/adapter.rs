@@ -52,10 +52,8 @@ pub struct ProviderAdapter {
     run_meter: Option<crate::run_budget::RunMeter>,
     partial: Mutex<String>,
     reply: Mutex<Option<Reply>>,
-    /// Set when the provider refused replayed items in this run.
-    replay_refused: std::sync::atomic::AtomicBool,
     /// The request state of this run, for its current target.
-    wire: Mutex<(String, wire::Wire)>,
+    pub(super) wire: Mutex<(String, wire::Wire)>,
     /// The next request ends with a note for that request only.
     note: std::sync::atomic::AtomicBool,
     fallback_notice: Mutex<Option<String>>,
@@ -189,7 +187,6 @@ impl ProviderAdapter {
             run_meter: None,
             partial: Mutex::new(String::new()),
             reply: Mutex::new(None),
-            replay_refused: Default::default(),
             wire: Default::default(),
             note: Default::default(),
             fallback_notice: Default::default(),
@@ -320,7 +317,7 @@ impl ProviderAdapter {
     }
 
     /// The state for a request to `provider`. Another target starts again.
-    fn wire_for(&self, provider: &ProviderConfig) -> wire::Wire {
+    pub(super) fn wire_for(&self, provider: &ProviderConfig) -> wire::Wire {
         let providers = self
             .fixed_target
             .as_ref()
@@ -336,7 +333,12 @@ impl ProviderAdapter {
             };
             state.0 = key;
         }
-        state.1.plain |= providers.is_some_and(|providers| providers.is_plain(provider));
+        let flags = providers
+            .map(|providers| providers.wire_flags(provider))
+            .unwrap_or_default();
+        state.1.plain |= flags.plain;
+        state.1.no_stream_options |= flags.no_stream_options;
+        state.1.merge_roles |= flags.merge_roles;
         state.1.output_limit = providers.and_then(|providers| providers.output_limit(provider));
         state.1.clone()
     }
@@ -411,9 +413,18 @@ impl ModelAdapter for ProviderAdapter {
     }
 
     fn keeps_meter(&self) -> bool {
-        self.active
-            .lock()
-            .is_ok_and(|active| active.provider.protocol == ProviderProtocol::Anthropic)
+        self.active.lock().is_ok_and(|active| {
+            active.provider.protocol == ProviderProtocol::Anthropic
+                || active.provider.endpoint.as_deref().is_some_and(|endpoint| {
+                    wire::takes_cache_marks(endpoint, &active.provider.model)
+                        && active
+                            .provider
+                            .model
+                            .trim_start_matches('~')
+                            .starts_with("anthropic/")
+                })
+                || self.wire_for(&active.provider).merge_roles
+        })
     }
 
     fn take_fallback_notice(&self) -> Option<String> {
@@ -616,11 +627,9 @@ impl ModelAdapter for ProviderAdapter {
             // before any provider output exists, so the provider-output
             // signal has nothing to guard here.
             let mut provider_output = false;
-            let refused = &self.replay_refused;
-            io.no_replay
-                .set(refused.load(std::sync::atomic::Ordering::Relaxed));
             let mut state = self.wire_for(&active.provider);
             state.note = note;
+            io.no_replay.set(state.replay_refused);
             io.wire.replace(state);
             let answer = converse_with(
                 &io,
@@ -631,9 +640,10 @@ impl ModelAdapter for ProviderAdapter {
                 &mut sink,
                 &mut provider_output,
             );
-            refused.store(io.no_replay.get(), std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut state) = self.wire.lock() {
-                state.1 = io.wire.take();
+                let mut next = io.wire.take();
+                next.replay_refused = io.no_replay.get();
+                state.1 = next;
                 // A final answer ends the turn and its sticky routing.
                 if answer.as_ref().is_ok_and(|turn| {
                     turn.tool_calls.is_empty()
@@ -648,9 +658,20 @@ impl ModelAdapter for ProviderAdapter {
                 }
                 // Keep what was learned for later turns, and report it once.
                 let field = state.1.refused.take();
+                let (plain, no_stream_options, merge_roles) = (
+                    state.1.plain,
+                    state.1.no_stream_options,
+                    state.1.merge_roles,
+                );
                 let learned = providers.zip(field).filter(|_| answer.is_ok());
                 if let Some((providers, field)) = learned {
-                    let notice = providers.learn_plain(&active.provider, &field);
+                    let notice = providers.learn_wire_flags(
+                        &active.provider,
+                        &field,
+                        plain,
+                        no_stream_options,
+                        merge_roles,
+                    );
                     if let (Some(notice), Ok(mut slot)) = (notice, self.fallback_notice.lock()) {
                         *slot = Some(notice);
                     }
@@ -708,9 +729,17 @@ impl ModelAdapter for ProviderAdapter {
                     let protocol = active.provider.protocol;
                     let usage = active.usage.last_mut().expect("active model usage");
                     usage.metrics.requests += 1;
+                    usage.metrics.errors += 1;
                     usage.metrics.estimated |= estimated;
                     accumulate(&mut usage.sample, &partial, protocol, usage.turns == 0);
                     usage.turns += 1;
+                    if let Ok(mut record) = self.record.lock() {
+                        let first_request = record.turns == 0;
+                        record.requests += 1;
+                        record.errors += 1;
+                        accumulate(&mut record.sample, &partial, protocol, first_request);
+                        record.turns += 1;
+                    }
                     drop(active.permit.take());
                     return Err(AgentError::Tool(
                         self.cancellation
@@ -763,7 +792,7 @@ impl ModelAdapter for ProviderAdapter {
                         transient_delay(&error, retries, RetryPolicy::of(&active.provider))
                             .filter(|delay| *delay <= retry_budget)
                     };
-                    if let Some(delay) = delay.filter(|_| self.validate_send.is_some()) {
+                    if let Some(delay) = delay {
                         drop(active.permit.take());
                         wait_for_retry(delay, self.cancellation.as_ref())?;
                         if !self.connection_recovery {
