@@ -497,3 +497,70 @@ fn an_out_of_order_ack_of_own_mail_is_recoverable_but_foreign_mail_is_denied() {
         .expect_err("acking another worker's mail must end the run");
     assert!(ended.contains("denied"), "{ended}");
 }
+
+#[test]
+fn saving_one_project_shell_grant_does_not_hard_deny_complex_syntax() {
+    let repo = DisposableRepo::new("m67-shell-fallback");
+    let ctx = context(&repo);
+    let store = PermissionStore::open_in_memory().unwrap();
+    set(
+        &store,
+        json!({"default":"ask","rules":[
+            {"tool":"managed_shell","command":"git status","permission":"allow","literal":true,"project":"own-project"}
+        ]}),
+    );
+    let output = run(
+        &ctx,
+        gated(&store, Some("s")),
+        &[(
+            "managed_shell",
+            json!({"command":"cargo test 2>&1 | tail -20"}),
+        )],
+    )
+    .unwrap();
+    assert!(output[0].contains("awaits operator approval"), "{output:?}");
+    let pending = store.pending(None).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].remember_options,
+        vec![harness::tool_permissions::Remember::Once]
+    );
+
+    set(
+        &store,
+        json!({"default":"ask","rules":[
+            {"tool":"managed_shell","command":"git push","permission":"deny","literal":true,"project":"own-project"}
+        ]}),
+    );
+    let err = run(
+        &ctx,
+        gated(&store, Some("s")),
+        &[(
+            "managed_shell",
+            json!({"command":"cargo test 2>&1 | tail -20"}),
+        )],
+    )
+    .unwrap_err();
+    assert!(err.contains("command syntax is not supported"), "{err}");
+
+    let ask_store = PermissionStore::open_in_memory().unwrap();
+    set(
+        &ask_store,
+        json!({"default":"allow","rules":[
+            {"tool":"managed_shell","command":"git push","permission":"ask","literal":true,"project":"own-project"}
+        ]}),
+    );
+    let output = run(
+        &ctx,
+        gated(&ask_store, Some("s")),
+        &[("managed_shell", json!({"command":"git push 2>&1"}))],
+    )
+    .unwrap();
+    assert!(output[0].contains("awaits operator approval"), "{output:?}");
+    let pending = ask_store.pending(None).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].remember_options,
+        vec![harness::tool_permissions::Remember::Once]
+    );
+}

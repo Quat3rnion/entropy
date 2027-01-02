@@ -369,3 +369,104 @@ fn reopening_store_revokes_pending_and_unconsumed_approved_previews() {
         ));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn approval_preview_keeps_command_visible_when_comment_or_arg_mentions_token() {
+    use crate::tool_permissions::{
+        display_resources, ApprovalRequest, ApprovalState, PermissionResource, Remember,
+    };
+
+    let make_request = |tool: &str, command: &str| {
+        let mut resource = PermissionResource::default();
+        resource.command = Some(command.into());
+        ApprovalRequest {
+            id: "req".into(),
+            agent: "worker".into(),
+            tool: tool.into(),
+            arguments_hash: "hash".into(),
+            proposal: None,
+            state: ApprovalState::Pending,
+            created_at: chrono::Utc::now(),
+            project: Some("p".into()),
+            session: Some("s".into()),
+            resources: vec![resource],
+            remember_options: vec![Remember::Once],
+        }
+    };
+
+    for command in ["rm -rf /tmp/x # token", "cargo test token_budget"] {
+        let shown = display_resources(
+            &make_request("managed_shell", command),
+            &json!({"command": command}),
+        );
+        assert_eq!(shown[0].command.as_deref(), Some(command));
+    }
+
+    for (command, expected) in [
+        (
+            "API_KEY=supersecret123 curl https://example.com",
+            "API_KEY=[REDACTED] curl https://example.com",
+        ),
+        (
+            "MY_SECRET=supersecret123 curl https://example.com",
+            "MY_SECRET=[REDACTED] curl https://example.com",
+        ),
+        (
+            "export AUTH_TOKEN=\"foo bar\" && echo ok",
+            "export AUTH_TOKEN=\"[REDACTED]\" && echo ok",
+        ),
+        (
+            "MY_TOKEN='a'\\''b' curl https://example.com",
+            "MY_TOKEN=[REDACTED] curl https://example.com",
+        ),
+        (
+            "MY_TOKEN=$(cat ~/.secret) curl https://example.com",
+            "MY_TOKEN=[REDACTED] curl https://example.com",
+        ),
+        (
+            "MY_TOKEN=foo\\ bar curl https://example.com",
+            "MY_TOKEN=[REDACTED] curl https://example.com",
+        ),
+        (
+            "tool --token=secret123 --password secret456 --verbose",
+            "tool --token=[REDACTED] --password [REDACTED] --verbose",
+        ),
+        (
+            "tool --auth-token \"two words\" --db-password='p w' --token-budget 10",
+            "tool --auth-token \"[REDACTED]\" --db-password='[REDACTED]' --token-budget 10",
+        ),
+        (
+            "echo API_KEY= && echo MY_TOKEN=\"\"",
+            "echo API_KEY= && echo MY_TOKEN=\"\"",
+        ),
+    ] {
+        let shown = display_resources(
+            &make_request("managed_shell", command),
+            &json!({"command": command}),
+        );
+        assert_eq!(shown[0].command.as_deref(), Some(expected), "{command}");
+    }
+
+    for tool in ["managed_shell", "resource_run"] {
+        let shown = display_resources(
+            &make_request(tool, "echo \"$INPUT\""),
+            &json!({"command": "echo \"$INPUT\"", "secret_env": {"INPUT": "ephemeral"}}),
+        );
+        assert_eq!(
+            shown[0].command.as_deref(),
+            Some("[REDACTED command]"),
+            "{tool}"
+        );
+    }
+
+    let with_explicit = crate::terminal::redact(
+        "export FOO=explicitval; API_KEY=othersecret echo hi",
+        &[("FOO", "explicitval")],
+    );
+    assert_eq!(
+        with_explicit,
+        "export FOO=[REDACTED]; API_KEY=[REDACTED] echo hi"
+    );
+    assert_eq!(crate::terminal::redact(&with_explicit, &[]), with_explicit);
+}

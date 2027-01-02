@@ -654,7 +654,7 @@ impl Terminal {
 }
 
 pub(crate) fn redact(value: &str, secrets: &[(&str, &str)]) -> String {
-    let mut result = crate::traces::TraceStore::redact(value);
+    let mut result = value.to_owned();
     let mut values: Vec<_> = secrets
         .iter()
         .map(|(_, value)| *value)
@@ -664,15 +664,249 @@ pub(crate) fn redact(value: &str, secrets: &[(&str, &str)]) -> String {
     for value in values {
         result = result.replace(value, "[REDACTED]");
     }
-    // An inline assignment of a secret-like name may use arbitrary shell
-    // syntax; omit the whole command rather than guessing where it ends.
-    if result
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(secret_name)
-    {
-        return "[REDACTED command]".into();
+    let result = redact_shell_secrets(&result);
+    crate::traces::TraceStore::redact(&result).replace("[redacted]", "[REDACTED]")
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_flag_byte(byte: u8) -> bool {
+    is_ident_byte(byte) || byte == b'-'
+}
+
+fn is_shell_delim(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')')
+}
+
+fn secret_flag(flag: &str) -> bool {
+    let normalized = flag.to_ascii_uppercase().replace('-', "_");
+    [
+        "PASSWORD",
+        "PASSWD",
+        "SECRET",
+        "TOKEN",
+        "CREDENTIAL",
+        "API_KEY",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|part| {
+        normalized == *part
+            || normalized
+                .strip_suffix(part)
+                .is_some_and(|prefix| prefix.ends_with('_'))
+    })
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
     }
-    result
+    i
+}
+
+fn line_end(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+        .map_or(bytes.len(), |len| start + len)
+}
+
+fn skip_escaped(raw: &str, backslash: usize) -> usize {
+    let next = backslash + 1;
+    next + raw[next..].chars().next().map_or(0, char::len_utf8)
+}
+
+fn skip_quoted(raw: &str, start: usize, quote: u8) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            return Some(i);
+        }
+        if quote == b'"' && bytes[i] == b'\\' {
+            i = skip_escaped(raw, i);
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_balanced(raw: &str, mut i: usize, open: u8, close: u8) -> usize {
+    let bytes = raw.as_bytes();
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if matches!(byte, b'\'' | b'"') {
+            let Some(end) = skip_quoted(raw, i, byte) else {
+                return line_end(bytes, i + 1);
+            };
+            i = end + 1;
+        } else if byte == b'\\' {
+            i = skip_escaped(raw, i);
+        } else if byte == open {
+            depth += 1;
+            i += 1;
+        } else if byte == close {
+            depth -= 1;
+            i += 1;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_backtick(raw: &str, mut i: usize) -> usize {
+    let bytes = raw.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = skip_escaped(raw, i);
+        } else if bytes[i] == b'`' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_shell_word(raw: &str, mut i: usize) -> usize {
+    let bytes = raw.as_bytes();
+    while i < bytes.len() && !is_shell_delim(bytes[i]) {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let Some(close) = skip_quoted(raw, i, bytes[i]) else {
+                    return line_end(bytes, i + 1);
+                };
+                i = close + 1;
+            }
+            b'\\' => i = skip_escaped(raw, i),
+            b'$' if bytes.get(i + 1) == Some(&b'(') => i = skip_balanced(raw, i + 2, b'(', b')'),
+            b'$' if bytes.get(i + 1) == Some(&b'{') => i = skip_balanced(raw, i + 2, b'{', b'}'),
+            b'`' => i = skip_backtick(raw, i + 1),
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn shell_value_span(raw: &str, start: usize) -> (usize, usize) {
+    let bytes = raw.as_bytes();
+    let Some(&first) = bytes.get(start) else {
+        return (start, start);
+    };
+    if is_shell_delim(first) {
+        return (start, start);
+    }
+    if matches!(first, b'\'' | b'"') {
+        let Some(close) = skip_quoted(raw, start, first) else {
+            let from = skip_ascii_ws(bytes, start + 1);
+            if bytes[from..].starts_with(b"-----BEGIN") {
+                return (from, bytes.len());
+            }
+            return (from, line_end(bytes, from));
+        };
+        let after = close + 1;
+        if bytes.get(after).is_none_or(|b| is_shell_delim(*b)) {
+            return (start + 1, close);
+        }
+        return (start, skip_shell_word(raw, after));
+    }
+    (start, skip_shell_word(raw, start))
+}
+
+fn redact_shell_secrets(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let at_token_start = cursor == 0 || is_shell_delim(bytes[cursor - 1]);
+        if at_token_start && bytes[cursor..].starts_with(b"--") {
+            let name_start = cursor + 2;
+            if bytes.get(name_start).is_some_and(|b| is_ident_byte(*b)) {
+                let mut name_end = name_start;
+                while bytes.get(name_end).is_some_and(|b| is_flag_byte(*b)) {
+                    name_end += 1;
+                }
+                let flag = &raw[name_start..name_end];
+                if bytes.get(name_end) == Some(&b'=') && bytes.get(name_end + 1) != Some(&b'=') {
+                    if secret_name(&flag.replace('-', "_")) {
+                        let (from, to) = shell_value_span(raw, name_end + 1);
+                        if from < to {
+                            out.push_str(&raw[copied..from]);
+                            out.push_str("[REDACTED]");
+                            copied = to;
+                            cursor = to;
+                            continue;
+                        }
+                    }
+                    cursor = name_end + 1;
+                    continue;
+                }
+                if secret_flag(flag)
+                    && bytes
+                        .get(name_end)
+                        .is_some_and(|b| matches!(b, b' ' | b'\t'))
+                {
+                    let mut val_start = name_end;
+                    while bytes
+                        .get(val_start)
+                        .is_some_and(|b| matches!(b, b' ' | b'\t'))
+                    {
+                        val_start += 1;
+                    }
+                    if bytes
+                        .get(val_start)
+                        .is_some_and(|b| !is_shell_delim(*b) && !matches!(b, b'-' | b'#'))
+                    {
+                        let (from, to) = shell_value_span(raw, val_start);
+                        if from < to {
+                            out.push_str(&raw[copied..from]);
+                            out.push_str("[REDACTED]");
+                            copied = to;
+                            cursor = to;
+                            continue;
+                        }
+                    }
+                }
+                cursor = name_end;
+                continue;
+            }
+        }
+        if is_ident_byte(bytes[cursor]) && (cursor == 0 || !is_ident_byte(bytes[cursor - 1])) {
+            let mut ident_end = cursor;
+            while bytes.get(ident_end).is_some_and(|b| is_ident_byte(*b)) {
+                ident_end += 1;
+            }
+            if bytes.get(ident_end) == Some(&b'=') && bytes.get(ident_end + 1) != Some(&b'=') {
+                if secret_name(&raw[cursor..ident_end]) {
+                    let (from, to) = shell_value_span(raw, ident_end + 1);
+                    if from < to {
+                        out.push_str(&raw[copied..from]);
+                        out.push_str("[REDACTED]");
+                        copied = to;
+                        cursor = to;
+                        continue;
+                    }
+                }
+                cursor = ident_end + 1;
+                continue;
+            }
+            cursor = ident_end;
+            continue;
+        }
+        cursor += 1;
+    }
+    out.push_str(&raw[copied..]);
+    out
 }
 
 fn display_path(value: &str, root: &Path) -> String {

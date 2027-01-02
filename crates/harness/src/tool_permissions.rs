@@ -477,10 +477,21 @@ impl PermissionSet {
             })
     }
 
-    pub(crate) fn has_command_matcher(&self, project: Option<&str>, tool: &str) -> bool {
+    pub(crate) fn has_deny_command_matcher(&self, project: Option<&str>, tool: &str) -> bool {
         self.rules.iter().any(|rule| {
             matches!(rule, ToolRule::Ordered(r)
-            if r.resource.command.is_some() && r.matches_tool(project, tool))
+            if r.resource.command.is_some()
+                && r.permission == ToolPermission::Deny
+                && r.matches_tool(project, tool))
+        })
+    }
+
+    pub(crate) fn has_ask_command_matcher(&self, project: Option<&str>, tool: &str) -> bool {
+        self.rules.iter().any(|rule| {
+            matches!(rule, ToolRule::Ordered(r)
+            if r.resource.command.is_some()
+                && r.permission == ToolPermission::Ask
+                && r.matches_tool(project, tool))
         })
     }
 
@@ -574,6 +585,7 @@ impl ToolCheck {
             _ => None,
         };
         let mut normalized = Vec::new();
+        let mut unparseable_ask = false;
         let resources = if let Some(command) = commands {
             match split_commands(&command) {
                 Ok(parts) => parts
@@ -586,10 +598,14 @@ impl ToolCheck {
                         }
                     })
                     .collect(),
-                Err(err) if set.has_command_matcher(project, name) => return Err(err),
+                Err(err) if set.has_deny_command_matcher(project, name) => return Err(err),
                 // Keep complex commands under legacy policy, but do not
-                // let them produce reusable grants for unanalyzed actions.
-                Err(_) => vec![resource],
+                // let them produce reusable grants for unanalyzed actions
+                // or bypass an Ask command matcher under an Allow default.
+                Err(_) => {
+                    unparseable_ask = set.has_ask_command_matcher(project, name);
+                    vec![resource]
+                }
             }
         } else if name == "delegate" {
             let children = args["children"]
@@ -797,6 +813,9 @@ impl ToolCheck {
                     };
                 }
             }
+            if unparseable_ask && decision == ToolPermission::Allow {
+                decision = ToolPermission::Ask;
+            }
             match decision {
                 ToolPermission::Deny => check.denied = true,
                 ToolPermission::Ask => check.ask.push(resource.clone()),
@@ -993,12 +1012,13 @@ pub(crate) fn display_resources(
         if let Some(command) = &mut resource.command {
             #[cfg(target_os = "linux")]
             {
-                *command =
-                    if request.tool == "managed_shell" && arguments.get("secret_env").is_some() {
-                        "[REDACTED command]".into()
-                    } else {
-                        crate::terminal::redact(command, &[])
-                    };
+                *command = if matches!(request.tool.as_str(), "managed_shell" | "resource_run")
+                    && arguments.get("secret_env").is_some()
+                {
+                    "[REDACTED command]".into()
+                } else {
+                    crate::terminal::redact(command, &[])
+                };
             }
             #[cfg(not(target_os = "linux"))]
             {
